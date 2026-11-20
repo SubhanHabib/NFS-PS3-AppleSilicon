@@ -26,8 +26,10 @@ extern uint64_t nfs_selected_count;
         loader_path.write_text(loader)
     for name, relative, patch in [
         ("cellSaveData.c", "libs/system/cellSaveData.c", "savedata-stat-end.patch"),
+        ("spu_dma.h", "runtime/spu/spu_dma.h", "spu-dma-poll.patch"),
         ("sys_memory.c", "runtime/syscalls/sys_memory.c", "memory-containers.patch"),
         ("lv2_register.c", "runtime/syscalls/lv2_register.c", "spu-group-members.patch"),
+        ("rsx_dispatch.c", "libs/video/rsx_dispatch.c", "rsx-multisample-surface.patch"),
         ("cellGcmSys.c", "libs/video/cellGcmSys.c", "gcm-flip-ring.patch"),
         ("cellVdec.c", "libs/codec/cellVdec.c", "vdec-native-mpeg.patch"),
     ]:
@@ -36,6 +38,17 @@ extern uint64_t nfs_selected_count;
         dest = out / name
         if not dest.exists() or dest.read_bytes() != patched:
             dest.write_bytes(patched)
+    # CellPadCapabilityInfo has 32 words. CellPadData's 64-word limit
+    # describes another structure and would overwrite the caller's frame.
+    for name, old, new in [
+        ("cellPad.h", "u32 info[CELL_PAD_MAX_CODES];", "u32 info[32];"),
+        ("cellPad.c", "i < CELL_PAD_MAX_CODES; i++)\n        vm_write32(info_ea",
+         "i < sizeof(info->info) / sizeof(info->info[0]); i++)\n        vm_write32(info_ea"),
+    ]:
+        text = replace_one((sdk / "libs/input" / name).read_text(), old, new)
+        dest = out / name
+        if not dest.exists() or dest.read_text() != text:
+            dest.write_text(text)
     for relative, signature, change in [
         ("runtime/ppu/ppu_fs.cpp", "static void host_path(char* out, size_t cap, const char* guest)",
          "if (nfs_writable_path(guest, out, cap)) return;"),

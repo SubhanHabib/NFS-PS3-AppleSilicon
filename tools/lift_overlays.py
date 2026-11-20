@@ -5,7 +5,7 @@ import struct
 # These are keyed to the ELF hashes in titles.py. Input bytes always come from that ELF.
 JOBS = {
     "carbon": [(0xA01A00, 0x80, 0x2BA0, 0x1E60)],
-    "prostreet": [(0xC17580, 0x80, 0x2A00, 0x1D00)],
+    "prostreet": [(0xC17580, 0x80, 0x2A00, 0x1D00), (0xC10400, None, 0x2780, 0x5F0)],
     "undercover": [(0xD2BA00, 0x80, 0x2780, 0x1C10)],
 }
 
@@ -48,7 +48,7 @@ def jobs_for(slug, elf):
         boundaries.append(fixed[0])
         boundaries.sort()
     jobs = [(a, None, b-a, 0x20) for a, b in zip(boundaries, boundaries[1:]) if a != fixed[0]]
-    return [fixed, *jobs, *sized]
+    return [fixed, *jobs, *sized, *JOBS[slug][1:]]
 
 
 def guest_address(elf, offset, size):

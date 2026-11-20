@@ -1,0 +1,27 @@
+--- a/spu_dma.h
++++ b/spu_dma.h
+@@ -1449,19 +1449,19 @@
+      * design). SPU_DMA_REPEAT_PM=1 restores the PM check. */
+     { static SPU_THREAD_LOCAL uint32_t s_last_ea, s_last_lsa, s_rep;
+       static SPU_THREAD_LOCAL const void* s_last_ctx;
+-      static uint32_t s_limit = 0;
++      static int64_t s_limit = -1;
+       static int s_pm_too = -1;
+-      if (!s_limit) { const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
+-                      s_limit = e ? (uint32_t)strtoul(e, 0, 0) : 256u; }
++      if (s_limit < 0) { const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
++                      s_limit = e ? (uint32_t)strtoul(e, 0, 0) : 0u; }
+       if (s_pm_too < 0) { const char* e = getenv("SPU_DMA_REPEAT_PM"); s_pm_too = (e && *e == '1') ? 1 : 0; }
+-      if (spu->policy_mode && !s_pm_too) { s_rep = 0; }
++      if (!s_limit || (spu->policy_mode && !s_pm_too)) { s_rep = 0; }
+       else if ((uint32_t)ea == s_last_ea && lsa == s_last_lsa && s_last_ctx == (const void*)spu) {
+           if (++s_rep >= s_limit) {
+               s_rep = 0;   /* re-arm: the chain may run this job again */
+               extern void spu_halt(spu_context*);
+               fprintf(stderr, "[spu-dma] img=%d pc=0x%05X: %u identical "
+                       "transfers to ea=0x%08X -- halting the SPU\n",
+-                      spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, s_limit,
++                      spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, (uint32_t)s_limit,
+                       (uint32_t)ea);
+               fflush(stderr);
+               spu_halt(spu);

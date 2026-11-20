@@ -1,15 +1,109 @@
 --- cellGcmSys.c
 +++ cellGcmSys.c
-@@ -3153,8 +3153,11 @@
-      * it spins on `ref` for good. Safe when the walker has left the head of
-      * the ring well behind, which is the region the guest writes next. */
-     const u32 begin = vm_read32(ctx), io_begin = gcm_ea2io(begin);
-+    /* GET can be following a JUMP into an external command buffer. Its
-+     * offset proves the ring head is consumed only when it is in the ring. */
-     if (end - (cur + 4) < GCM_FLIP_WRAP_BYTES && io_begin != 0xFFFFFFFFu &&
+@@ -2197,10 +2197,10 @@
+              * that the SPU skinning jobs release; without the wait, characters were
+              * drawn from half-skinned vertex buffers (missing knees/forearms, see-
+              * through NPC limbs, flicker). Not blocking a thread: this drain pass just
+-             * stops and the next one re-checks. A label that never arrives within
+-             * GCM_SEMA_TIMEOUT ms (default 50) is skipped as before, with a log line.
++             * stops and the next one re-checks. A positive GCM_SEMA_TIMEOUT lets a
++             * diagnostic run skip a label which never arrives.
+              * GCM_SEMA_ACQUIRE=0 restores the never-wait behaviour. */
+-            static int blk = -1; static long tmo = 50;
++            static int blk = -1; static long tmo = 0;
+             static u32 w_get = 0xFFFFFFFFu; static clock_t w_t0 = 0;
+             static unsigned long n_wait = 0, n_tmo = 0;
+             if (blk < 0) { const char* e = getenv("GCM_SEMA_ACQUIRE"); blk = e ? atoi(e) : 1;
+@@ -2223,7 +2223,7 @@
+                       g_v243c_st[4] += d; g_v243c_st[6]++;
+                       if (a.QuadPart - g_v243c_st[7] < f.QuadPart / 5000) g_v243c_st[5] += d; } }
+                 if (vm_read32(la) == v) { w_get = 0xFFFFFFFFu; continue; }
+-                if ((long)(now - w_t0) * 1000L / (long)CLOCKS_PER_SEC < tmo) { sem_blocked = 1; break; }
++                if (tmo <= 0 || (long)(now - w_t0) * 1000L / (long)CLOCKS_PER_SEC < tmo) { sem_blocked = 1; break; }
+                 n_tmo++;
+                 if (n_tmo <= 8) fprintf(stderr, "[SEMA] acquire timed out after %ld ms: label 0x%X = 0x%08X, want 0x%08X -- skipped%c",
+                                         tmo, la, vm_read32(la), v, 10);
+@@ -2231,7 +2231,7 @@
+             }
+         }
+                 }
+-                if (sem_blocked) break;
++                if (sem_blocked) { why = "semaphore"; break; }
+                 s_fifo_getoff += 4 + count * 4;
+                 continue;
+             }
+@@ -2729,7 +2729,7 @@
+       } else burned = 0; }
+ 
+     { static u32 last = 0xFFFFFFFFu; static int stuck = 0;
+-      if (s_fifo_getoff == last && s_fifo_getoff != put) {
++      if (s_fifo_getoff == last && s_fifo_getoff != put && strcmp(why, "semaphore") != 0) {
+           if (++stuck >= 8) { gcm_fifo_dump_around(s_fifo_getoff);
+                              gcm_fifo_resync_why("stuck-get", &s_fifo_getoff, put); stuck = 0; }
+       } else { stuck = 0; last = s_fifo_getoff; } }
+@@ -2799,7 +2799,7 @@
+          * writes included, so the title then waits on a reference that never
+          * comes (The Simpsons Arcade Game froze at its 4th recycle). The next
+          * pass drains to `put` and recycles then. */
+-        if (!strcmp(why, "flip") && s_fifo_getoff != put) head_consumed = 0;
++        if ((!strcmp(why, "flip") || !strcmp(why, "semaphore")) && s_fifo_getoff != put) head_consumed = 0;
+         /* Only once the title has been SEEN to overrun. Near `end` is also
+          * where a title whose callback does recycle sits just before calling
+          * it: Tornado Outbreak's steps its context through 64 KB segments of a
+@@ -2994,6 +2994,24 @@
+     return v;
+ }
+ static u32 s_flip_note_ctx = 0;   /* context of the current flip call (0 = default) */
++/* Move the producer past its flip marker. When the current ring is almost
++ * full, a jump can return it to a head that the GPU has consumed. GET may
++ * instead point into a different command buffer reached by CALL or JUMP. */
++static void gcm_advance_after_flip(u32 ctx, u32 cur, u32 end)
++{
++    const u32 begin = vm_read32(ctx);
++    const u32 io_begin = gcm_ea2io(begin);
++    const u32 consumed = s_fifo_getoff - io_begin;
++    if (begin <= cur && cur <= end && end - cur >= 8 &&
++        end - cur - 4 < GCM_FLIP_WRAP_BYTES && io_begin != 0xFFFFFFFFu &&
++        consumed >= GCM_RECYCLE_MARGIN && consumed <= end - begin) {
++        vm_write32(cur + 4, 0x20000000u | io_begin);
++        vm_write32(ctx + 8, begin);
++    } else {
++        vm_write32(ctx + 8, cur + 4);
++    }
++}
++
+ static void gcm_flip_note_into_fifo(u32 bufferId)
+ {
+     const u32 ctx = s_flip_note_ctx ? s_flip_note_ctx : s_gcm_context_ea;
+@@ -3009,7 +3027,7 @@
+         return;
+     }
+     vm_write32(cur, GCM_FLIP_NOTE | (bufferId & 7u));
+-    vm_write32(ctx + 8, cur + 4);
++    gcm_advance_after_flip(ctx, cur, end);
+ }
+ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
+ {
+@@ -3145,21 +3163,7 @@
+      * ring wraps, and the recycle above keys on them. */
+     if (cur + 8 + GCM_RECYCLE_SLACK > end || gcm_ea2io(cur) == 0xFFFFFFFFu) return 0;
+     vm_write32(cur, GCM_FLIP_MARKER | bufferId);
+-    /* Wrap here, on the guest thread, once the ring is nearly used -- what the
+-     * SDK's buffer-full callback does. Otherwise the drain thread recycles it
+-     * (see "recycled the title's own ring"), rewriting ctx->current and put
+-     * while the guest may be between advancing current and flushing: put
+-     * then lands on begin, the guest's closing fence is never executed, and
+-     * it spins on `ref` for good. Safe when the walker has left the head of
+-     * the ring well behind, which is the region the guest writes next. */
+-    const u32 begin = vm_read32(ctx), io_begin = gcm_ea2io(begin);
+-    if (end - (cur + 4) < GCM_FLIP_WRAP_BYTES && io_begin != 0xFFFFFFFFu &&
 -        s_fifo_getoff >= io_begin + GCM_RECYCLE_MARGIN) {
-+        s_fifo_getoff >= io_begin + GCM_RECYCLE_MARGIN &&
-+        s_fifo_getoff <= io_begin + (end - begin)) {
-         vm_write32(cur + 4, 0x20000000u | io_begin);   /* JUMP -> begin */
-         vm_write32(ctx + 8, begin);
-         return 1;
+-        vm_write32(cur + 4, 0x20000000u | io_begin);   /* JUMP -> begin */
+-        vm_write32(ctx + 8, begin);
+-        return 1;
+-    }
+-    vm_write32(ctx + 8, cur + 4);
++    gcm_advance_after_flip(ctx, cur, end);
+     return 1;
+ }
+ 

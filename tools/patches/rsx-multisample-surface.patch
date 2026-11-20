@@ -1,0 +1,20 @@
+--- rsx_dispatch.c
++++ rsx_dispatch.c
+@@ -526,4 +526,17 @@
+     out->color_location[3] = dma_to_location(rsx_dsp_reg(rsx, M_DMA_COLOR3));
+     out->color_target  = rsx_dsp_reg(rsx, M_RT_ENABLE);
++
++    /* A 2x diagonal multisample row holds two 32-bit samples per logical
++     * pixel. Some titles supply the full sample width in SURFACE_CLIP even
++     * though their viewport and scissor are in pixels. The Metal draw engine
++     * represents this surface as a single-sample target. */
++    const u32 sample_mode = (fmt >> 12) & 15u;
++    const u32 attachment = out->color_target == 2u ? 1u : 0u;
++    const u32 pitch = out->color_pitch[attachment];
++    if (sample_mode == 3u && out->color_format == 8u &&
++        out->clip_w && pitch == out->clip_w * 4u && !(out->clip_w & 1u)) {
++        out->clip_w /= 2u;
++    }
++
+     out->zeta_offset   = rsx_dsp_reg(rsx, M_ZETA_OFFSET);
+     out->zeta_pitch    = rsx_dsp_reg(rsx, M_ZETA_PITCH);
