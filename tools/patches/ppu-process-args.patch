@@ -1,0 +1,37 @@
+--- ppu_loader.cpp
++++ ppu_loader.cpp
+@@ -5613,8 +5613,17 @@
+         }
+ 
+-        uint32_t argv_base = 0x00B00000u;          /* scratch in the .data/heap gap */
++        // LV2 stores process arguments on the initial guest stack. A fixed
++        // low-memory address can overlap an executable's PT_LOAD segments.
+         /* argc_n argv pointers, a NULL argv terminator, then a NULL envp. */
+         uint32_t slots     = (argc_n + 2u) * 8u;
+-        uint32_t str_addr  = argv_base + ((slots + 0x1Fu) & ~0x1Fu);
++        const uint32_t pointer_bytes = (slots + 15u) & ~15u;
++        size_t bytes = pointer_bytes;
++        for (uint32_t i = 0; i < argc_n; ++i)
++            bytes += (strlen(argp[i]) + 16u) & ~(size_t)15u;
++        // Leave the caller's linkage area between the stack pointer and argv.
++        if (bytes + 0x70u >= stack_top) return -1;
++        uint32_t argv_base = (stack_top - (uint32_t)bytes) & ~15u;
++        ctx.gpr[1] = argv_base - 0x70u;
++        uint32_t str_addr = argv_base + pointer_bytes;
+         uint32_t sp_cur    = str_addr;
+         for (uint32_t a = 0; a < argc_n; a++) {
+@@ -5636,4 +5645,7 @@
+         ctx.gpr[3] = argc_n;                        /* argc */
+         ctx.gpr[4] = argv_base;                     /* argv */
++        ctx.gpr[5] = argv_base + (argc_n + 1u) * 8u; /* envp */
++        ctx.gpr[6] = 0;                             /* environment count */
++        ctx.gpr[11] = entry_opd;                     /* executable entry */
+         /* Read back: demand-committed pages can swallow a write, and a silently
+          * empty argv is hard to recognise from the guest side. */
+@@ -5647,5 +5659,5 @@
+         fprintf(stderr, "[ppu] argc=%u argv=0x%08X\n", argc_n, argv_base);
+     }
+-    fprintf(stderr, "[ppu] run: code 0x%08X, toc 0x%08X, sp 0x%08X\n", code, toc, stack_top);
++    fprintf(stderr, "[ppu] run: code 0x%08X, toc 0x%08X, sp 0x%08X\n", code, toc, (uint32_t)ctx.gpr[1]);
+     g_active_ctx = &ctx;
+     ppu_resv_register(&ctx);   /* main/entry thread: join the reservation set too */

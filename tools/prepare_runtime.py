@@ -1,0 +1,80 @@
+"""Prepare local changes against the pinned SDK in the platform build directory."""
+import subprocess
+import sys
+from pathlib import Path
+
+
+def replace_one(source, anchor, replacement):
+    if source.count(anchor) != 1:
+        raise ValueError(f"SDK sources differ at {anchor!r}")
+    return source.replace(anchor, replacement)
+
+
+def prepare(sdk, out):
+    out.mkdir(exist_ok=True)
+    args_patch = Path(__file__).parent / "patches/ppu-process-args.patch"
+    loader = subprocess.check_output(["patch", "-s", "-o", "-", sdk / "runtime/ppu/ppu_loader.cpp", args_patch], text=True)
+    anchor = '#include "ppu_recomp.h"'
+    loader = replace_one(loader, anchor, anchor + """
+extern const func_entry *nfs_selected_table;
+extern uint64_t nfs_selected_count;
+#define function_table nfs_selected_table
+#define function_table_count nfs_selected_count
+""")
+    loader_path = out / "ppu_loader.cpp"
+    if not loader_path.exists() or loader_path.read_text() != loader:
+        loader_path.write_text(loader)
+    for name, relative, patch in [
+        ("cellSaveData.c", "libs/system/cellSaveData.c", "savedata-stat-end.patch"),
+        ("sys_memory.c", "runtime/syscalls/sys_memory.c", "memory-containers.patch"),
+        ("lv2_register.c", "runtime/syscalls/lv2_register.c", "spu-group-members.patch"),
+        ("cellGcmSys.c", "libs/video/cellGcmSys.c", "gcm-flip-ring.patch"),
+        ("cellVdec.c", "libs/codec/cellVdec.c", "vdec-native-mpeg.patch"),
+    ]:
+        patch_path = Path(__file__).parent / "patches" / patch
+        patched = subprocess.check_output(["patch", "-s", "-o", "-", sdk / relative, patch_path])
+        dest = out / name
+        if not dest.exists() or dest.read_bytes() != patched:
+            dest.write_bytes(patched)
+    for relative, signature, change in [
+        ("runtime/ppu/ppu_fs.cpp", "static void host_path(char* out, size_t cap, const char* guest)",
+         "if (nfs_writable_path(guest, out, cap)) return;"),
+        ("runtime/syscalls/sys_fs.c", "void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size)",
+         "if (nfs_writable_path(ps3_path, host_path, host_path_size)) return;"),
+        ("libs/filesystem/cellFs.c", "static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)",
+         "if (nfs_writable_path(ps3_path, host_buf, buf_size)) return 0;"),
+        ("runtime/spu/spu_channels.c", "static int spu_smc_microstep(spu_context* ctx)", None),
+    ]:
+        src = sdk / relative
+        text = src.read_text()
+        if change:
+            anchor = signature + "\n{"
+            text = replace_one(text, anchor, '#include "WritableMounts.h"\n' + anchor + "\n    " + change)
+        else:
+            # stop+4 is a lifted entry. Let the indirect dispatcher resolve its
+            # currently resident image, including images uploaded by another SPU job.
+            start_recv = text.index("                uint32_t next = cont;")
+            end_recv = text.index("                g_spu_trampoline_fn = spu_indirect_branch;", start_recv)
+            text = text[:start_recv] + "                ctx->pc = cont;\n" + text[end_recv:]
+            # The reference fork also has a small instruction executor for
+            # self-modifying SPU overlays. Treat misses just like the full fallback.
+            anchor = "    if (!fn && !ctx->policy_mode && ctx->pc >= SPU_JM2_KERNEL_BASE) {"
+            text = replace_one(text, anchor, """
+    if (!fn) {
+        extern spu_fn spu_plug_lookup(spu_context *ctx, uint32_t pc);
+        fn = spu_plug_lookup(ctx, ctx->pc);
+    }
+""" + anchor)
+            start_fallback = text.index("        /* SPU_INTERP_UNLIFTED=1:")
+            end_fallback = text.index("        spu_halt(ctx);",start_fallback)
+            text = text[:start_fallback] + "        spu_interp_run(ctx, ctx->pc);\n" + text[end_fallback:]
+            start = text.index(signature)
+            end = text.index("\n}\n", start) + len("\n}")
+            text = replace_one(text, text[start:end], signature + "\n{\n    spu_interp_run(ctx, ctx->pc);\n    return 1;\n}")
+        dest = out / src.name
+        if not dest.exists() or dest.read_text() != text:
+            dest.write_text(text)
+
+
+if __name__ == "__main__":
+    prepare(Path(sys.argv[1]), Path(sys.argv[2]))

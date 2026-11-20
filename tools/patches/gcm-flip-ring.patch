@@ -1,0 +1,15 @@
+--- cellGcmSys.c
++++ cellGcmSys.c
+@@ -3153,8 +3153,11 @@
+      * it spins on `ref` for good. Safe when the walker has left the head of
+      * the ring well behind, which is the region the guest writes next. */
+     const u32 begin = vm_read32(ctx), io_begin = gcm_ea2io(begin);
++    /* GET can be following a JUMP into an external command buffer. Its
++     * offset proves the ring head is consumed only when it is in the ring. */
+     if (end - (cur + 4) < GCM_FLIP_WRAP_BYTES && io_begin != 0xFFFFFFFFu &&
+-        s_fifo_getoff >= io_begin + GCM_RECYCLE_MARGIN) {
++        s_fifo_getoff >= io_begin + GCM_RECYCLE_MARGIN &&
++        s_fifo_getoff <= io_begin + (end - begin)) {
+         vm_write32(cur + 4, 0x20000000u | io_begin);   /* JUMP -> begin */
+         vm_write32(ctx + 8, begin);
+         return 1;

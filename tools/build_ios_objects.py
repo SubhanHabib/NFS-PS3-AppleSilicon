@@ -25,13 +25,15 @@ def run(build, label, *command):
 def prepare_elf(source, rpcs3, build):
     if source.is_dir():
         game = source if source.name == "PS3_GAME" else source / "PS3_GAME"
-        source = game / "USRDIR" / "EBOOT.elf"
+        source = game / "USRDIR" / "EBOOT.BIN"
         if not source.exists():
-            source = source.with_name("EBOOT.BIN")
+            source = source.with_name("EBOOT.elf")
     with source.open("rb") as stream:
         magic = stream.read(4)
     if magic == b"\x7fELF":
-        return source
+        private_elf = build / "EBOOT.elf"
+        shutil.copyfile(source, private_elf)
+        return private_elf
     if magic != b"SCE\0" or not rpcs3:
         raise ValueError("Provide a decrypted ELF or supply --rpcs3 for a retail EBOOT.BIN.")
     private_copy = build / "EBOOT.BIN"
@@ -64,8 +66,7 @@ def build_objects(args, build):
 
     tool("find", "find_functions", elf, "--json", "-o", "functions.json")
     tool("imports", "gen_imports", elf, "-o", "imports.json")
-    tool("ppu", "ppu_lifter", elf, "--functions", "functions.json", "--hle-stubs", "imports.json",
-         "--jobs", "3", "-o", "ppu")
+    run(build, "ppu", sys.executable, Path(__file__).with_name("lift_ppu.py").resolve(), build, sdk, elf)
     try:
         tool("spu-images", "extract_spu_images", elf, "-o", "images")
     except RuntimeError:

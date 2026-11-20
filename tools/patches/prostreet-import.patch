@@ -1,0 +1,119 @@
+--- disc_import.c
++++ disc_import.c
+@@ -46,8 +46,8 @@
+ 
+ /* The EBOOT this build was generated from (installer/infamous.toml eboot_sha256)
+  * and the retail SELF it comes from. */
+-static const char k_elf_sha256[]  = "095d851432f3b55179cd725b46838ffedb3e5eb9f73889e52b6f11f3d3f494fd";
+-static const char k_self_sha256[] = "e47bfc06b2d91ddb464dff821d6262d4375bd13f5e51f792e8b231fcb2bbde01";
++static const char k_elf_sha256[]  = "43a4c91b8fd00c27062446553cd121478aebfc76d571ca3d60f8a1298fbb4575";
++static const char k_self_sha256[] = "07c98e0b0ebe6f0e28786f94804816a3687aab6afc86ef6f02c9e3632af477f8";
+ 
+ #define SECTOR 2048ull
+ 
+@@ -105,7 +105,7 @@
+     ssize_t r;
+     while (b && (r = read(fd, b, B)) > 0) CC_SHA256_Update(&c, b, (CC_LONG)r);
+     close(fd);
+-    if (!b) return -1;
++    if (!b || r < 0) { free(b); return -1; }
+     free(b);
+     uint8_t h[CC_SHA256_DIGEST_LENGTH];
+     CC_SHA256_Final(h, &c);
+@@ -808,9 +808,9 @@
+ 
+ static di_status check_title(const di_info* info, char* err, size_t en)
+ {
+-    if (strcmp(info->title_id, DI_TITLE_ID) != 0)
++    if (strcmp(info->title_id, DI_TITLE_ID) != 0 || strcmp(info->version, "01.00") != 0)
+         return fail(err, en, DI_ERR_WRONG_GAME,
+-                    "This is \"%s\" (%s). This app needs inFamous, the European disc (" DI_TITLE_ID ").",
++                    "This is \"%s\" (%s). This app needs ProStreet, the European disc (" DI_TITLE_ID ").",
+                     info->title, info->title_id);
+     return DI_OK;
+ }
+@@ -819,8 +819,8 @@
+ {
+     if (strcmp(hex, k_self_sha256) != 0)
+         return fail(err, en, DI_ERR_WRONG_GAME,
+-                    "This inFamous disc has a different EBOOT.BIN from the one this app was made for. "
+-                    "It needs the European disc (" DI_TITLE_ID "), version 01.01, without updates.");
++                    "This ProStreet disc has a different EBOOT.BIN from the one this app was made for. "
++                    "It needs the European disc (" DI_TITLE_ID "), version 01.00, without updates.");
+     return DI_OK;
+ }
+ 
+@@ -909,7 +909,7 @@
+     struct stat st;
+     if (stat(from, &st) != 0) return fail(err, en, DI_ERR_OPEN, "Can't read %s.", label);
+     unlink(to);
+-    if (clonefile(from, to, 0) == 0)   /* same APFS volume: instant */
++    if (clonefile(from, to, CLONE_NOFOLLOW) == 0)   /* same APFS volume: instant */
+         return tick(p, (uint64_t)st.st_size, label) ? DI_ERR_CANCELLED : DI_OK;
+     const int in = open(from, O_RDONLY);
+     if (in < 0) return fail(err, en, DI_ERR_OPEN, "Can't read %s (%s).", label, strerror(errno));
+@@ -945,6 +945,9 @@
+     while (s == DI_OK && (e = fts_read(f))) {
+         if (e->fts_level == 0) continue;
+         if (e->fts_level == 1 && !disc_top(e->fts_name)) { if (e->fts_info == FTS_D) fts_set(f, e, FTS_SKIP); continue; }
++        if (e->fts_info == FTS_ERR || e->fts_info == FTS_DNR || e->fts_info == FTS_NS) {
++            s = fail(err, en, DI_ERR_OPEN, "Cannot read %s.", e->fts_name); break;
++        }
+         if (skip_name(e->fts_name)) continue;
+         char to[4096];
+         snprintf(to, sizeof to, "%s%s", dst, e->fts_path + rl);
+@@ -1006,6 +1009,7 @@
+     di_info info;
+     di_status st = di_probe(src, dkey, &info, err, en);
+     if (st != DI_OK) return st;
++    if (di_installed(dest_root, NULL, 0)) return DI_OK;
+ 
+     char tmp[2048], fin[2048];
+     snprintf(tmp, sizeof tmp, "%s/" DI_TITLE_ID ".importing", dest_root);
+--- disc_import.h
++++ disc_import.h
+@@ -2,9 +2,9 @@
+  *
+  * Turns the player's own copy of the game into the folder the runtime reads:
+  *
+- *   <dest_root>/BCES00220/PS3_DISC.SFB
+- *   <dest_root>/BCES00220/PS3_GAME/...            (copied from the disc)
+- *   <dest_root>/BCES00220/PS3_GAME/USRDIR/EBOOT.elf  (decrypted EBOOT.BIN)
++ *   <dest_root>/BLES00175/PS3_DISC.SFB
++ *   <dest_root>/BLES00175/PS3_GAME/...            (copied from the disc)
++ *   <dest_root>/BLES00175/PS3_GAME/USRDIR/EBOOT.elf  (decrypted EBOOT.BIN)
+  *
+  * The source is a disc image (.iso, decrypted or a 1:1 dump plus its disc key)
+  * or a folder dump (a folder holding PS3_GAME). The result is checked against
+@@ -15,7 +15,7 @@
+  * (eboot_key.h, made by import_cli make-key, not in git). A build without it
+  * can still import a folder dump that already has EBOOT.elf.
+  *
+- * The work happens in <dest_root>/BCES00220.importing and is renamed into
++ * The work happens in <dest_root>/BLES00175.importing and is renamed into
+  * place at the end, so a stopped import never looks finished.
+  *
+  * Plain C, no UI. Used by the iOS shell, the macOS app and import_cli. */
+@@ -28,7 +28,7 @@
+ extern "C" {
+ #endif
+ 
+-#define DI_TITLE_ID "BCES00220"
++#define DI_TITLE_ID "BLES00175"
+ 
+ typedef enum {
+     DI_OK = 0,
+@@ -68,11 +68,11 @@
+  * and the image is encrypted, a <image>.dkey next to it is tried. */
+ di_status di_probe(const char* src, const char* dkey, di_info* out, char* err, size_t errlen);
+ 
+-/* Import src into dest_root/BCES00220 (see the top of this file). */
++/* Import src into dest_root/BLES00175 (see the top of this file). */
+ di_status di_import(const char* src, const char* dkey, const char* dest_root,
+                     const di_callbacks* cb, char* err, size_t errlen);
+ 
+-/* 1 if dest_root/BCES00220 holds a finished import (EBOOT.elf present and
++/* 1 if dest_root/BLES00175 holds a finished import (EBOOT.elf present and
+  * the expected file). elf_out (optional) gets its path. */
+ int di_installed(const char* dest_root, char* elf_out, size_t elf_out_len);
+ 

@@ -1,0 +1,138 @@
+--- cellVdec.c
++++ cellVdec.c
+@@ -8,4 +8,6 @@
+ 
+ #include "cellVdec.h"
++#include "MpegVideo.h"
++#include <errno.h>
+ #include <stdio.h>
+ #include <string.h>
+@@ -22,4 +24,7 @@
+     int in_use;
+     u32 codecType;
++    NfsMpegVideo* mpeg;
++    NfsMpegInfo mpeg_info;
++    u32 work_addr, work_size, work_bias;
+     u32 cbFunc;         /* guest EA of the callback's OPD */
+     u32 cbArg;          /* guest EA handed back to it     */
+@@ -93,4 +98,14 @@
+         if (!s_vdec[i].in_use) {
+             memset(&s_vdec[i], 0, sizeof(VdecSlot));
++            if (codec_type == 0) {
++                if (!res) return (s32)CELL_VDEC_ERROR_ARG;
++                s_vdec[i].work_addr = vm_read32(GUEST_EA(res));
++                s_vdec[i].work_size = vm_read32(GUEST_EA(res) + 4);
++                if (!s_vdec[i].work_addr || s_vdec[i].work_size < 0x200u ||
++                    (uint64_t)s_vdec[i].work_addr + s_vdec[i].work_size >
++                    (ppu_vm_size ? (uint64_t)ppu_vm_size : (1ull << 32))) return (s32)CELL_VDEC_ERROR_ARG;
++            }
++            if (codec_type == 0 && !(s_vdec[i].mpeg = nfs_mpeg_open()))
++                return (s32)CELL_VDEC_ERROR_FATAL;
+             s_vdec[i].in_use = 1;
+             s_vdec[i].codecType = codec_type;
+@@ -112,4 +127,6 @@
+         return (s32)CELL_VDEC_ERROR_ARG;
+ 
++    nfs_mpeg_close(s_vdec[handle].mpeg);
++    s_vdec[handle].mpeg = NULL;
+     s_vdec[handle].in_use = 0;
+     return CELL_OK;
+@@ -123,4 +140,5 @@
+         return (s32)CELL_VDEC_ERROR_ARG;
+ 
++    if (s_vdec[handle].mpeg) nfs_mpeg_reset(s_vdec[handle].mpeg);
+     s_vdec[handle].seqStarted = 1;
+     return CELL_OK;
+@@ -134,4 +152,10 @@
+         return (s32)CELL_VDEC_ERROR_ARG;
+ 
++    if (s_vdec[handle].mpeg) {
++        int n = nfs_mpeg_send(s_vdec[handle].mpeg, NULL, NULL);
++        if (n == -EAGAIN) return (s32)CELL_VDEC_ERROR_BUSY;
++        if (n < 0) return (s32)CELL_VDEC_ERROR_AU;
++        while (n-- > 0) vdec_notify(handle, CELL_VDEC_MSG_TYPE_PICOUT, CELL_OK);
++    }
+     s_vdec[handle].seqStarted = 0;
+ 
+@@ -168,4 +192,16 @@
+            (unsigned long long)au.pts);
+ 
++    if (v->mpeg) {
++        if (!au.startAddr || (uint64_t)au.startAddr + au.size > (ppu_vm_size ? (uint64_t)ppu_vm_size : (1ull << 32)))
++            return (s32)CELL_VDEC_ERROR_ARG;
++        NfsMpegInfo meta = {au.startAddr, au.size, au.pts, au.dts, au.userData, 0, 0};
++        int n = nfs_mpeg_send(v->mpeg, vm_base + au.startAddr, &meta);
++        if (n == -EAGAIN) return (s32)CELL_VDEC_ERROR_BUSY;
++        if (n < 0) return (s32)CELL_VDEC_ERROR_AU;
++        ++v->auCount;
++        vdec_notify(handle, CELL_VDEC_MSG_TYPE_AUDONE, CELL_OK);
++        while (n-- > 0) vdec_notify(handle, CELL_VDEC_MSG_TYPE_PICOUT, CELL_OK);
++        return CELL_OK;
++    }
+     /* Step 1: Report AU consumed */
+     vdec_notify(handle, CELL_VDEC_MSG_TYPE_AUDONE, CELL_OK);
+@@ -211,10 +247,10 @@
+ #define VDEC_INFO_EA(h)  (VDEC_ITEM_EA(h) + 0x80u)
+ 
+-static void vdec_write_item(CellVdecHandle handle)
++static void vdec_write_item(CellVdecHandle handle, u32 it)
+ {
+     const VdecSlot* v = &s_vdec[handle];
+     const CellVdecPicItem* p = &v->lastPic;
+-    u32 it = VDEC_ITEM_EA(handle), info = VDEC_INFO_EA(handle);
+-    for (u32 o = 0; o < 0x100; o += 4) vm_write32(it + o, 0);
++    u32 info = it + 0x80u;
++    for (u32 o = 0; o < (v->mpeg ? 0x200u : 0x100u); o += 4) vm_write32(it + o, 0);
+     vm_write32(it + 0x00, v->codecType);
+     vm_write32(it + 0x04, p->startAddr);
+@@ -235,4 +271,12 @@
+     vm_write16(info + 0, p->width);
+     vm_write16(info + 2, p->height);
++    if (v->mpeg) {
++        vm_write8(info + 4, 1);
++        vm_write8(info + 5, v->mpeg_info.rate_code);
++        vm_write8(info + 6, v->mpeg_info.progressive);
++        vm_write8(info + 18, v->mpeg_info.picture_type);
++        vm_write8(info + 20, 3);
++        vm_write8(info + 24, v->mpeg_info.progressive);
++    }
+ }
+ 
+@@ -244,8 +288,21 @@
+     if (handle >= MAX_VDEC || !s_vdec[handle].in_use || !out)
+         return (s32)CELL_VDEC_ERROR_ARG;
+-    if (!s_vdec[handle].hasPic)
+-        return (s32)CELL_VDEC_ERROR_EMPTY;
+-    vdec_write_item(handle);
+-    vm_write32(out, VDEC_ITEM_EA(handle));
++    VdecSlot *slot = &s_vdec[handle];
++    if (slot->mpeg) {
++        NfsMpegInfo meta;
++        if (!nfs_mpeg_peek(slot->mpeg, &meta)) return (s32)CELL_VDEC_ERROR_EMPTY;
++        slot->mpeg_info = meta;
++        slot->lastPic = (CellVdecPicItem){.startAddr = 0, .size = meta.size,
++            .pts = meta.pts, .dts = meta.dts, .userData = meta.user,
++            .width = (u16)meta.width, .height = (u16)meta.height};
++    } else if (!slot->hasPic) return (s32)CELL_VDEC_ERROR_EMPTY;
++    u32 it = VDEC_ITEM_EA(handle);
++    if (slot->mpeg) {
++        if (slot->work_bias > slot->work_size - 0x200u) slot->work_bias = 0;
++        it = slot->work_addr + slot->work_bias;
++        slot->work_bias += 0x200u;
++    }
++    vdec_write_item(handle, it);
++    vm_write32(out, it);
+     return CELL_OK;
+ }
+@@ -264,4 +321,11 @@
+         return (s32)CELL_VDEC_ERROR_ARG;
+     VdecSlot* v = &s_vdec[handle];
++    if (v->mpeg) {
++        if (ppu_vm_size && dst >= ppu_vm_size) return (s32)CELL_VDEC_ERROR_ARG;
++        int rc = nfs_mpeg_take(v->mpeg, dst ? vm_base + dst : NULL, (ppu_vm_size ? (uint64_t)ppu_vm_size : (1ull << 32)) - dst,
++                               vm_read32(fmt_ea), vm_read32(fmt_ea+4), vm_read8(fmt_ea+8));
++        if (rc == -EAGAIN) return (s32)CELL_VDEC_ERROR_EMPTY;
++        return rc < 0 ? (s32)CELL_VDEC_ERROR_ARG : CELL_OK;
++    }
+     if (!v->hasPic)
+         return (s32)CELL_VDEC_ERROR_EMPTY;

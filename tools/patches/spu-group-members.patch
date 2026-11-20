@@ -1,0 +1,69 @@
+--- lv2_register.c
++++ lv2_register.c
+@@ -358,6 +358,7 @@
+     uint32_t id;
+     int      state;
+     uint32_t num_threads;
++    uint32_t initialized_threads;
+     uint32_t thread_indices[8];  /* table index into s_spu_threads */
+     char     name[32];
+     int32_t  exit_status;        /* final ppu-side status the group reports */
+@@ -574,6 +575,20 @@
+         fflush(stderr);
+         ctx->gpr[3] = (uint64_t)(int64_t)-1;
+         return -1;
++    }
++    if (thread_num >= 256u) {
++        ctx->gpr[3] = (int32_t)CELL_EINVAL;
++        return (int32_t)CELL_EINVAL;
++    }
++    if (g->initialized_threads >= g->num_threads || g->initialized_threads >= 8) {
++        ctx->gpr[3] = (int32_t)CELL_EBUSY;
++        return (int32_t)CELL_EBUSY;
++    }
++    for (unsigned slot = 0; slot < g->initialized_threads; slot++) {
++        if (s_spu_threads[g->thread_indices[slot]].index == thread_num) {
++            ctx->gpr[3] = (int32_t)CELL_EBUSY;
++            return (int32_t)CELL_EBUSY;
++        }
+     }
+     spu_thread_t* t = spu_alloc_thread();
+     if (!t) {
+@@ -629,8 +644,8 @@
+         fflush(stderr);
+     }
+ 
+-    if (thread_num < 8)
+-        g->thread_indices[thread_num] = (uint32_t)(t - s_spu_threads);
++    /* Logical SPU numbers can be sparse. Keep the group's runnable members dense. */
++    g->thread_indices[g->initialized_threads++] = (uint32_t)(t - s_spu_threads);
+ 
+     /* EXPERIMENT (YDKJ_SPUREADY): the lifted libsre cellSpursInitialize busy-polls the
+      * SPU-thread descriptor field at img_ea+0x38 (e.g. 0x101671A8) for a non-zero
+@@ -1225,7 +1240,7 @@
+     int spawned = 0;
+     int instant = 0;
+     int nofb    = 0;   /* subset of `instant` that had no fallback at all */
+-    for (uint32_t i = 0; i < g->num_threads && i < 8; i++) {
++    for (uint32_t i = 0; i < g->initialized_threads && i < 8; i++) {
+         uint32_t idx = g->thread_indices[i];
+         if (idx >= MAX_SPU_THREADS) continue;
+         spu_thread_t* t = &s_spu_threads[idx];
+@@ -1467,7 +1482,7 @@
+      * back results. */
+     if (g->state == SPU_GROUP_STATE_RUNNING) {
+         int32_t worst = 0;
+-        for (int i = 0; i < 8 && i < (int)g->num_threads; i++) {
++        for (int i = 0; i < 8 && i < (int)g->initialized_threads; i++) {
+             uint32_t idx = g->thread_indices[i];
+             if (idx >= MAX_SPU_THREADS) continue;
+             spu_thread_t* t = &s_spu_threads[idx];
+@@ -1546,7 +1561,7 @@
+     }
+     spu_group_t* g = spu_find_group(id);
+     if (g) {
+-        for (int i = 0; i < 8 && i < (int)g->num_threads; i++) {
++        for (int i = 0; i < 8 && i < (int)g->initialized_threads; i++) {
+             uint32_t idx = g->thread_indices[i];
+             if (idx < MAX_SPU_THREADS) {
+                 spu_thread_t* t = &s_spu_threads[idx];

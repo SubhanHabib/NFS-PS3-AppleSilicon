@@ -1,0 +1,15 @@
+--- a/cellSaveData.c
++++ b/cellSaveData.c
+@@ -951,6 +951,12 @@
+         return CELL_SAVEDATA_ERROR_CBRESULT;
+     }
+ 
++    /* A stat callback can finish a probe before any save files are changed. */
++    if (cbResult.result == CELL_SAVEDATA_CBRESULT_OK_LAST) {
++        free(fileList);
++        return CELL_OK;
++    }
++
+     /* Write PARAM.SFO if stat set provided params and we're saving */
+     if (is_save && statSet.setParam) {
+         ensure_dirs(save_path);

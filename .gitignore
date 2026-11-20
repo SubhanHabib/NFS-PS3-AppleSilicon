@@ -15,3 +15,15 @@ EBOOT.BIN
 *.ipa
 *.a
 *.o
+*.app/
+*.bin
+*.BIN
+*.ELF
+*.dylib
+*.xcresult/
+eboot_key.h
+key_vault.cpp
+ppu_recomp*.cpp
+ppu_recomp.h
+spu_recomp.[ch]
+spu_workloads.c

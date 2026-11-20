@@ -1,0 +1,204 @@
+"""Build native SPU functions for verified flat jobs stored in PPU ELF segments."""
+import struct
+
+# File offset, guest local-store origin (None for relocatable jobs), size, entry offset.
+# These are keyed to the ELF hashes in titles.py. Input bytes always come from that ELF.
+JOBS = {
+    "carbon": [(0xA01A00, 0x80, 0x2BA0, 0x1E60)],
+    "prostreet": [(0xC17580, 0x80, 0x2A00, 0x1D00)],
+    "undercover": [(0xD2BA00, 0x80, 0x2780, 0x1C10)],
+}
+
+
+def sized_jobs(elf, fixed_offset):
+    """Find aligned EA descriptors carrying signatures, entry offset and byte length."""
+    found = []
+    for offset in range(0, len(elf) - 128, 128):
+        header = struct.unpack_from(">8I", elf, offset)
+        entry, size = header[4:6]
+        # Each signature word is an ILA targeting r2. Bit 24 belongs to its
+        # immediate, so both 0x42 and 0x43 are valid first bytes.
+        if not all((word & 0xfe00007f) == 0x42000002 for word in header[:4]):
+            continue
+        if (header[7] == 0x80000080 and 0x20 <= entry < size <= 0x40000
+                and entry % 4 == 0 and offset + size <= len(elf) and offset != fixed_offset):
+            found.append((offset, None, size, entry))
+    return found
+
+
+def jobs_for(slug, elf):
+    if slug not in JOBS:
+        return []
+    fixed = JOBS[slug][0]
+    sized = sized_jobs(elf, fixed[0])
+    if slug == "undercover":
+        return [fixed, *sized]
+    # Each retail bank ends at a verified embedded ELF. Carbon also embeds
+    # its fixed-address manager between two variable-address job groups.
+    begin, end = {"prostreet": (0xb7be80, 0xba8680), "carbon": (0x9da180, 0xa08600)}[slug]
+    if elf[end:end+4] != b"\x7fELF":
+        raise ValueError(f"Unexpected end of {slug} job bank.")
+    offsets = []
+    for offset in range(begin, end, 128):
+        words = struct.unpack_from(">8I", elf, offset)
+        if words[0] == words[3] and words[4:] == (0x20, 0, 0, 0x40):
+            offsets.append(offset)
+    boundaries = [*offsets, end]
+    if begin < fixed[0] < end:
+        boundaries.append(fixed[0])
+        boundaries.sort()
+    jobs = [(a, None, b-a, 0x20) for a, b in zip(boundaries, boundaries[1:]) if a != fixed[0]]
+    return [fixed, *jobs, *sized]
+
+
+def guest_address(elf, offset, size):
+    table = struct.unpack_from(">Q",elf,32)[0]
+    stride, count = struct.unpack_from(">HH",elf,54)
+    for i in range(count):
+        kind, _, file, va, _, n, _, _ = struct.unpack_from(">II6Q",elf,table+i*stride)
+        if kind == 1 and file <= offset and offset + size <= file + n:
+            return va + offset - file
+    raise ValueError("SPU job crosses a PPU load segment.")
+
+
+def switch_targets(code, base, insns):
+    """Recover relative switch tables placed immediately after an indirect branch."""
+    targets = set()
+    for ins in insns[:-1]:
+        if ins.mnemonic != "bi":
+            continue
+        table = ins.addr + 4
+        # EA's packed table starts with the distance to its first case. Check
+        # the whole table before using any entry as a native function boundary.
+        size = struct.unpack_from(">I", code, table - base)[0]
+        if size % 4 or size < 8 or size > 0x400 or table - base + size > len(code):
+            continue
+        entries = struct.unpack_from(f">{size // 4}i", code, table - base)
+        cases = {table + delta for delta in entries}
+        if all(case % 4 == 0 and base + 0x20 <= case < base + len(code)
+               and not table <= case < table + size for case in cases):
+            targets.update(cases)
+    return targets
+
+
+def absolute_switch_targets(code, base, insns):
+    """Recognize EA's inline table of linked SPU local-store addresses."""
+    if len(code) < 32:
+        return set()
+    descriptor = struct.unpack_from(">8I", code)
+    if descriptor[7] != 0x80000080 or descriptor[4] != 0x30:
+        return set()
+    preferred_origin = descriptor[7] & 0x3ffff
+    targets = set()
+    for index, ins in enumerate(insns[:-1]):
+        if ins.mnemonic != "bi":
+            continue
+        window = insns[max(0, index - 12):index]
+        # An unsigned bounds check branches to the default before the BI.
+        # The inclusive maximum from CLGTI gives the exact table size.
+        for guard_index, guard in enumerate(window):
+            if guard.mnemonic != "clgti":
+                continue
+            result, _, maximum = (part.strip() for part in guard.operands.split(","))
+            count = int(maximum, 0) + 1
+            if not 2 <= count <= 256:
+                continue
+            if not any(branch.mnemonic in {"brnz", "binz"} and branch.operands.split(",")[0].strip() == result
+                       for branch in window[guard_index + 1:]):
+                continue
+            start = ins.addr + 4 - base
+            end = start + 4 * count
+            if end > len(code):
+                continue
+            offsets = {addr - preferred_origin for addr in struct.unpack_from(f">{count}I", code, start)}
+            if all(off % 4 == 0 and 0x20 <= off < len(code) and not start <= off < end
+                   for off in offsets):
+                targets.update(base + off for off in offsets)
+    return targets
+
+
+def lift_job_manager(work, sdk, slug):
+    from build_spu_workloads import debase_includes
+    from find_spu_functions import detect_functions
+    from spu_disasm import disassemble_spu
+    from spu_lifter import SPULifter, compute_bi_r0_jumps, compute_link_returns
+
+    elf = (work/"EBOOT.elf").read_bytes()
+    lookups = []
+    for i, (offset, origin, size, entry) in enumerate(jobs_for(slug, elf)):
+        # Retain the name of the initial target across incremental builds.
+        name = slug+"_job" + (str(i) if i else "")
+        dest = work/"title-spu"/name
+        dest.mkdir(exist_ok=True)
+        code = elf[offset:offset+size]
+        base = origin or 0
+        va = guest_address(elf, offset, size)
+        detected, _ = detect_functions(code, base_override=base, raw=True, verbose=False)
+        insns = disassemble_spu(code,base)
+        starts = sorted({base+0x20,base+entry,*(a for a,_ in detected if base+0x20 <= a < base+size)})
+        candidates = set(starts) | switch_targets(code, base, insns) | absolute_switch_targets(code, base, insns)
+        # Indirect returns from a different overlay resolve through the native
+        # registry. Include call continuations and code following tail branches.
+        for index, ins in enumerate(insns[:-1]):
+            if ins.mnemonic in {"brsl","brasl","bisl","bisled","bi","bra","br"}:
+                j = index+1
+                while j+1 < len(insns) and insns[j].mnemonic in {"nop","lnop"}:
+                    if insns[j].addr >= base+0x20:
+                        candidates.add(insns[j].addr)
+                    j += 1
+                if base+0x20 <= insns[j].addr < base+size:
+                    candidates.add(insns[j].addr)
+        starts = sorted(candidates)
+        bounds = list(zip(starts,starts[1:]+[base+size]))
+        lifter = SPULifter(prefix=name+"_")
+        lifter.reloc = origin is None
+        lifter.bi_r0_jump = compute_bi_r0_jumps(insns,bounds)
+        lifter.link_return = compute_link_returns(insns,bounds)
+        lifter.func_starts = set(starts)
+        for a,b in bounds:
+            lifter.lift_function(insns,a,b)
+        (dest/"spu_recomp.h").write_text(lifter.emit_header())
+        src = lifter.emit_source("spu_recomp.h")
+        src = '#include <stdint.h>\nextern _Thread_local uint32_t g_spu_frag_delta;\n' + src
+        base_check = f"if (load != {base}) continue;" if origin is not None else "if (load & 127) continue;"
+        src += f"""
+#include "spu_interp.h"
+extern unsigned char *vm_base;
+spu_lifted_fn {name}_lookup(spu_context *ctx, uint32_t pc) {{
+    if (!vm_base) return NULL;
+    const uint8_t *original = vm_base + 0x{va:x};
+    for (const spu_func_entry *entry = spu_function_table; entry->func; ++entry) {{
+        uint32_t off = entry->addr - 0x{base:x};
+        if (off > pc) continue;
+        uint32_t load = pc - off;
+        {base_check}
+        if (load + 0x{size:x} > SPU_LS_SIZE) continue;
+        uint32_t end = entry[1].func ? entry[1].addr - 0x{base:x} : 0x{size:x};
+        if (end <= off || end > 0x{size:x}) continue;
+        if (memcmp(ctx->ls + load + 0x10, original + 0x10, 0x10) ||
+            memcmp(ctx->ls + pc, original + off, end - off)) continue;
+        if (memcmp(ctx->ls + load + 0x20, original + 0x20, 128)) continue;
+        g_spu_frag_delta = load - 0x{base:x};
+        return entry->func;
+    }}
+    return NULL;
+}}
+"""
+        (dest/"spu_recomp.c").write_text(src)
+        for path in (dest/"spu_recomp.c",dest/"spu_recomp.h"):
+            debase_includes(str(path))
+        lookups.append(name+"_lookup")
+
+    if not lookups:
+        return
+    reg = work/"title-spu/spu_workloads.c"
+    text = reg.read_text()
+    anchor = f"void {slug}_spu_register(void)\n{{"
+    if text.count(anchor) != 1:
+        raise ValueError("Missing title's SPU register function.")
+    helper = ['#include "spu_interp.h"', 'extern void nfs_set_overlay_lookup(spu_lifted_fn (*)(spu_context *,uint32_t));']
+    helper += [f'extern spu_lifted_fn {fn}(spu_context *,uint32_t);' for fn in lookups]
+    helper += [f'static spu_lifted_fn lookup_jobs(spu_context *ctx, uint32_t pc) {{', '    spu_lifted_fn fn;']
+    helper += [f'    if ((fn = {fn}(ctx, pc))) return fn;' for fn in lookups]
+    helper += ['    return NULL;', '}']
+    reg.write_text(text.replace(anchor,'\n'.join(helper)+'\n'+anchor+'\n    nfs_set_overlay_lookup(lookup_jobs);'))
