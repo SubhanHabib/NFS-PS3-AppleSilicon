@@ -18,6 +18,8 @@ All three games registered 1280 × 720 display buffers in the simulator. The mob
 
 All three revisions registered 1280 × 720 display buffers in the simulator. The mobile Metal view scales this 16:9 picture to fit the screen. Individual effects can render at other resolutions.
 
+In build 5, ProStreet averaged 60.23 visibly different road frames per second during a 60.007-second Portland Sector Shootout drive on iPhone 18 Pro Simulator. The simulated audio device received every requested frame. Carbon completed both Main Street laps in 3:07.64 on iPhone 17e Simulator. Its car and HUD remained visible throughout the measured race opening. Some sections of street and buildings still disappear during the longer race. Build 5 gameplay figures are simulator measurements.
+
 ## What the player does
 
 Open the app, choose the ISO or the folder containing `PS3_GAME` in Files, then wait for import to finish. The importer identifies the disc, checks the executable, and installs the personal game files in the app's data container. Reopening the app lists installed games. Game files and the game cache use separate directories. A matching encrypted sector image needs its own disc key. Encrypted media have not been tested.
