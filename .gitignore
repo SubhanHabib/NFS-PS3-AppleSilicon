@@ -1,0 +1,17 @@
+.DS_Store
+__pycache__/
+/build/
+/private/
+/generated/
+PS3_GAME/
+PS3_DISC.SFB
+EBOOT.BIN
+*.iso
+*.elf
+*.self
+*.sprx
+*.prx
+*.dkey
+*.ipa
+*.a
+*.o
