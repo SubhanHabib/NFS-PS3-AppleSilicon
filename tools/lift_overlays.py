@@ -89,30 +89,44 @@ def absolute_switch_targets(code, base, insns):
     if descriptor[7] != 0x80000080 or descriptor[4] != 0x30:
         return set()
     preferred_origin = descriptor[7] & 0x3ffff
+    branches_into_table = {}
+    for index, branch in enumerate(insns):
+        if branch.mnemonic != "brz":
+            continue
+        reg, dest = (part.strip() for part in branch.operands.split(","))
+        target = int(dest, 0)
+        before = insns[max(0, index - 14):index]
+        table_address = preferred_origin + target + 4 - base
+        # The compiler can branch over an entire epilogue to the dispatch BI.
+        # An ILA naming the following table ties that distant guard to the BI.
+        if any(op.mnemonic == "ila" and int(op.operands.split(",")[1], 0) == table_address
+               for op in before):
+            branches_into_table.setdefault(target, []).append((reg, before))
+
     targets = set()
     for index, ins in enumerate(insns[:-1]):
         if ins.mnemonic != "bi":
             continue
-        window = insns[max(0, index - 12):index]
-        # An unsigned bounds check branches to the default before the BI.
-        # The inclusive maximum from CLGTI gives the exact table size.
-        for guard_index, guard in enumerate(window):
-            if guard.mnemonic != "clgti":
-                continue
-            result, _, maximum = (part.strip() for part in guard.operands.split(","))
-            count = int(maximum, 0) + 1
+        local = insns[max(0, index - 12):index]
+        guards = []
+        for i, guard in enumerate(local):
+            if guard.mnemonic == "clgti":
+                result = guard.operands.split(",")[0].strip()
+                if any(branch.mnemonic in {"brnz", "binz"} and branch.operands.split(",")[0].strip() == result
+                       for branch in local[i+1:]):
+                    guards.append(guard)
+        for reg, before in branches_into_table.get(ins.addr, []):
+            guards.extend(op for op in before if op.mnemonic == "clgti" and op.operands.split(",")[0].strip() == reg)
+        for guard in guards:
+            count = int(guard.operands.split(",")[2], 0) + 1
             if not 2 <= count <= 256:
-                continue
-            if not any(branch.mnemonic in {"brnz", "binz"} and branch.operands.split(",")[0].strip() == result
-                       for branch in window[guard_index + 1:]):
                 continue
             start = ins.addr + 4 - base
             end = start + 4 * count
             if end > len(code):
                 continue
             offsets = {addr - preferred_origin for addr in struct.unpack_from(f">{count}I", code, start)}
-            if all(off % 4 == 0 and 0x20 <= off < len(code) and not start <= off < end
-                   for off in offsets):
+            if all(off % 4 == 0 and 0x20 <= off < len(code) and not start <= off < end for off in offsets):
                 targets.update(base + off for off in offsets)
     return targets
 

@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from lift_ppu import executable_end, saved_toc_slot
-from lift_overlays import switch_targets
+from lift_overlays import absolute_switch_targets, switch_targets
 
 
 class PpuELFTests(unittest.TestCase):
@@ -31,6 +31,33 @@ class PpuELFTests(unittest.TestCase):
 
 
 class SpuSwitchTests(unittest.TestCase):
+    def test_absolute_switch_with_near_or_distant_bounds_check(self):
+        base = 0x200
+        origin = 0x80
+        table = 0x84
+        image = bytearray(256)
+        struct.pack_into(">8I", image, 0, 0, 0, 0, 0, 0x30, 0, 0, 0x80000080)
+        struct.pack_into(">2I", image, table, origin + 0xa0, origin + 0xc0)
+
+        def op(offset, mnemonic, operands=""):
+            return SimpleNamespace(addr=base + offset, mnemonic=mnemonic, operands=operands)
+
+        dispatch = [op(table - 4, "bi", "$7"), op(table, "stop")]
+        expected = {base + 0xa0, base + 0xc0}
+        for guard in ("brnz", "binz"):
+            with self.subTest(guard=guard):
+                near = [op(0x70, "clgti", "$3, $2, 1"), op(0x74, guard, "$3, $9")]
+                self.assertEqual(absolute_switch_targets(image, base, near + dispatch), expected)
+
+        def distant(table_pointer, reg):
+            head = [op(0x28, "clgti", "$3, $2, 1"), op(0x2c, "ila", f"$8, {table_pointer}"),
+                    op(0x30, "brz", f"{reg}, {base + table - 4}")]
+            return head + [op(offset, "nop") for offset in range(0x34, 0x80, 4)] + dispatch
+
+        self.assertEqual(absolute_switch_targets(image, base, distant(origin + table, "$3")), expected)
+        self.assertEqual(absolute_switch_targets(image, base, distant(origin + table + 4, "$3")), set())
+        self.assertEqual(absolute_switch_targets(image, base, distant(origin + table, "$4")), set())
+
     def test_indirect_targets_after_inline_relative_table(self):
         code = bytearray(128)
         struct.pack_into(">3i", code, 64, 12, 32, -32)

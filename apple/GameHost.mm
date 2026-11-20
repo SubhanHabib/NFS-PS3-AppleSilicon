@@ -94,12 +94,17 @@ static void *runGame(void *raw) {
             nfs_guest_failure(error.localizedDescription.UTF8String);
             return nullptr;
         }
+        // UIKit can redirect stderr even for a normal launch. Keep per-wait
+        // traces off the guest threads unless a developer explicitly enables them.
+        setenv("PS3_VERBOSE", "0", 0);
         setenv("NFS_CACHE_ROOT", cache.fileSystemRepresentation, 1);
         setenv("PS3_VFS_ROOT", disc.fileSystemRepresentation, 1);
         setenv("PS3_HDD0_ROOT", hdd.fileSystemRepresentation, 1);
         NSURL *saves = [hdd URLByAppendingPathComponent:@"home/00000001/savedata" isDirectory:YES];
         setenv("SAVEDATA_ROOT", saves.fileSystemRepresentation, 1);
         setenv("PS3_TITLE", game->title, 1);
+        if (strcmp(game->id, "BLES00175") == 0)
+            setenv("GCM_FRAGMENTED_DEFAULT_RING", "1", 0);
         setenv("SPU_LIFTED_RECV", "1", 0);
         // Carbon's audio jobs and Undercover's intro wait for real SPU signals.
         if (strcmp(game->id, "BLUS30016") == 0 || strcmp(game->id, "BLES00449") == 0)

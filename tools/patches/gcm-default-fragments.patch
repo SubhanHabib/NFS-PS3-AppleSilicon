@@ -1,0 +1,137 @@
+--- cellGcmSys.c
++++ cellGcmSys.c
+@@ -323,6 +323,10 @@
+  * does it by repointing this, and until something reads it back the runtime has
+  * no way to notice. GCM_CTXDBG=1 reports it. */
+ static u32 s_gcm_ctx_out_ea = 0;
++#define GCM_DEFAULT_FRAGMENT_SIZE 0x8000u
++#define GCM_DEFAULT_RING_PREFIX 0x1000u
++static u32 s_default_ring_start;
++static u32 s_default_ring_length;
+ 
+ /* Set by cellGcm_syscall_bringup: this run reaches RSX through the lv2 sys_rsx_*
+  * syscalls (libs/video/sys_rsx.c) rather than through the HLE cellGcm* imports. */
+@@ -526,9 +530,15 @@
+     u32 cmdbuf = ioAddress;                 /* FIFO lives at the IO region start */
+     u32 cdata  = galloc ? galloc(16, 16) : 0;
+     if (cdata && gwrite32) {
+-        gwrite32(cdata + 0x0, cmdbuf);              /* begin   */
+-        gwrite32(cdata + 0x4, cmdbuf + cmdSize);    /* end     */
+-        gwrite32(cdata + 0x8, cmdbuf);              /* current */
++        s_default_ring_start = cmdbuf;
++        const char *fragments = getenv("GCM_FRAGMENTED_DEFAULT_RING");
++        s_default_ring_length = fragments && atoi(fragments) && cmdSize >= 2 * GCM_DEFAULT_FRAGMENT_SIZE
++            ? cmdSize - cmdSize % GCM_DEFAULT_FRAGMENT_SIZE : 0;
++        const u32 begin = s_default_ring_length ? cmdbuf + GCM_DEFAULT_RING_PREFIX : cmdbuf;
++        const u32 end = s_default_ring_length ? cmdbuf + GCM_DEFAULT_FRAGMENT_SIZE - 4 : cmdbuf + cmdSize;
++        gwrite32(cdata + 0x0, begin);
++        gwrite32(cdata + 0x4, end);
++        gwrite32(cdata + 0x8, begin);
+         /* Command-buffer-full callback: a guest OPD {func, toc} routed to
+          * hle_gcm_callback -> cellGcm_fifo_recycle. Without a real callback the
+          * ring never recycles and the FIFO wedges once `current` reaches `end`. */
+@@ -2871,6 +2881,46 @@
+     return ((u32)io_page << 20) | (ea & 0xFFFFFu);
+ }
+ 
++/* The RSX consumes a circular sequence of 32 KiB command fragments. Publish
++ * the old fragment, then let the PPU fill the next while the RSX drains it.
++ * PUT stops at the jump until the next guest flush makes more commands visible. */
++static s32 gcm_next_default_fragment(u32 ctx, u32 words)
++{
++    const u32 current = vm_read32(ctx + 8);
++    const u32 offset = current - s_default_ring_start;
++    if (offset >= s_default_ring_length || (offset & 3u))
++        return CELL_GCM_ERROR_INVALID_VALUE;
++    const u32 next = (offset / GCM_DEFAULT_FRAGMENT_SIZE + 1) * GCM_DEFAULT_FRAGMENT_SIZE;
++    const u32 page = s_default_ring_start + next % s_default_ring_length;
++    const u32 begin = page + (next == s_default_ring_length ? GCM_DEFAULT_RING_PREFIX : 0);
++    const u32 end = page + GCM_DEFAULT_FRAGMENT_SIZE - 4;
++    if (words > (end - begin) / 4)
++        return CELL_GCM_ERROR_INVALID_VALUE;
++
++    const u32 next_io = gcm_ea2io(begin);
++    const u32 current_io = gcm_ea2io(current);
++    const u32 ring_io = gcm_ea2io(s_default_ring_start);
++    if (next_io == 0xFFFFFFFFu || current_io == 0xFFFFFFFFu || ring_io == 0xFFFFFFFFu)
++        return CELL_GCM_ERROR_INVALID_VALUE;
++
++    vm_write32(current, 0x20000000u | next_io);
++    atomic_thread_fence(memory_order_release);
++    vm_write32(GCM_CONTROL_GUEST_ADDR, current_io);
++    for (;;) {
++        const u32 get = vm_read32(GCM_CONTROL_GUEST_ADDR + 4);
++        /* Outside the default ring GET can be in a called display list or
++         * an SPU block with a pending return. Wait for it to re-enter the
++         * ring so that the next fragment is known to be free. */
++        if (get - ring_io < s_default_ring_length && get - next_io > end - begin)
++            break;
++        Sleep(1);
++    }
++    vm_write32(ctx, begin);
++    vm_write32(ctx + 4, end);
++    vm_write32(ctx + 8, begin);
++    return CELL_OK;
++}
++
+ void cellGcm_fifo_recycle(u32 ctx_ea)
+ {
+     if (!ctx_ea) return;
+@@ -3003,7 +3053,8 @@
+     const u32 begin = vm_read32(ctx);
+     const u32 io_begin = gcm_ea2io(begin);
+     const u32 consumed = s_fifo_getoff - io_begin;
+-    if (begin <= cur && cur <= end && end - cur >= 8 &&
++    if (!(ctx == s_gcm_context_ea && s_default_ring_length) &&
++        begin <= cur && cur <= end && end - cur >= 8 &&
+         end - cur - 4 < GCM_FLIP_WRAP_BYTES && io_begin != 0xFFFFFFFFu &&
+         consumed >= GCM_RECYCLE_MARGIN && consumed <= end - begin) {
+         vm_write32(cur + 4, 0x20000000u | io_begin);
+@@ -3020,7 +3071,7 @@
+     const u32 end = vm_read32(ctx + 4), cur = vm_read32(ctx + 8);
+     /* the default ring keeps its wrap reserve; inFamous flips through small per-buffer
+      * contexts (4 KB each, CALLed from the main stream) that only need room for the word */
+-    const u32 need = (ctx == s_gcm_context_ea) ? GCM_RECYCLE_SLACK : 16u;
++    const u32 need = (ctx == s_gcm_context_ea && s_default_ring_length) ? 4u : (ctx == s_gcm_context_ea ? GCM_RECYCLE_SLACK : 16u);
+     if (!cur || cur + 4 + need > end || gcm_ea2io(cur) == 0xFFFFFFFFu) {
+         static int n = 0; if (n < 4) { n++;
+             fprintf(stderr, "[GCM] v62 flip marker skipped: ctx=0x%08X cur=0x%08X end=0x%08X io=0x%08X%c",
+@@ -3162,7 +3213,8 @@
+     const u32 end = vm_read32(ctx + 4), cur = vm_read32(ctx + 8);
+     /* Never near the end: those bytes are the title's reserve before its
+      * ring wraps, and the recycle above keys on them. */
+-    if (cur + 8 + GCM_RECYCLE_SLACK > end || gcm_ea2io(cur) == 0xFFFFFFFFu) return 0;
++    const u32 space = (ctx == s_gcm_context_ea && s_default_ring_length) ? 4u : 8u + GCM_RECYCLE_SLACK;
++    if (cur > end || end - cur < space || gcm_ea2io(cur) == 0xFFFFFFFFu) return 0;
+     vm_write32(cur, GCM_FLIP_MARKER | bufferId);
+     gcm_advance_after_flip(ctx, cur, end);
+     return 1;
+@@ -3914,8 +3966,17 @@
+  * In recomp we don't have a real GPU consuming FIFO, so this is a no-op. */
+ s32 cellGcmCallback(void* context, u32 count)
+ {
+-    (void)context;
+-    (void)count;
++    const u32 ea = (u32)(uintptr_t)context;
++    if (ea == s_gcm_context_ea && s_default_ring_length)
++        return gcm_next_default_fragment(ea, count);
++    return CELL_OK;
++}
++
++s32 cellGcmReserveDefaultFragment(u32 ctx, u32 words)
++{
++    if (ctx == s_gcm_context_ea && s_default_ring_length)
++        return gcm_next_default_fragment(ctx, words);
++    cellGcm_fifo_recycle(ctx);
+     return CELL_OK;
+ }
+ 
+@@ -4413,6 +4474,8 @@
+     GCM_SS("labels", s_labels);
+     GCM_SS("drained_ea", g_gcm_fifo_drained_ea);
+     GCM_SS("ctx_out", s_gcm_ctx_out_ea);
++    GCM_SS("default_ring_start", s_default_ring_start);
++    GCM_SS("default_ring_length", s_default_ring_length);
+     GCM_SS("syscall_mode", s_gcm_syscall_mode);
+     GCM_SS("sema_off", s_sema_offset);
+     GCM_SS("getoff", s_fifo_getoff);

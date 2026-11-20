@@ -1,0 +1,11 @@
+--- cellGcmSys.c
++++ cellGcmSys.c
+@@ -3629,7 +3629,7 @@
+ {
+     if (local)
+         return s_config.localAddress + offset;
+-    return cellGcmResolveOffset(offset);
++    return cellGcmResolveIO(offset);
+ }
+ 
+ /* ---------------------------------------------------------------------------

@@ -8,7 +8,9 @@ An experimental native Apple Silicon launcher for personal PS3 discs of Need for
 | Carbon, USA | BLUS30016 | 01.00 | JB folder |
 | Undercover, Europe | BLES00449 | 01.00 | JB folder |
 
-This is a development build. On an iPhone simulator, Carbon reached a Main Street circuit race and its speedometer responded to acceleration. The track and parts of the HUD render incorrectly. ProStreet has reached its main menu in simulator testing. Undercover played its intro and displayed the Start screen on an iPad simulator. Completing a race, loading a saved profile after relaunch, and performance on physical hardware still need verification.
+Carbon completed both laps of the Main Street circuit on the iPhone 17e simulator. The game recorded eighth place in 14:26.57 after controller input for acceleration, steering and resetting the car. ProStreet reached the Portland Sector Shootout and quarter-mile drag on the iPhone 18 Pro simulator. Undercover completed its HDD installation and reached the first chapter loading screen on an iPad simulator. A scored ProStreet finish, an Undercover finish and gameplay on a physical device still need verification.
+
+All three revisions registered 1280 × 720 display buffers in the simulator. The mobile Metal view scales this 16:9 picture to fit the screen. Individual effects can render at other resolutions.
 
 ## What the player does
 

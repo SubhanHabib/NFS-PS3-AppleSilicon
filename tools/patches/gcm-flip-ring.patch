@@ -41,7 +41,19 @@
            if (++stuck >= 8) { gcm_fifo_dump_around(s_fifo_getoff);
                               gcm_fifo_resync_why("stuck-get", &s_fifo_getoff, put); stuck = 0; }
        } else { stuck = 0; last = s_fifo_getoff; } }
-@@ -2799,7 +2799,7 @@
+@@ -2762,8 +2762,9 @@
+      *
+      * ponytail: append the JUMP at `current` the way the SDK's own callback
+      * does, rather than tracking a second copy of the ring's geometry. */
+-    if (s_gcm_ctx_out_ea) {
+-        u32 ctx = vm_read32(s_gcm_ctx_out_ea);
++    const u32 title_ctx = s_gcm_ctx_out_ea ? vm_read32(s_gcm_ctx_out_ea) : 0;
++    if (title_ctx && title_ctx != s_gcm_context_ea) {
++        const u32 ctx = title_ctx;
+         u32 begin = ctx ? vm_read32(ctx + 0x0) : 0;
+         u32 end   = ctx ? vm_read32(ctx + 0x4) : 0;
+         u32 cur   = ctx ? vm_read32(ctx + 0x8) : 0;
+@@ -2799,7 +2800,7 @@
           * writes included, so the title then waits on a reference that never
           * comes (The Simpsons Arcade Game froze at its 4th recycle). The next
           * pass drains to `put` and recycles then. */
@@ -50,7 +62,7 @@
          /* Only once the title has been SEEN to overrun. Near `end` is also
           * where a title whose callback does recycle sits just before calling
           * it: Tornado Outbreak's steps its context through 64 KB segments of a
-@@ -2994,6 +2994,24 @@
+@@ -2994,6 +2995,24 @@
      return v;
  }
  static u32 s_flip_note_ctx = 0;   /* context of the current flip call (0 = default) */
@@ -75,7 +87,7 @@
  static void gcm_flip_note_into_fifo(u32 bufferId)
  {
      const u32 ctx = s_flip_note_ctx ? s_flip_note_ctx : s_gcm_context_ea;
-@@ -3009,7 +3027,7 @@
+@@ -3009,7 +3028,7 @@
          return;
      }
      vm_write32(cur, GCM_FLIP_NOTE | (bufferId & 7u));
@@ -84,7 +96,7 @@
  }
  static s32 gcm_flip_request(u32 bufferId, int in_fifo)
  {
-@@ -3145,21 +3163,7 @@
+@@ -3145,21 +3164,7 @@
       * ring wraps, and the recycle above keys on them. */
      if (cur + 8 + GCM_RECYCLE_SLACK > end || gcm_ea2io(cur) == 0xFFFFFFFFu) return 0;
      vm_write32(cur, GCM_FLIP_MARKER | bufferId);

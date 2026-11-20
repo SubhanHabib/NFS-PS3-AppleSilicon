@@ -1,5 +1,7 @@
 """Prepare local changes against the pinned SDK in the platform build directory."""
+import shutil
 import subprocess
+import tempfile
 import sys
 from pathlib import Path
 
@@ -24,17 +26,25 @@ extern uint64_t nfs_selected_count;
     loader_path = out / "ppu_loader.cpp"
     if not loader_path.exists() or loader_path.read_text() != loader:
         loader_path.write_text(loader)
-    for name, relative, patch in [
+    for name, relative, *patches in [
         ("cellSaveData.c", "libs/system/cellSaveData.c", "savedata-stat-end.patch"),
-        ("spu_dma.h", "runtime/spu/spu_dma.h", "spu-dma-poll.patch"),
+        ("nfs_spu_dma.h", "runtime/spu/spu_dma.h", "spu-dma-poll.patch"),
+        ("cellGame.c", "libs/system/cellGame.c", "hdd-game-data.patch"),
         ("sys_memory.c", "runtime/syscalls/sys_memory.c", "memory-containers.patch"),
         ("lv2_register.c", "runtime/syscalls/lv2_register.c", "spu-group-members.patch"),
         ("rsx_dispatch.c", "libs/video/rsx_dispatch.c", "rsx-multisample-surface.patch"),
-        ("cellGcmSys.c", "libs/video/cellGcmSys.c", "gcm-flip-ring.patch"),
+        ("cellGcmSys.c", "libs/video/cellGcmSys.c", "gcm-flip-ring.patch", "gcm-explicit-address.patch",
+         "gcm-default-fragments.patch"),
+        ("ppu_sysprx.cpp", "runtime/ppu/ppu_sysprx.cpp", "gcm-reserve-callback.patch"),
         ("cellVdec.c", "libs/codec/cellVdec.c", "vdec-native-mpeg.patch"),
     ]:
-        patch_path = Path(__file__).parent / "patches" / patch
-        patched = subprocess.check_output(["patch", "-s", "-o", "-", sdk / relative, patch_path])
+        with tempfile.TemporaryDirectory(dir=out) as stage:
+            source = Path(stage) / name
+            shutil.copyfile(sdk / relative, source)
+            for patch in patches:
+                patch_path = Path(__file__).parent / "patches" / patch
+                subprocess.run(["patch", "-s", source, patch_path], check=True)
+            patched = source.read_bytes()
         dest = out / name
         if not dest.exists() or dest.read_bytes() != patched:
             dest.write_bytes(patched)
@@ -64,6 +74,7 @@ extern uint64_t nfs_selected_count;
             anchor = signature + "\n{"
             text = replace_one(text, anchor, '#include "WritableMounts.h"\n' + anchor + "\n    " + change)
         else:
+            text = replace_one(text, '#include "spu_dma.h"', '#include "nfs_spu_dma.h"')
             # stop+4 is a lifted entry. Let the indirect dispatcher resolve its
             # currently resident image, including images uploaded by another SPU job.
             start_recv = text.index("                uint32_t next = cont;")

@@ -13,3 +13,27 @@
      /* Write PARAM.SFO if stat set provided params and we're saving */
      if (is_save && statSet.setParam) {
          ensure_dirs(save_path);
+@@ -1042,6 +1048,11 @@
+                                           (uint32_t)(uintptr_t)userdata, "funcList", selectedDir);
+     (void)listSet;
+ 
++    if (cbResult.result == CELL_SAVEDATA_CBRESULT_OK_LAST ||
++        cbResult.result == CELL_SAVEDATA_CBRESULT_OK_LAST_NOCONFIRM) {
++        free(dirList);
++        return CELL_OK;
++    }
+     if (cbResult.result < 0) {
+         free(dirList);
+         return CELL_SAVEDATA_ERROR_CBRESULT;
+@@ -1107,6 +1118,11 @@
+                                           (uint32_t)(uintptr_t)userdata, "funcList", selectedDir);
+     (void)listSet;
+ 
++    if (cbResult.result == CELL_SAVEDATA_CBRESULT_OK_LAST ||
++        cbResult.result == CELL_SAVEDATA_CBRESULT_OK_LAST_NOCONFIRM) {
++        free(dirList);
++        return CELL_OK;
++    }
+     if (cbResult.result < 0) {
+         free(dirList);
+         return CELL_SAVEDATA_ERROR_CBRESULT;
