@@ -10,9 +10,9 @@ An experimental native Apple Silicon launcher for personal PS3 discs of Need for
 
 | Game | Simulator race verification |
 | --- | --- |
-| ProStreet | The combined launcher completed all three Portland quarter-mile drag runs on the iPhone 18 Pro simulator. The Volkswagen R32 recorded 1:12.52, 46.47 and 34.62 seconds. It crossed at 115 mph on its best run and earned 576 points. |
+| ProStreet | The combined launcher completed all three Portland quarter-mile drag runs on the iPhone 18 Pro simulator and awarded 576 points. A repeat run with the updated graphics code finished a Portland heat in 26.76 seconds at 130 mph in the Volkswagen R32. |
 | Carbon | In the combined launcher, the RX-8 finished both laps of the Main Street circuit on the iPhone 17e simulator in 14:06.26. The game recorded eighth place and the Vandal reward. |
-| Undercover | On the iPhone 17 simulator, the combined diagnostic build cleared the opening pursuit, saved career progress and finished the Ashby Street Sprint in 5:02.62. The subsequent standard build displays the road, traffic, car and HUD together while driving the sprint. |
+| Undercover | The iPhone 17 simulator cleared the opening pursuit and saved career progress. With the road and traffic visible, the standard three-game launcher completed the Ashby Street Sprint in 5:57.65, eighth of eight, with a top speed of 203 km/h. |
 
 All three games registered 1280 × 720 display buffers in the simulator. The mobile app scales that 16:9 picture to fit the screen.
 
