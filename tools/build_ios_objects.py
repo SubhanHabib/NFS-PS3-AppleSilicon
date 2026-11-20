@@ -66,7 +66,12 @@ def build_objects(args, build):
     tool("imports", "gen_imports", elf, "-o", "imports.json")
     tool("ppu", "ppu_lifter", elf, "--functions", "functions.json", "--hle-stubs", "imports.json",
          "--jobs", "3", "-o", "ppu")
-    tool("spu-images", "extract_spu_images", elf, "-o", "images")
+    try:
+        tool("spu-images", "extract_spu_images", elf, "-o", "images")
+    except RuntimeError:
+        # This toolkit also exits with status 1 after a successful empty scan.
+        if (build / "spu-images.log").read_text().splitlines()[-1:] != ["No SPU images found."]:
+            raise
     images = sorted((build / "images").glob("*.elf"))
     sdk_path = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"],
                                        text=True).strip()
