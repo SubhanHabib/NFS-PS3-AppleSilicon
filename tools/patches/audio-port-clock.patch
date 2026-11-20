@@ -1,0 +1,254 @@
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -202,6 +202,29 @@
+ /* An SDL3 device stream stands in for the SDL2 queued device: put = SDL_QueueAudio, queued = SDL_GetQueuedAudioSize
+  * (both count bytes the device has not pulled yet). The handle keeps the SDL2 name so the helpers below are shared. */
+ static SDL_AudioStream* s_sdl_audio_dev = NULL;
++/* Only installed for AUDIO_RATE. SDL reports the shortage at the actual
++ * playback request, including starvation after the mixer submitted data. */
++static unsigned s_device_requested, s_device_short;
++static unsigned s_device_target_frames;
++
++/* Keep existing buffered PCM where the playback callback can reach it during
++ * a delayed mixer wakeup. Queued bytes are in the 48 kHz input format. */
++static unsigned audio_device_target(int rate, int period_frames)
++{
++    const unsigned minimum = 12 * CELL_AUDIO_BLOCK_SAMPLES;
++    if (rate <= 0 || period_frames <= 0) return minimum;
++    uint64_t frames = (2ull * period_frames * CELL_AUDIO_SAMPLE_RATE + rate - 1) / rate;
++    if (frames > UINT32_MAX) frames = UINT32_MAX;
++    return frames > minimum ? (unsigned)frames : minimum;
++}
++static void SDLCALL audio_measure_pull(void* unused, SDL_AudioStream* stream,
++                                     int additional_bytes, int total_bytes)
++{
++    (void)unused;
++    (void)stream;
++    __atomic_fetch_add(&s_device_requested, (unsigned)total_bytes / (2 * sizeof(float)), __ATOMIC_RELAXED);
++    __atomic_fetch_add(&s_device_short, (unsigned)additional_bytes / (2 * sizeof(float)), __ATOMIC_RELAXED);
++}
+ #else
+ static SDL_AudioDeviceID s_sdl_audio_dev = 0;
+ #endif
+@@ -263,11 +286,14 @@
+         printf("[cellAudio] SDL_OpenAudioDeviceStream failed: %s\n", SDL_GetError());
+         return -1;
+     }
+-    SDL_AudioSpec have; int have_frames = 0;
++    SDL_AudioSpec have = {0}; int have_frames = 0;
+     SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(s_sdl_audio_dev), &have, &have_frames);
+     printf("[cellAudio] SDL3 audio open: device %d Hz, %d ch, %d frames (driver %s)\n",
+            have.freq, have.channels, have_frames,
+            SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?");
++    s_device_target_frames = audio_device_target(have.freq, have_frames);
++    if (getenv("AUDIO_RATE"))
++        SDL_SetAudioStreamGetCallback(s_sdl_audio_dev, audio_measure_pull, NULL);
+     SDL_ResumeAudioStreamDevice(s_sdl_audio_dev);
+     return 0;
+ }
+@@ -347,12 +373,17 @@
+ }
+ #endif /* AUDIO_BACKEND_SDL3 / SDL2 */
+ 
+-/* SDL queues without bound: keep about four blocks ahead of the device. */
++/* SDL queues without bound. Limit submissions to the playback target. */
+ static int audio_backend_room(void)
+ {
+     if (!s_sdl_audio_dev) return -1;
+-    return SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float)) <
+-           CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
++#if AUDIO_BACKEND_SDL3
++    const unsigned target = s_device_target_frames;
++#else
++    const unsigned target = CELL_AUDIO_BLOCK_SAMPLES * 4;
++#endif
++    return SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float)) < target
++           ? CELL_AUDIO_BLOCK_SAMPLES : 0;
+ }
+ 
+ static void audio_backend_wait(void) { SDL_Delay(1); }
+@@ -767,8 +798,7 @@
+  * producer has NOT written yet (still all -0) from one it wrote as silence (+0). play144: holes came in runs of
+  * exactly 8 blocks (= the whole port ring, 43 ms) -- once the consumer overtakes a late producer, a full ring is
+  * lost. Now a missing block STALLS that port instead (read index not advanced, nothing cleared; the output is
+- * concealed), so a late producer loses only the time it is late. Bounded by AUDIO_STALL_MAX blocks (default 24 =
+- * 128 ms): after that the producer is taken as stopped and the port advances as before. Self-protection: 3 such
++ * concealed), so a late producer loses only the time it is late. Bounded by AUDIO_STALL_MAX blocks (optional, off by default): after that the producer is taken as stopped and the port advances as before. Self-protection: 3 such
+  * give-ups within 5 s (a producer that waits for +0 clears would stop dead) -> sentinel off for the session. */
+ static int s_sent = -1;
+ static int s_stall_run[CELL_AUDIO_PORT_MAX];
+@@ -788,7 +818,7 @@
+ static int audio_stall_max(void)
+ {
+     static int m = -1;
+-    if (m < 0) { const char* e = getenv("AUDIO_STALL_MAX"); m = e ? atoi(e) : 24; if (m < 0) m = 0; }
++    if (m < 0) { const char* e = getenv("AUDIO_STALL_MAX"); m = e ? atoi(e) : 0; if (m < 0) m = 0; }
+     return m;
+ }
+ static int audio_block_unwritten(const float* src, u32 nfloats)
+@@ -844,8 +874,9 @@
+ }
+ 
+ /* Mix one block from all active ports into s_mix_buffer (stereo float) */
+-static void audio_mix_one_block(void)
+-{
++static int audio_mix_one_block(void)
++{
++    unsigned active_ports = 0, missing_ports = 0;
+     memset(s_mix_buffer, 0, sizeof(s_mix_buffer));
+ 
+     mutex_lock(&s_audio_mutex);
+@@ -884,8 +915,10 @@
+         float* src = port->buffer + block_offset;
+         const int blk_empty = audio_block_empty(src, CELL_AUDIO_BLOCK_SAMPLES * nch);   /* v145 PLC */
+         const int hole = s_port_recent[p] > 0 && audio_block_missing(src, CELL_AUDIO_BLOCK_SAMPLES * nch);
++        active_ports++;
++        if (hole) missing_ports++;
+         int stall = 0;
+-        if (hole && audio_sent_on()) {
++        if (hole && audio_sent_on() && audio_stall_max() > 0) {
+             if (s_stall_run[p] < audio_stall_max()) { stall = 1; s_stall_run[p]++; s_n_stall++; }
+             else {
+                 const unsigned long long now = (unsigned long long)time(NULL);
+@@ -1111,6 +1144,7 @@
+         if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
+         if (s_mix_buffer[i] < -1.0f) s_mix_buffer[i] = -1.0f;
+     }
++    return active_ports && active_ports == missing_ports && audio_sent_on();
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -1153,7 +1187,7 @@
+  * Now the guest-visible consumption runs on a steady clock, one block per
+  * period, and the device is fed from that with a little silence pre-padding
+  * whenever its queue runs dry (the jitter buffer). If the thread is held up for
+- * more than AUDIO_MAX_CATCHUP_MS it skips time instead of bursting.
++ * at least one whole period it reanchors instead of issuing a burst of events.
+  * AUDIO_RATE=1 reports blocks/s, silent blocks, pads and device drops.
+  * -----------------------------------------------------------------------*/
+ static uint64_t audio_now_ns(void)
+@@ -1179,7 +1213,6 @@
+ #endif
+ }
+ 
+-#define AUDIO_MAX_CATCHUP_MS 20
+ /* Host FIFO between the clock-paced mixer and the device. The device drains in
+  * period-sized chunks; the FIFO absorbs that. Target fill: ~3 blocks. */
+ #define AUDIO_FIFO_BLOCKS 64          /* v148: 32 -> 64 (deeper AUDIO_AHEAD_BLOCKS allowed, up to 40) */
+@@ -1318,6 +1351,25 @@
+     }
+ }
+ 
++static unsigned long long s_n_buffered_holes;
++
++static void audio_queue_stretched_mix(int all_missing, int primed, long queued_frames,
++                                      long low_frames, long minimum_frames)
++{
++    /* A queue containing real PCM can cover a late producer. Submitting a
++     * concealed block here makes the stretcher see a full queue and feeds
++     * synthetic repeats and silence into its history. A port explicitly
++     * written with zeros still advances the audio. */
++    if (primed && all_missing && queued_frames >= 4 * CELL_AUDIO_BLOCK_SAMPLES) {
++        s_n_buffered_holes++;
++        /* No concealed samples reached playback. Resume from the incoming
++         * PCM rather than fading back in from an unheard synthetic block. */
++        memset(s_plc_run, 0, sizeof(s_plc_run));
++        return;
++    }
++    audio_stretch_push(s_mix_buffer, queued_frames, low_frames, minimum_frames, primed);
++}
++
+ static void audio_feed_device(int primed)
+ {
+     static float s_silence[CELL_AUDIO_BLOCK_SAMPLES * 2];
+@@ -1346,6 +1398,9 @@
+      * v59: 3 -> 8 blocks (16 -> 43 ms). With the game at 15-20 fps the mixer thread is
+      * sometimes held off the CPU for several ms; 3 blocks ran the device dry = stutter. */
+     int prime = 8;
++#if defined(__APPLE__)
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+ #ifdef _WIN32
+     /* v59: this thread is the audio clock. TIME_CRITICAL + MMCSS "Pro Audio" so a busy
+      * frame cannot delay it (it sleeps ~5 ms between blocks). AUDIO_PRIO=0 -> normal. */
+@@ -1363,7 +1418,10 @@
+     { const char* e = getenv("AUDIO_PREPAD"); if (e) prime = atoi(e); }
+     int primed = 0;
+     uint64_t late_t0 = 0;
+-    long elastic_us = 6000;
++    /* The game refills from the published cursor. Waiting more than a block
++     * on a missing slot made two notifications arrive back-to-back, so the
++     * producer saw the same cursor twice and left another empty slot. */
++    long elastic_us = 0;
+     { const char* e = getenv("AUDIO_ELASTIC_US"); if (e) elastic_us = atol(e); }
+     uint64_t next = audio_now_ns();
+     unsigned long long n_blocks = 0, n_silent = 0, n_skips = 0;
+@@ -1376,7 +1434,7 @@
+      * the read index advanced, event sent) at once instead of at its clock tick (bounded by the total queued
+      * audio, FIFO + device), so the game runs further ahead and the queue rides out its stalls (normally 3-6
+      * blocks are queued; the extra ~8-10 blocks = ~50 ms more stall tolerance, and that much more latency). */
+-    long ahead_blocks = 16;   /* TOTAL queued audio (host FIFO + device) the eager mode may build, in blocks (75 ms) */
++    long ahead_blocks = 0;   /* Do not publish an early cursor when the device FIFO has spare capacity. */
+     { const char* e = getenv("AUDIO_AHEAD_BLOCKS"); if (e) ahead_blocks = atol(e); if (ahead_blocks < 0) ahead_blocks = 0; if (ahead_blocks > 40) ahead_blocks = 40; }   /* v148: cap 20 -> 40 (FIFO now 64) */
+     /* v148 AUDIO_STRETCH thresholds (blocks of FIFO + device queue): start below LO, full AUDIO_STRETCH_MAX at MIN */
+     long st_lo = ahead_blocks ? ahead_blocks * 3 / 4 : 12, st_mn = 3;
+@@ -1405,7 +1463,7 @@
+                 continue;
+             }
+         }
+-        if (!eager && now - next > (uint64_t)AUDIO_MAX_CATCHUP_MS * 1000000ull) { next = now; n_skips++; late_t0 = 0; }
++        if (!eager && now - next >= blk_ns) { next = now; n_skips++; late_t0 = 0; }
+ 
+         /* v60: wait (bounded) for a late guest block instead of playing a hole. */
+         if (elastic_us && primed && !eager) {
+@@ -1426,8 +1484,9 @@
+             if (late_t0) { s_n_late_waits++; s_late_wait_us += (now - late_t0) / 1000; late_t0 = 0; }
+         }
+ 
++        int all_missing;
+         { const unsigned long long g0 = s_n_late_gaps;
+-          audio_mix_one_block();
++          all_missing = audio_mix_one_block();
+           /* v144: the 3rd hole in a row -> dump every guest PPU thread's current call (FREEZE_DUMP=1) */
+           static int s_run = 0;
+           if (s_n_late_gaps != g0) { if (++s_run == 3) { extern void ps3_freeze_dump_now(const char*); ps3_freeze_dump_now("audio holes"); } }
+@@ -1442,7 +1501,7 @@
+             if ((++_n % 200) == 0 || (pk > 0.001f && _n < 40))
+                 fprintf(stderr, "[audio-peak] block#%u peak=%.4f\n", _n, pk); } }
+         { static FILE* _wf = (FILE*)-1;
+-          if (_wf == (FILE*)-1) { const char* e = getenv("AUDIO_WAV"); _wf = e ? fopen(e, "wb") : NULL; }
++          if (_wf == (FILE*)-1) { const char* e = getenv("AUDIO_MIX_RAW"); _wf = e ? fopen(e, "wb") : NULL; }
+           if (_wf) fwrite(s_mix_buffer, sizeof(float), CELL_AUDIO_BLOCK_SAMPLES * 2, _wf); }
+ 
+         /* Into the FIFO. If the device runs slower than our clock the FIFO grows;
+@@ -1450,7 +1509,8 @@
+         if (audio_stretch_on()) {            /* v148 */
+             const int dq = primed ? audio_backend_queued() : 0;
+             const long qf = (long)(s_fifo_w - s_fifo_r) * CELL_AUDIO_BLOCK_SAMPLES + (dq > 0 ? dq : 0);
+-            audio_stretch_push(s_mix_buffer, qf, st_lo * (long)CELL_AUDIO_BLOCK_SAMPLES, st_mn * (long)CELL_AUDIO_BLOCK_SAMPLES, primed);
++            audio_queue_stretched_mix(all_missing, primed, qf,
++                                      st_lo * CELL_AUDIO_BLOCK_SAMPLES, st_mn * CELL_AUDIO_BLOCK_SAMPLES);
+         } else audio_fifo_push(s_mix_buffer);
+         if (!primed && s_fifo_w - s_fifo_r >= (unsigned)prime) primed = 1;
+         if (primed) audio_feed_device(1);
+@@ -1461,6 +1521,11 @@
+         { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
+           if (on && now - stat_t0 >= 5000000000ull) {
+               double sec = (double)(now - stat_t0) / 1e9;
++#if AUDIO_BACKEND_SDL3
++              unsigned requested = __atomic_exchange_n(&s_device_requested, 0, __ATOMIC_RELAXED);
++              unsigned missing = __atomic_exchange_n(&s_device_short, 0, __ATOMIC_RELAXED);
++              fprintf(stderr, "[audio-device] requested %u input frames, short %u\n", requested, missing);
++#endif
+               extern volatile int g_abx;   /* v132 */
+               fprintf(stderr, "[audio-rate] %.1f blocks/s (187.5 = real time), silent %.1f%%, "
+                       "device underrun pads %llu, drift drops %llu, clock skips %llu, fifo %u, device queued %d, "
+@@ -1468,6 +1533,8 @@
+                       n_blocks / sec, n_blocks ? 100.0 * n_silent / n_blocks : 0.0,
+                       s_n_pads, s_n_drops, n_skips, s_fifo_w - s_fifo_r, audio_backend_queued(),
+                       s_n_late_waits, s_late_wait_us / 1000, s_n_late_gaps, s_n_plc_conceal, s_n_plc_fadein, s_n_stall, s_n_stall_giveup, s_sent, n_eager, g_abx);
++              fprintf(stderr, "[audio-buffer] %llu missing blocks covered by queued audio\n", s_n_buffered_holes);
++              s_n_buffered_holes = 0;
+               if (audio_stretch_on())
+                   fprintf(stderr, "[audio-stretch] %llu steps, %llu stretched, +%.0f ms added, avg r %.3f, max r %.2f\n",
+                           s_st_steps, s_st_sx_steps, s_st_added * 1000.0 / CELL_AUDIO_SAMPLE_RATE,

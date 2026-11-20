@@ -1,0 +1,166 @@
+--- source
++++ source
+@@ -10,6 +10,8 @@
+ 
+ #include "rsx_live_draw.h"
+ #include "rsx_draw_engine.h"
++#include "RsxScanout.h"
++#include "FrameTiming.h"
+ #include "cellGcmSys.h"
+ #include "../../runtime/platform/win32_compat.h"
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 (translate + byte-swap, OOB-safe) */
+@@ -115,6 +117,8 @@
+  * presenting on a raw flip-count change raced the drain and showed empty or
+  * mixed batches (wave: black flashes, layout flicker). */
+ static volatile int s_flip_pending = 0;
++static NfsScanout s_host_scanout = NFS_SCANOUT_BOOT;
++static s32 gcm_flip_request(u32 bufferId, int in_fifo);
+ /* A flip _cellGcmSetFlipCommand queued in the FIFO: | bufferId, bit 8 = ours. */
+ #define GCM_FLIP_MARKER 0xFEAD0100u
+ #define GCM_FLIP_NOTE 0xFEAE0100u     /* v62: see gcm_flip_note_into_fifo */
+@@ -458,6 +462,7 @@
+     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
+     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+     s_current_display_buffer_id = 0;
++    atomic_store(&s_host_scanout, NFS_SCANOUT_BOOT);
+     s_flip_handler = NULL;
+     s_vblank_handler = NULL;
+     s_user_handler = NULL;
+@@ -1752,6 +1757,43 @@
+     }
+     return on && g_rsx_dcoal_ok && !(g_abx & 0x100000);
+ }
++/* FIFO scanout executes on the drain thread at the flip word. A host tick
++ * only renders boot output, or an immediate flip whose command had no room
++ * for a marker. Serialize the latter with command execution as well. */
++void nfs_gcm_present_host(void)
++{
++    int id = nfs_scanout_take(&s_host_scanout);
++    if (id == NFS_SCANOUT_NONE) return;
++    AcquireSRWLockExclusive(&s_gcm_fifo_lock);
++    if (id == NFS_SCANOUT_BOOT) {
++        if (atomic_load(&s_host_scanout) == NFS_SCANOUT_BOOT) {
++            nfs_frame_begin(0, NFS_FRAME_BOOT);
++            rsx_draw_engine_present();
++            nfs_frame_end();
++        }
++    } else {
++        nfs_frame_begin((u32)id, NFS_FRAME_IMMEDIATE);
++        rsx_draw_engine_present_buffer((u32)id);
++        nfs_frame_end();
++    }
++    ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
++}
++
++void nfs_gcm_seen_raw_flip(void)
++{
++    nfs_scanout_seen_marker(&s_host_scanout);
++}
++
++static void gcm_present_marker(u32 id)
++{
++    if (id < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[id] && rsx_draw_engine_enabled()) {
++        nfs_scanout_seen_marker(&s_host_scanout);
++        nfs_frame_begin(id, NFS_FRAME_FIFO);
++        rsx_draw_engine_present_buffer(id);
++        nfs_frame_end();
++    }
++}
++
+ void cellGcm_rsx_process_fifo(void)
+ {
+     AcquireSRWLockExclusive(&s_gcm_fifo_lock);
+@@ -2001,6 +2043,7 @@
+         if ((w & 0xFFFFFF00u) == GCM_FLIP_NOTE) {   /* v62: flip position marker (no-op for the RSX) */
+             u32 id = w & 7u;
+             if (s_display_buffer_set[id]) g_gcm_fifo_flip_off = s_display_buffers[id].offset;
++            gcm_present_marker(id);
+             { static int once = 0; if (!once) { once = 1;
+                 fprintf(stderr, "[GCM] v62 ordered flips: first FIFO flip marker reached (buffer %u)%c", id, 10); } }
+             s_fifo_getoff += 4;
+@@ -2013,7 +2056,7 @@
+              * flip-gated present shows exactly the completed frame -- draining
+              * on would mix the next frame's head into the batch (wave: every
+              * frame split across 4 presents, layout flashing/zooming). */
+-            extern s32 cellGcmSetFlipCommand(u32 bufferId);
++
+             s_fifo_getoff += 4;
+             /* Count the flip WORDS the title actually writes into the FIFO,
+              * separately from the presents that result. When a title stops
+@@ -2034,8 +2077,11 @@
+                 s_flip_pending = 1;
+                 s_flip_request_count++;
+             } else {
+-                cellGcmSetFlipCommand(w & 0xFFu);
++                /* This *is* the inline flip. Calling the export here would
++                 * append a redundant second flip note to the guest context. */
++                gcm_flip_request(w & 0xFFu, 0);
+             }
++            gcm_present_marker(w & 0xFFu);
+             /* ...unless the FIFO is badly backlogged. One flip per drain is
+              * right while `get` is keeping up with `put`; when it is megabytes
+              * behind it is a deadlock, because the title's ring can only be
+@@ -3158,10 +3204,10 @@
+     }
+ }
+ 
+-static void gcm_flip_note_into_fifo(u32 bufferId)
++static int gcm_flip_note_into_fifo(u32 bufferId)
+ {
+     const u32 ctx = s_flip_note_ctx ? s_flip_note_ctx : s_gcm_context_ea;
+-    if (!ctx || !gcm_flip_ordered_on()) return;
++    if (!ctx || !gcm_flip_ordered_on()) return 0;
+     const u32 end = vm_read32(ctx + 4), cur = vm_read32(ctx + 8);
+     /* the default ring keeps its wrap reserve; inFamous flips through small per-buffer
+      * contexts (4 KB each, CALLed from the main stream) that only need room for the word */
+@@ -3170,10 +3216,12 @@
+         static int n = 0; if (n < 4) { n++;
+             fprintf(stderr, "[GCM] v62 flip marker skipped: ctx=0x%08X cur=0x%08X end=0x%08X io=0x%08X%c",
+                     ctx, cur, end, cur ? gcm_ea2io(cur) : 0u, 10); }
+-        return;
+-    }
++        return 0;
++    }
++    nfs_scanout_queued(&s_host_scanout);
+     vm_write32(cur, GCM_FLIP_NOTE | (bufferId & 7u));
+     gcm_advance_after_flip(ctx, cur, end);
++    return 1;
+ }
+ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
+ {
+@@ -3286,8 +3334,9 @@
+ 
+ s32 cellGcmSetFlipCommand(u32 bufferId)
+ {
+-    if (bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[bufferId])
+-        gcm_flip_note_into_fifo(bufferId);   /* v62 */
++    if (bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[bufferId] &&
++        !gcm_flip_note_into_fifo(bufferId))
++        nfs_scanout_immediate(&s_host_scanout, bufferId);
+     return gcm_flip_request(bufferId, 0);
+ }
+ 
+@@ -3309,6 +3358,7 @@
+      * ring wraps, and the recycle above keys on them. */
+     const u32 space = (ctx == s_gcm_context_ea && s_default_ring_length) ? 4u : 8u + GCM_RECYCLE_SLACK;
+     if (cur > end || end - cur < space || gcm_ea2io(cur) == 0xFFFFFFFFu) return 0;
++    nfs_scanout_queued(&s_host_scanout);
+     vm_write32(cur, GCM_FLIP_MARKER | bufferId);
+     gcm_advance_after_flip(ctx, cur, end);
+     return 1;
+@@ -3350,6 +3400,7 @@
+         return CELL_GCM_ERROR_INVALID_VALUE;
+ 
+     printf("[cellGcmSys] SetPrepareFlip(bufferId=%u)\n", bufferId);
++    nfs_scanout_immediate(&s_host_scanout, bufferId);
+ 
+     s_current_display_buffer_id = bufferId;
+     s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
+@@ -4130,6 +4181,7 @@
+     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
+     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+     s_current_display_buffer_id = 0;
++    atomic_store(&s_host_scanout, NFS_SCANOUT_BOOT);
+     s_last_flip_time = 0;
+ }
+ 

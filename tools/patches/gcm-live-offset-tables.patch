@@ -1,0 +1,145 @@
+--- source
++++ source
+@@ -341,38 +341,59 @@
+  * -----------------------------------------------------------------------*/
+ 
+-/* Populate the offset table entries for an IO mapping */
++/* The API returns two persistent guest pointers. Publish their initial contents
++ * once and maintain those same guest entries on every later map and unmap. */
++static SRWLOCK s_offset_lock = SRWLOCK_INIT;
++static _Atomic int s_offsets_published;
++
++static void gcm_publish_offset_tables(void)
++{
++    if (atomic_load_explicit(&s_offsets_published, memory_order_acquire)) return;
++    AcquireSRWLockExclusive(&s_offset_lock);
++    if (!atomic_load_explicit(&s_offsets_published, memory_order_relaxed)) {
++        for (u32 i = 0; i < GCM_OFFSET_TABLE_PAGES; i++) {
++            vm_write16(GCM_OFFSET_TABLE_IO_ADDR + i * 2, s_io_address_table[i]);
++            vm_write16(GCM_OFFSET_TABLE_EA_ADDR + i * 2, s_ea_address_table[i]);
++        }
++        atomic_store_explicit(&s_offsets_published, 1, memory_order_release);
++    }
++    ReleaseSRWLockExclusive(&s_offset_lock);
++}
++
++static void gcm_reset_offset_tables(void)
++{
++    AcquireSRWLockExclusive(&s_offset_lock);
++    memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
++    memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
++    atomic_store_explicit(&s_offsets_published, 0, memory_order_release);
++    ReleaseSRWLockExclusive(&s_offset_lock);
++}
++
++static void gcm_update_offset_table(u32 ea, u32 io, u32 size, int mapped)
++{
++    u32 ea_page = ea >> 20, io_page = io >> 20;
++    u32 pages = (u32)(((u64)size + 0xFFFFFu) >> 20);
++    AcquireSRWLockExclusive(&s_offset_lock);
++    int published = atomic_load_explicit(&s_offsets_published, memory_order_relaxed);
++    for (u32 i = 0; i < pages && ea_page + i < 65536 && io_page + i < 65536; i++) {
++        u16 to_io = mapped ? (u16)(io_page + i) : 0xFFFF;
++        u16 to_ea = mapped ? (u16)(ea_page + i) : 0xFFFF;
++        s_io_address_table[ea_page + i] = to_io;
++        s_ea_address_table[io_page + i] = to_ea;
++        if (published && ea_page + i < GCM_OFFSET_TABLE_PAGES)
++            vm_write16(GCM_OFFSET_TABLE_IO_ADDR + (ea_page + i) * 2, to_io);
++        if (published && io_page + i < GCM_OFFSET_TABLE_PAGES)
++            vm_write16(GCM_OFFSET_TABLE_EA_ADDR + (io_page + i) * 2, to_ea);
++    }
++    ReleaseSRWLockExclusive(&s_offset_lock);
++}
++
+ static void populate_offset_table(u32 ea, u32 io, u32 size)
+ {
+-    /*
+-     * The offset table uses 1MB pages (20-bit shift).
+-     * ioAddress[ea >> 20] = io >> 20   (EA -> IO offset)
+-     * eaAddress[io >> 20] = ea >> 20   (IO offset -> EA)
+-     */
+-    /* Round UP: a mapping is described by whole 1MB table entries, so a size
+-     * that is not a multiple of 1MB still needs its final partial page mapped.
+-     * Truncating dropped that page -- and dropped the mapping ENTIRELY for any
+-     * size below 1MB (pages == 0) -- after which cellGcmResolveOffset finds no
+-     * IO entry and falls back to VRAM, where the guest never wrote anything. */
+-    u32 pages = (size + 0xFFFFFu) >> 20;  /* number of 1MB pages, rounded up */
+-    u32 ea_page = ea >> 20;
+-    u32 io_page = io >> 20;
+-
+-    for (u32 i = 0; i < pages && (ea_page + i) < 65536 && (io_page + i) < 65536; i++) {
+-        s_io_address_table[ea_page + i] = (u16)(io_page + i);
+-        s_ea_address_table[io_page + i] = (u16)(ea_page + i);
+-    }
+-}
+-
+-/* Clear offset table entries for an IO mapping */
++    gcm_update_offset_table(ea, io, size, 1);
++}
++
+ static void clear_offset_table(u32 ea, u32 io, u32 size)
+ {
+-    u32 pages = size >> 20;
+-    u32 ea_page = ea >> 20;
+-    u32 io_page = io >> 20;
+-
+-    for (u32 i = 0; i < pages && (ea_page + i) < 65536 && (io_page + i) < 65536; i++) {
+-        s_io_address_table[ea_page + i] = 0xFFFF;
+-        s_ea_address_table[io_page + i] = 0xFFFF;
+-    }
++    gcm_update_offset_table(ea, io, size, 0);
+ }
+ 
+@@ -441,6 +462,5 @@
+     memset(s_report_data, 0, sizeof(s_report_data));
+     memset(s_labels, 0, sizeof(s_labels));
+-    memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
+-    memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
++    gcm_reset_offset_tables();
+ 
+     /*
+@@ -460,6 +480,5 @@
+      * this every unmapped EA page silently aliased io page 0 (and vice versa),
+      * producing plausible-but-wrong offsets instead of a translation failure. */
+-    memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
+-    memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
++    gcm_reset_offset_tables();
+     s_current_display_buffer_id = 0;
+     atomic_store(&s_host_scanout, NFS_SCANOUT_BOOT);
+@@ -3483,13 +3502,4 @@
+ 
+ /* NID: 0x0E6B0DFF */
+-/* Mirror the host tables into the guest window the title will index. */
+-static void gcm_publish_offset_tables(void)
+-{
+-    for (u32 i = 0; i < GCM_OFFSET_TABLE_PAGES; i++) {
+-        vm_write16(GCM_OFFSET_TABLE_IO_ADDR + i * 2, s_io_address_table[i]);
+-        vm_write16(GCM_OFFSET_TABLE_EA_ADDR + i * 2, s_ea_address_table[i]);
+-    }
+-}
+-
+ s32 cellGcmGetOffsetTable(CellGcmOffsetTable* table)
+ {
+@@ -4165,6 +4175,5 @@
+     memset(s_report_data, 0, sizeof(s_report_data));
+     memset(s_labels, 0, sizeof(s_labels));
+-    memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
+-    memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
++    gcm_reset_offset_tables();
+ 
+     s_flip_handler     = NULL;
+@@ -4179,6 +4188,5 @@
+      * this every unmapped EA page silently aliased io page 0 (and vice versa),
+      * producing plausible-but-wrong offsets instead of a translation failure. */
+-    memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
+-    memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
++    gcm_reset_offset_tables();
+     s_current_display_buffer_id = 0;
+     atomic_store(&s_host_scanout, NFS_SCANOUT_BOOT);
+@@ -4661,4 +4669,6 @@
+     s_last_flip_time = get_timestamp_ns();
+     if (s_gcm_initialized) {
++        atomic_store_explicit(&s_offsets_published, 0, memory_order_release);
++        gcm_publish_offset_tables();
+         extern void (*g_spu_put_hook)(u32 ea, u32 size);
+         void gcm_note_spu_put(u32 ea, u32 size);

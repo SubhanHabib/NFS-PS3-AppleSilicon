@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from lower_vectors import lower
@@ -28,6 +29,9 @@ def prepare_spu(work, sdk, slug):
         (stage / "images").symlink_to(work / "images", target_is_directory=True)
         (stage / "EBOOT.elf").symlink_to(work / "EBOOT.elf")
         lift(stage, sdk, slug)
+        # Resident image dispatch can select the SDK's register-cached twin.
+        # Generate these before flat jobs, which supply their own overlay resolver.
+        subprocess.run([sys.executable, sdk / "tools/spu_regcache.py", stage / "title-spu"], check=True)
         lift_job_manager(stage, sdk, slug)
         source = stage / "title-spu"
         target = work / "title-spu"
@@ -37,7 +41,7 @@ def prepare_spu(work, sdk, slug):
             dest.parent.mkdir(parents=True, exist_ok=True)
             if not dest.exists() or src.read_bytes() != dest.read_bytes():
                 os.replace(src, dest)
-        for dest in target.glob("*/spu_recomp.[ch]"):
+        for dest in (*target.glob("*/spu_recomp.[ch]"), *target.glob("*/spu_recomp_rc.c")):
             if dest.relative_to(target) not in outputs:
                 dest.unlink()
 

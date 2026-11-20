@@ -1,0 +1,233 @@
+--- source
++++ source
+@@ -119,6 +119,7 @@
+ static volatile int s_flip_pending = 0;
+ static NfsScanout s_host_scanout = NFS_SCANOUT_BOOT;
+ static s32 gcm_flip_request(u32 bufferId, int in_fifo);
++static void gcm_discard_scanouts(u32 start, uint64_t end);
+ /* A flip _cellGcmSetFlipCommand queued in the FIFO: | bufferId, bit 8 = ours. */
+ #define GCM_FLIP_MARKER 0xFEAD0100u
+ #define GCM_FLIP_NOTE 0xFEAE0100u     /* v62: see gcm_flip_note_into_fifo */
+@@ -361,6 +362,7 @@
+ 
+ static void gcm_reset_offset_tables(void)
+ {
++    gcm_discard_scanouts(0, UINT64_C(1) << 32);
+     AcquireSRWLockExclusive(&s_offset_lock);
+     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
+     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+@@ -372,6 +374,7 @@
+ {
+     u32 ea_page = ea >> 20, io_page = io >> 20;
+     u32 pages = (u32)(((u64)size + 0xFFFFFu) >> 20);
++    if (!mapped) gcm_discard_scanouts(io_page << 20, ((uint64_t)io_page + pages) << 20);
+     AcquireSRWLockExclusive(&s_offset_lock);
+     int published = atomic_load_explicit(&s_offsets_published, memory_order_relaxed);
+     for (u32 i = 0; i < pages && ea_page + i < 65536 && io_page + i < 65536; i++) {
+@@ -1503,6 +1506,9 @@
+      * fences inside the block itself, and pushing them here too would publish
+      * every one twice. */
+     u32 from = (*getoff <= land) ? *getoff : s_last_ring_off;
++    /* Recovery discards the skipped draws. A sideband flip that belonged to
++     * them must not present now, or on a later lap through the reused bytes. */
++    if (from <= land) gcm_discard_scanouts(from, (uint64_t)land + 1);
+     if (from < land) {
+         unsigned rescued = 0;
+         for (u32 io = from; io + 8 <= land; io += 4) {
+@@ -1781,16 +1787,16 @@
+  * for a marker. Serialize the latter with command execution as well. */
+ void nfs_gcm_present_host(void)
+ {
++    if (atomic_load(&s_host_scanout) == NFS_SCANOUT_NONE) return;
++    AcquireSRWLockExclusive(&s_gcm_fifo_lock);
+     int id = nfs_scanout_take(&s_host_scanout);
+-    if (id == NFS_SCANOUT_NONE) return;
+-    AcquireSRWLockExclusive(&s_gcm_fifo_lock);
+     if (id == NFS_SCANOUT_BOOT) {
+         if (atomic_load(&s_host_scanout) == NFS_SCANOUT_BOOT) {
+             nfs_frame_begin(0, NFS_FRAME_BOOT);
+             rsx_draw_engine_present();
+             nfs_frame_end();
+         }
+-    } else {
++    } else if (id >= 0) {
+         nfs_frame_begin((u32)id, NFS_FRAME_IMMEDIATE);
+         rsx_draw_engine_present_buffer((u32)id);
+         nfs_frame_end();
+@@ -1803,13 +1809,106 @@
+     nfs_scanout_seen_marker(&s_host_scanout);
+ }
+ 
+-static void gcm_present_marker(u32 id)
++static void gcm_present_reached(u32 id, NfsFrameSource source)
+ {
+     if (id < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[id] && rsx_draw_engine_enabled()) {
+         nfs_scanout_seen_marker(&s_host_scanout);
+-        nfs_frame_begin(id, NFS_FRAME_FIFO);
++        nfs_frame_begin(id, source);
+         rsx_draw_engine_present_buffer(id);
+         nfs_frame_end();
++    }
++}
++
++static void gcm_present_marker(u32 id)
++{
++    gcm_present_reached(id, NFS_FRAME_FIFO);
++}
++
++/* The final bytes of a ring are reserved for its wrap. If a flip marker
++ * cannot be inserted there, remember its command boundary outside guest
++ * memory and retire it when GET reaches that exact byte. A host tick, an
++ * unrelated called list, or a stalled semaphore cannot complete the flip. */
++typedef struct GcmScanoutFence {
++    struct GcmScanoutFence *next;
++    u32 ea, io, id;
++} GcmScanoutFence;
++
++enum { GCM_SCANOUT_BUCKETS = 64 };
++static GcmScanoutFence *s_scanout_fences[GCM_SCANOUT_BUCKETS];
++static _Atomic unsigned char s_scanout_active[GCM_SCANOUT_BUCKETS];
++static SRWLOCK s_scanout_lock = SRWLOCK_INIT;
++
++static unsigned gcm_scanout_bucket(u32 io)
++{
++    return (io >> 2) % GCM_SCANOUT_BUCKETS;
++}
++
++static int gcm_defer_scanout(u32 ea, u32 io, u32 id)
++{
++    GcmScanoutFence *fence = malloc(sizeof(*fence));
++    if (!fence) return -1;
++    *fence = (GcmScanoutFence){.ea = ea, .io = io, .id = id};
++    unsigned bucket = gcm_scanout_bucket(io);
++    AcquireSRWLockExclusive(&s_scanout_lock);
++    GcmScanoutFence **tail = &s_scanout_fences[bucket];
++    while (*tail) tail = &(*tail)->next;
++    *tail = fence;
++    nfs_scanout_queued(&s_host_scanout);
++    atomic_store_explicit(&s_scanout_active[bucket], 1, memory_order_release);
++    ReleaseSRWLockExclusive(&s_scanout_lock);
++    return 1;
++}
++
++static void gcm_discard_scanouts(u32 start, uint64_t end)
++{
++    AcquireSRWLockExclusive(&s_scanout_lock);
++    for (unsigned i = 0; i < GCM_SCANOUT_BUCKETS; ++i) {
++        GcmScanoutFence **at = &s_scanout_fences[i];
++        while (*at) {
++            GcmScanoutFence *f = *at;
++            if (f->io >= start && f->io < end) {
++                *at = f->next;
++                free(f);
++            } else {
++                at = &f->next;
++            }
++        }
++        atomic_store_explicit(&s_scanout_active[i], s_scanout_fences[i] != NULL, memory_order_release);
++    }
++    ReleaseSRWLockExclusive(&s_scanout_lock);
++}
++
++static inline void gcm_retire_scanouts(u32 io)
++{
++    unsigned bucket = gcm_scanout_bucket(io);
++    if (!atomic_load_explicit(&s_scanout_active[bucket], memory_order_acquire)) return;
++
++    GcmScanoutFence *ready = NULL;
++    GcmScanoutFence **tail = &ready;
++    AcquireSRWLockExclusive(&s_scanout_lock);
++    GcmScanoutFence **at = &s_scanout_fences[bucket];
++    while (*at) {
++        GcmScanoutFence *f = *at;
++        if (f->io == io) {
++            *at = f->next;
++            *tail = f;
++            tail = &f->next;
++        } else {
++            at = &f->next;
++        }
++    }
++    *tail = NULL;
++    atomic_store_explicit(&s_scanout_active[bucket], s_scanout_fences[bucket] != NULL, memory_order_release);
++    ReleaseSRWLockExclusive(&s_scanout_lock);
++
++    while (ready) {
++        GcmScanoutFence *f = ready;
++        ready = f->next;
++        if (gcm_io2ea(io) == f->ea && s_display_buffer_set[f->id]) {
++            g_gcm_fifo_flip_off = s_display_buffers[f->id].offset;
++            gcm_present_reached(f->id, NFS_FRAME_FIFO_TAIL);
++        }
++        free(f);
+     }
+ }
+ 
+@@ -2026,7 +2125,9 @@
+      * short of `put` every tick is the signature of a FIFO that can never
+      * catch up, and the reason is the whole diagnosis. */
+     const char* why = "caught-up";
+-    while (s_fifo_getoff != put && budget-- > 0) {
++    for (;;) {
++        gcm_retire_scanouts(s_fifo_getoff);  /* includes an exactly drained PUT */
++        if (s_fifo_getoff == put || budget-- <= 0) break;
+         u32 ea = gcm_io2ea(s_fifo_getoff);
+         if (!ea) {
+             /* get is sitting on an IO offset with no mapping -- the title
+@@ -2045,6 +2146,8 @@
+                             "mapping -- resyncing to put=0x%08X\n",
+                             s_fifo_getoff, put);
+             }
++            /* We cannot reconstruct a command path from an unmapped GET. */
++            gcm_discard_scanouts(0, UINT64_C(1) << 32);
+             s_fifo_getoff = put;
+             why = "no-io-mapping";
+             break;
+@@ -2988,6 +3091,7 @@
+                 vm_write32(jmp_at, 0x20000000u | io_begin);   /* JUMP -> begin */
+                 vm_write32(ctx + 0x8, begin);                 /* current = begin */
+                 vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_begin);  /* put */
++                gcm_discard_scanouts(io_begin, (uint64_t)io_begin + (end - begin) + 1);
+                 s_fifo_getoff = io_begin;                          /* get */
+                 put = io_begin;
+                 static int n = 0;
+@@ -3203,7 +3307,7 @@
+     if (v < 0) { const char* e = getenv("GCM_FLIP_ORDERED"); v = (e && *e == '0') ? 0 : 1; }
+     return v;
+ }
+-static u32 s_flip_note_ctx = 0;   /* context of the current flip call (0 = default) */
++static PPU_THREAD_LOCAL u32 s_flip_note_ctx = 0;   /* context of the current flip call (0 = default) */
+ /* Move the producer past its flip marker. When the current ring is almost
+  * full, a jump can return it to a head that the GPU has consumed. GET may
+  * instead point into a different command buffer reached by CALL or JUMP. */
+@@ -3231,12 +3335,9 @@
+     /* the default ring keeps its wrap reserve; inFamous flips through small per-buffer
+      * contexts (4 KB each, CALLed from the main stream) that only need room for the word */
+     const u32 need = (ctx == s_gcm_context_ea && s_default_ring_length) ? 4u : (ctx == s_gcm_context_ea ? GCM_RECYCLE_SLACK : 16u);
+-    if (!cur || cur + 4 + need > end || gcm_ea2io(cur) == 0xFFFFFFFFu) {
+-        static int n = 0; if (n < 4) { n++;
+-            fprintf(stderr, "[GCM] v62 flip marker skipped: ctx=0x%08X cur=0x%08X end=0x%08X io=0x%08X%c",
+-                    ctx, cur, end, cur ? gcm_ea2io(cur) : 0u, 10); }
+-        return 0;
+-    }
++    const u32 io = gcm_ea2io(cur);
++    if (!cur || (cur & 3u) || cur < vm_read32(ctx) || cur > end || io == 0xFFFFFFFFu) return 0;
++    if (end - cur < 4u + need) return gcm_defer_scanout(cur, io, bufferId);
+     nfs_scanout_queued(&s_host_scanout);
+     vm_write32(cur, GCM_FLIP_NOTE | (bufferId & 7u));
+     gcm_advance_after_flip(ctx, cur, end);
+@@ -3353,9 +3454,11 @@
+ 
+ s32 cellGcmSetFlipCommand(u32 bufferId)
+ {
+-    if (bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[bufferId] &&
+-        !gcm_flip_note_into_fifo(bufferId))
+-        nfs_scanout_immediate(&s_host_scanout, bufferId);
++    if (bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[bufferId]) {
++        int queued = gcm_flip_note_into_fifo(bufferId);
++        if (queued < 0) return CELL_GCM_ERROR_FAILURE;
++        if (!queued) nfs_scanout_immediate(&s_host_scanout, bufferId);
++    }
+     return gcm_flip_request(bufferId, 0);
+ }
+ 

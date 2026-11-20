@@ -18,19 +18,20 @@ set(port_runtime "${CMAKE_CURRENT_BINARY_DIR}/port-runtime")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_runtime.py"
     "${PS3RECOMP_DIR}" "${port_runtime}" COMMAND_ERROR_IS_FATAL ANY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/prepare_runtime.py tools/patches/hdd-game-data.patch tools/patches/memory-containers.patch tools/patches/spu-group-members.patch tools/patches/ppu-process-args.patch tools/patches/vdec-native-mpeg.patch tools/patches/gcm-flip-ring.patch tools/patches/gcm-explicit-address.patch tools/patches/gcm-default-fragments.patch tools/patches/gcm-memory-transfer.patch tools/patches/gcm-reserve-callback.patch tools/patches/rsx-multisample-surface.patch
-    tools/patches/rsx-volume-engine.patch tools/patches/rsx-volume-interface.patch
+    tools/patches/audio-port-clock.patch tools/patches/rsx-volume-engine.patch tools/patches/rsx-scanout-timing.patch
+    tools/patches/gcm-live-offset-tables.patch tools/patches/gcm-deferred-scanout.patch tools/patches/netctl-log-level.patch tools/patches/runner-fifo-wakeup.patch tools/patches/gcm-ordered-scanout.patch tools/patches/metal-ordered-scanout.patch tools/patches/metal-surface-views.patch tools/patches/rsx-volume-interface.patch
     tools/patches/rsx-volume-metal.patch tools/patches/rsx-volume-shader.patch tools/patches/savedata-stat-end.patch tools/patches/spu-dma-poll.patch)
-foreach(rel IN ITEMS libs/system/cellGame.c libs/input/cellPad.c libs/system/cellSaveData.c libs/video/cellGcmSys.c libs/video/rsx_dispatch.c
+foreach(rel IN ITEMS templates/project/main.cpp libs/audio/cellAudio.c libs/network/cellNetCtl.c libs/system/cellGame.c libs/input/cellPad.c libs/system/cellSaveData.c libs/video/cellGcmSys.c libs/video/rsx_dispatch.c
     libs/video/rsx_draw_engine.c libs/video/rsx_fp_decompiler.c libs/video/rsx_metal_backend.m runtime/syscalls/sys_memory.c libs/codec/cellVdec.c runtime/syscalls/lv2_register.c runtime/spu/spu_channels.c runtime/syscalls/sys_fs.c libs/filesystem/cellFs.c runtime/ppu/ppu_sysprx.cpp runtime/ppu/ppu_fs.cpp runtime/ppu/ppu_loader.cpp)
     get_filename_component(name "${rel}" NAME)
     get_filename_component(subdir "${rel}" DIRECTORY)
-    if(subdir STREQUAL "runtime/ppu")
+    if(subdir STREQUAL "runtime/ppu" OR subdir STREQUAL "templates/project")
         set(owner MyGameRecomp)
     else()
         set(owner ps3recomp_runtime)
     endif()
     get_target_property(srcs ${owner} SOURCES)
-    list(FILTER srcs EXCLUDE REGEX "/${name}$")
+    list(FILTER srcs EXCLUDE REGEX "(^|/)${name}$")
     set_property(TARGET ${owner} PROPERTY SOURCES "${srcs}")
     target_sources(${owner} PRIVATE "${port_runtime}/${name}")
     set_source_files_properties("${port_runtime}/${name}" TARGET_DIRECTORY ${owner} PROPERTIES
@@ -45,7 +46,8 @@ if(NOT EXISTS "${NFS_VIDEO_PREFIX}/lib/libavcodec.a")
     message(FATAL_ERROR "Supply -DNFS_VIDEO_PREFIX pointing to the target library build from tools/build_video_deps.py.")
 endif()
 target_sources(ps3recomp_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apple/GameData.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/NativeSpu.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/MpegVideo.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/apple/RsxVolume.c")
+    "${CMAKE_CURRENT_SOURCE_DIR}/apple/RsxVolume.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/FrameTiming.m")
+set_source_files_properties(apple/FrameTiming.m TARGET_DIRECTORY ps3recomp_runtime PROPERTIES COMPILE_OPTIONS "-fobjc-arc" LANGUAGE OBJC)
 set_source_files_properties(apple/RsxVolume.c TARGET_DIRECTORY ps3recomp_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/video")
 set_source_files_properties(apple/MpegVideo.c TARGET_DIRECTORY ps3recomp_runtime PROPERTIES
@@ -54,7 +56,7 @@ target_link_libraries(MyGameRecomp PRIVATE "${NFS_VIDEO_PREFIX}/lib/libavcodec.a
     "${NFS_VIDEO_PREFIX}/lib/libswscale.a" "${NFS_VIDEO_PREFIX}/lib/libavutil.a")
 set_source_files_properties(apple/NativeSpu.c TARGET_DIRECTORY ps3recomp_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu")
-set_source_files_properties("${template}/main.cpp" TARGET_DIRECTORY MyGameRecomp PROPERTIES COMPILE_DEFINITIONS "main=nfs_guest_main")
+set_source_files_properties("${port_runtime}/main.cpp" TARGET_DIRECTORY MyGameRecomp PROPERTIES COMPILE_DEFINITIONS "main=nfs_guest_main")
 # Use the template's single runtime with independently named native tables.
 get_target_property(base_sources MyGameRecomp SOURCES)
 list(FILTER base_sources EXCLUDE REGEX "/ppu_recomp_[0-9]+[.]cpp$|/spu_recomp[.]c$|/spu_workloads[.]c$")
@@ -68,6 +70,7 @@ foreach(work IN LISTS PRIVATE_BUILD OTHER_BUILDS)
     list(APPEND title_slugs "${slug}")
     file(GLOB ppu CONFIGURE_DEPENDS "${work}/title-ppu/*.cpp")
     file(GLOB spu CONFIGURE_DEPENDS "${work}/title-spu/*/spu_recomp.c")
+    file(GLOB spu_cached CONFIGURE_DEPENDS "${work}/title-spu/*/spu_recomp_rc.c")
     if(NOT ppu)
         message(FATAL_ERROR "No translated functions in ${work}.")
     endif()
@@ -80,9 +83,17 @@ foreach(work IN LISTS PRIVATE_BUILD OTHER_BUILDS)
     endforeach()
     set_source_files_properties("${importer}" TARGET_DIRECTORY MyGameRecomp PROPERTIES COMPILE_DEFINITIONS "${renames}")
     set_source_files_properties(${ppu} TARGET_DIRECTORY MyGameRecomp PROPERTIES COMPILE_OPTIONS "-w;-ffp-contract=off")
-    set_source_files_properties(${spu} TARGET_DIRECTORY MyGameRecomp PROPERTIES
+    set_property(SOURCE ${ppu} TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
+        COMPILE_OPTIONS "-include" "${work}/title-ppu/ppu_recomp.h" "-include" "${CMAKE_CURRENT_SOURCE_DIR}/apple/PpuMemory.h")
+    set_source_files_properties(${spu} ${spu_cached} TARGET_DIRECTORY MyGameRecomp PROPERTIES
         COMPILE_DEFINITIONS SPU_USE_DISPATCH_MT COMPILE_OPTIONS "-O2" INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu")
-    target_sources(MyGameRecomp PRIVATE ${ppu} ${spu} "${importer}")
+    if(spu_cached)
+        # The SDK's V130 comparison redirects always clamp extended floats on arm64.
+        # Use the original comparisons to preserve the runtime SPU_XFLOAT setting.
+        set_property(SOURCE ${spu_cached} TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
+            COMPILE_DEFINITIONS SPU_U128_VECARGS SPU_HELPERS_V130_NO_REDIRECT)
+    endif()
+    target_sources(MyGameRecomp PRIVATE ${ppu} ${spu} ${spu_cached} "${importer}")
 endforeach()
 set(catalog "${CMAKE_CURRENT_BINARY_DIR}/title_catalog.cpp")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_catalog.py"

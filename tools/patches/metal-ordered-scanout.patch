@@ -1,0 +1,63 @@
+--- source
++++ source
+@@ -2218,6 +2218,7 @@
+  * --------------------------------------------------------------------------*/
+ 
+ #include "rsx_draw_engine.h"
++#include "FrameTiming.h"
+ 
+ #define ENG_MAX_OBJECTS  4096
+ #define ENG_MAX_PIPES    4096
+@@ -2393,6 +2394,7 @@
+     int              pipelined;
+     id<MTLBuffer>    stage;
+     id<MTLTexture>   present;     /* the surface to show, or nil: no present */
++    NfsFrameTicket    timing;
+     id<MTLTexture>   zfallback;   /* s_depth at the handoff */
+ } EngBatch;
+ static int s_enc_on;
+@@ -4700,7 +4702,10 @@
+         s_eng_enc_serial = 0;
+         if (b->present && dst) eng_blit_to_display(cb, b->present, dst);
+         if (b->present) eng_present_shot(cb, b->present, dst);
+-        if (drawable) [cb presentDrawable:drawable];
++        if (drawable) {
++            nfs_frame_track_drawable(b->timing, drawable, cb);
++            [cb presentDrawable:drawable];
++        }
+         const u32 serial = b->serial;
+         const int pipelined = b->pipelined;
+         dispatch_semaphore_t sem = s_inflight;
+@@ -4792,6 +4797,7 @@
+     b->pipelined = pipelined;
+     b->stage     = staged ? s_eng_ring[s_eng_ring_cur].buf : nil;
+     b->present   = present_dst;
++    b->timing    = present_dst ? nfs_frame_current() : (NfsFrameTicket){0};
+     b->zfallback = s_depth;
+     s_enc_tail++;
+     pthread_cond_signal(&s_enc_work);
+@@ -4878,7 +4884,10 @@
+         const u32 serial = s_eng_serial++;
+         if (present_dst && dst) eng_blit_to_display(cb, present_dst, dst);
+         if (present_dst) eng_present_shot(cb, present_dst, dst);
+-        if (drawable) [cb presentDrawable:drawable];
++        if (drawable) {
++            nfs_frame_track_drawable(nfs_frame_current(), drawable, cb);
++            [cb presentDrawable:drawable];
++        }
+         if (pipelined) {
+             dispatch_semaphore_t sem = s_inflight;
+             [cb addCompletedHandler:^(id<MTLCommandBuffer> _unused) {
+@@ -5334,7 +5343,11 @@
+     /* Under the draw engine the frame belongs to it: a host that drives the
+      * flip itself (the harness, the boot smoke title) calls here, and a title
+      * whose FIFO carries 0xE944 presents through the engine's own sink. */
+-    if (s_eng_active) { rsx_draw_engine_present(); return; }
++    if (s_eng_active) {
++        extern void nfs_gcm_present_host(void);
++        nfs_gcm_present_host();
++        return;
++    }
+     /* Block only when MTL_MAX_INFLIGHT frames are already queued. */
+     if (!s_headless) dispatch_semaphore_wait(s_inflight, DISPATCH_TIME_FOREVER);
+     @autoreleasepool {

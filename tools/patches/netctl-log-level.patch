@@ -1,0 +1,21 @@
+--- source
++++ source
+@@ -7,4 +7,5 @@
+ 
+ #include "cellNetCtl.h"
++#include "../../runtime/ps3_log.h"
+ #include "cellSysutil.h"   /* cellSysutilQueueEvent, CELL_SYSUTIL_MAX_CALLBACKS */
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_write32 (guest mem) */
+@@ -162,10 +163,10 @@
+          * for callers that ignore the return value. */
+         vm_write32((uint32_t)(uintptr_t)state, CELL_NET_CTL_STATE_Disconnected);
+-        printf("[cellNetCtl] GetState() -> error NOT_INITIALIZED (offline mode)\n");
++        if (ps3_log_verbose()) printf("[cellNetCtl] GetState() -> error NOT_INITIALIZED (offline mode)\n");
+         return CELL_NET_CTL_ERROR_NOT_INITIALIZED;
+     }
+ 
+     vm_write32((uint32_t)(uintptr_t)state, CELL_NET_CTL_STATE_IPObtained);
+-    printf("[cellNetCtl] GetState() -> IPObtained\n");
++    if (ps3_log_verbose()) printf("[cellNetCtl] GetState() -> IPObtained\n");
+     return CELL_OK;
+ }

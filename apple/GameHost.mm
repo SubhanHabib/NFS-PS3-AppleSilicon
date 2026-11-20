@@ -97,6 +97,9 @@ static void *runGame(void *raw) {
         // UIKit can redirect stderr even for a normal launch. Keep per-wait
         // traces off the guest threads unless a developer explicitly enables them.
         setenv("PS3_VERBOSE", "0", 0);
+        setenv("FREEZE_DUMP", "0", 0);
+        setenv("PS3_TELEM", "0", 0);
+        setenv("VRAM_DMA_LOG", "0", 0);
         setenv("NFS_CACHE_ROOT", cache.fileSystemRepresentation, 1);
         setenv("PS3_VFS_ROOT", disc.fileSystemRepresentation, 1);
         setenv("PS3_HDD0_ROOT", hdd.fileSystemRepresentation, 1);

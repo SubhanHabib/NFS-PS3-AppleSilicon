@@ -1,0 +1,15 @@
+--- source
++++ source
+@@ -95,4 +95,5 @@
+ void     cellGcmTickFlip(void);
+ int      cellGcm_take_flip_pending(void);
++void     cellGcm_fifo_kick_wait(unsigned ms);
+ void     cellGcm_rsx_process_fifo(void);      /* drain get -> put */
+ unsigned cellGcm_flip_request_count(void);
+@@ -187,5 +188,5 @@
+ 
+     for (;;) {
+-        Sleep(4);
++        cellGcm_fifo_kick_wait(4);
+         ULONGLONG now = GetTickCount64();
+ 

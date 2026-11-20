@@ -1,0 +1,22 @@
+--- source
++++ source
+@@ -12,6 +12,7 @@
+  */
+ #include "rsx_draw_engine.h"
+ #include "RsxVolume.h"
++#include "FrameTiming.h"
+ 
+ #include "rsx_fp_decompiler.h"
+ #include "rsx_primitives.h"
+@@ -5168,7 +5169,11 @@
+ {
+     (void)user; (void)r;
+     g.last_flip_buffer = arg & 7u;
++    extern void nfs_gcm_seen_raw_flip(void);
++    nfs_gcm_seen_raw_flip();
++    nfs_frame_begin(g.last_flip_buffer, NFS_FRAME_RSX);
+     eng_present(g.last_flip_buffer);
++    nfs_frame_end();
+ }
+ 
+ /* ---- public API ---------------------------------------------------------- */

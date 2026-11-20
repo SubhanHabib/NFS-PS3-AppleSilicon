@@ -12,7 +12,7 @@ An experimental native Apple Silicon launcher for personal PS3 discs of Need for
 | --- | --- |
 | ProStreet | The combined launcher completed all three Portland quarter-mile drag runs on the iPhone 18 Pro simulator and awarded 576 points. A repeat run with the updated graphics code finished a Portland heat in 26.76 seconds at 130 mph in the Volkswagen R32. |
 | Carbon | In the combined launcher, the RX-8 finished both laps of the Main Street circuit on the iPhone 17e simulator in 14:06.26. The game recorded eighth place and the Vandal reward. |
-| Undercover | The iPhone 17 simulator cleared the opening pursuit and saved career progress. With the road and traffic visible, the standard three-game launcher completed the Ashby Street Sprint in 5:57.65, eighth of eight, with a top speed of 203 km/h. |
+| Undercover | The iPhone 17 simulator cleared the opening pursuit and saved career progress. With the road and traffic visible, the standard three-game launcher completed the Aubrey Street Sprint in 5:57.65, eighth of eight, with a top speed of 203 km/h. |
 
 All three games registered 1280 × 720 display buffers in the simulator. The mobile app scales that 16:9 picture to fit the screen.
 
@@ -65,3 +65,23 @@ The app builder downloads the pinned FFmpeg 9.0.2 source archive from ffmpeg.org
 ## Porting another revision
 
 A new disc needs verified title/version and executable hashes, PPU function discovery, native SPU images and overlays, and tests against that revision's PS3 services and graphics use. The loader selects one title's function table, so addresses reused between games can coexist. Unregistered SPU instructions stop that execution path and report the missing address. Any simulator local-store snapshots collected using `NFS_SPU_DIAGNOSTICS` are private game-derived data.
+
+## Measuring frame timing
+
+Set the launch environment variable `NFS_FRAME_TIMING=1` to write a new `NFS-frame-times-*.csv` file in the app’s Documents directory. A developer can set this in the Xcode Run scheme with “Debug executable” disabled and retrieve the app container after the run. An absolute path to a new, writable file also works. The logger batches writes twice a second. A forced quit can lose the most recent half second.
+
+For a simulator run, set `SIMCTL_CHILD_NFS_FRAME_TIMING` before launching the app through `xcrun simctl launch`. To summarize the whole capture, run the following command.
+
+```sh
+python3 tools/frame_times.py /path/to/frames.csv
+```
+
+Add `--start-ns` and `--end-ns` to compare the same driving interval across builds. The interval includes the start and excludes the end. The default bounds use POSIX `CLOCK_MONOTONIC` on the system running the app. For a simulator, a Mac observer can call Python’s `time.clock_gettime_ns(time.CLOCK_MONOTONIC)`. A physical iPhone uses its own clock. Each CSV contains paired Metal media-clock and POSIX timestamps at startup, at each half-second flush, and on normal exit. The reader uses those anchors to translate between the two epochs. For an older CSV without anchors, summarize the whole file or supply `--clock media` with bounds measured using `CACurrentMediaTime()`.
+
+The report counts guest flips executed by the renderer. A CSV row marked `fifo_tail` represents an ordered flip that reached the end of its guest command list when the ring had insufficient space to insert a marker. It also reports on-screen presentation times when iPhoneOS or macOS supplies them. The Simulator SDK exposes GPU completion times. When the simulated GPU omits a timestamp, the logger records the completion callback arrival in a separate column of the report. FPS with explicit bounds uses the events inside that interval divided by its wall time. The report excludes boot repaints and shows the 50th, 95th and 99th percentile frame intervals, the longest interval, and counts of intervals over 33.33 ms and 50 ms.
+
+## Checking audio dropouts
+
+Set `AUDIO_RATE=1` to log five-second intervals. The guest mixer reports missed port writes and the number of missing blocks covered by queued audio. The `[audio-device]` line reports how many input frames SDL requested and how many it lacked at playback. Both counts help locate a glitch because the mixer can produce continuous samples while the device still runs out.
+
+Set `AUDIO_WAV` to a private writable file path to capture the 48 kHz stereo float samples submitted to SDL. For the pre-buffer mixer output, give `AUDIO_MIX_RAW` a separate path. File capture and playback diagnostics are optional.

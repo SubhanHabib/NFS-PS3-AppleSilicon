@@ -1,5 +1,9 @@
 """Build native SPU functions for verified flat jobs stored in PPU ELF segments."""
 import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 
 # File offset, guest local-store origin (None for relocatable jobs), size, entry offset.
 # These are keyed to the ELF hashes in titles.py. Input bytes always come from that ELF.
@@ -7,6 +11,12 @@ JOBS = {
     "carbon": [(0xA01A00, 0x80, 0x2BA0, 0x1E60)],
     "prostreet": [(0xC17580, 0x80, 0x2A00, 0x1D00), (0xC10400, None, 0x2780, 0x5F0)],
     "undercover": [(0xD2BA00, 0x80, 0x2780, 0x1C10)],
+}
+
+# Pinned ELF offsets of flat jobs found hot in native race profiles.
+CACHED_JOB_OFFSETS = {
+    "prostreet": {0xB77400},
+    "undercover": {0xBF9D00, 0xBFEA00, 0xC1E300},
 }
 
 
@@ -131,6 +141,42 @@ def absolute_switch_targets(code, base, insns):
     return targets
 
 
+def overlay_candidates(offsets):
+    """Group function indices by the low bits retained by a 128-byte aligned load."""
+    buckets = [[] for _ in range(32)]
+    for i, offset in enumerate(offsets):
+        if offset < 0 or offset % 4 or (i and offset <= offsets[i - 1]):
+            raise ValueError("Expected strictly increasing, word-aligned SPU function offsets.")
+        buckets[(offset % 128) // 4].append(i)
+    if not offsets or len(offsets) > 65535:
+        raise ValueError("Invalid SPU overlay function count.")
+    ends = [0]
+    indices = []
+    for bucket in buckets:
+        indices.extend(bucket)
+        ends.append(len(indices))
+    return ends, indices
+
+
+def cache_flat_jobs(work, sdk, sources):
+    """Transform the lifted job bodies before their host-side lookup is appended."""
+    from build_spu_workloads import debase_includes
+
+    if not sources:
+        return
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        root = Path(tmp)
+        for name, source in sources.items():
+            directory = root / name
+            directory.mkdir()
+            (directory / "spu_recomp.c").write_text(source)
+        subprocess.run([sys.executable, sdk / "tools/spu_regcache.py", root], check=True)
+        for name in sources:
+            cached = root / name / "spu_recomp_rc.c"
+            debase_includes(str(cached))
+            cached.replace(work / "title-spu" / name / cached.name)
+
+
 def lift_job_manager(work, sdk, slug):
     from build_spu_workloads import debase_includes
     from find_spu_functions import detect_functions
@@ -139,6 +185,7 @@ def lift_job_manager(work, sdk, slug):
 
     elf = (work/"EBOOT.elf").read_bytes()
     lookups = []
+    cached_sources = {}
     for i, (offset, origin, size, entry) in enumerate(jobs_for(slug, elf)):
         # Retain the name of the initial target across incremental builds.
         name = slug+"_job" + (str(i) if i else "")
@@ -174,16 +221,28 @@ def lift_job_manager(work, sdk, slug):
         (dest/"spu_recomp.h").write_text(lifter.emit_header())
         src = lifter.emit_source("spu_recomp.h")
         src = '#include <stdint.h>\nextern _Thread_local uint32_t g_spu_frag_delta;\n' + src
-        base_check = f"if (load != {base}) continue;" if origin is not None else "if (load & 127) continue;"
+        selected = offset in CACHED_JOB_OFFSETS.get(slug, ())
+        if selected:
+            cached_sources[name] = src
+        entry_fn = "spu_rc_select(entry->func)" if selected else "entry->func"
+        rc_decl = "extern spu_lifted_fn spu_rc_select(spu_lifted_fn);\n" if selected else ""
+        bucket_ends, function_indices = overlay_candidates([fn.start_addr - base for fn in lifter.functions])
+        # A fixed image may have an unaligned origin. Relocatable images load at multiples of 128.
+        load_residue = (origin or 0) % 128
+        base_check = f"if (load != {base}) continue;" if origin is not None else ""
         src += f"""
 #include "spu_interp.h"
 extern unsigned char *vm_base;
-spu_lifted_fn {name}_lookup(spu_context *ctx, uint32_t pc) {{
-    if (!vm_base) return NULL;
+{rc_decl}spu_lifted_fn {name}_lookup(spu_context *ctx, uint32_t pc) {{
+    static const uint16_t bucket_ends[] = {{{", ".join(map(str, bucket_ends))}}};
+    static const uint16_t function_indices[] = {{{", ".join(map(str, function_indices))}}};
+    if (!vm_base || (pc & 3u) || pc >= SPU_LS_SIZE) return NULL;
     const uint8_t *original = vm_base + 0x{va:x};
-    for (const spu_func_entry *entry = spu_function_table; entry->func; ++entry) {{
+    unsigned bucket = ((pc - {load_residue}u) & 127u) / 4;
+    for (unsigned i = bucket_ends[bucket]; i < bucket_ends[bucket + 1]; ++i) {{
+        const spu_func_entry *entry = &spu_function_table[function_indices[i]];
         uint32_t off = entry->addr - 0x{base:x};
-        if (off > pc) continue;
+        if (off > pc) break;
         uint32_t load = pc - off;
         {base_check}
         if (load + 0x{size:x} > SPU_LS_SIZE) continue;
@@ -193,7 +252,7 @@ spu_lifted_fn {name}_lookup(spu_context *ctx, uint32_t pc) {{
             memcmp(ctx->ls + pc, original + off, end - off)) continue;
         if (memcmp(ctx->ls + load + 0x20, original + 0x20, 128)) continue;
         g_spu_frag_delta = load - 0x{base:x};
-        return entry->func;
+        return {entry_fn};
     }}
     return NULL;
 }}
@@ -203,6 +262,7 @@ spu_lifted_fn {name}_lookup(spu_context *ctx, uint32_t pc) {{
             debase_includes(str(path))
         lookups.append(name+"_lookup")
 
+    cache_flat_jobs(work, sdk, cached_sources)
     if not lookups:
         return
     reg = work/"title-spu/spu_workloads.c"

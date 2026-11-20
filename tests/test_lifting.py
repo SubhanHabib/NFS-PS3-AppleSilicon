@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from lift_ppu import executable_end, lr_inline_switch, saved_toc_slot
-from lift_overlays import absolute_switch_targets, switch_targets
+from lift_overlays import absolute_switch_targets, overlay_candidates, switch_targets
 
 
 class PpuELFTests(unittest.TestCase):
@@ -47,6 +47,18 @@ class PpuELFTests(unittest.TestCase):
 
 
 class SpuSwitchTests(unittest.TestCase):
+    def test_indexed_overlay_candidates_preserve_linear_match_order(self):
+        offsets = [0x20, 0x24, 0xa0, 0x108, 0x120, 0x124, 0x184]
+        ends, indices = overlay_candidates(offsets)
+        for origin in (None, 0x80, 0x94):
+            for pc in range(0, 0x380, 4):
+                bucket = ((pc - (origin or 0)) % 128) // 4
+                matching = [i for i in indices[ends[bucket]:ends[bucket + 1]]
+                            if offsets[i] <= pc and (origin is None or pc - offsets[i] == origin)]
+                linear = [i for i, off in enumerate(offsets) if off <= pc and
+                          (pc - off == origin if origin is not None else (pc - off) % 128 == 0)]
+                self.assertEqual(matching, linear)
+
     def test_absolute_switch_with_near_or_distant_bounds_check(self):
         base = 0x200
         origin = 0x80
