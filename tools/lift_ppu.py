@@ -57,6 +57,66 @@ def executable_end(image):
     return max(ends, default=None)
 
 
+def lr_inline_switch(instructions, read_u32, toc, low, high):
+    """Recognize a bounds-checked table whose base was saved in the link register."""
+    if len(instructions) < 10:
+        return None
+    cmp, guard, shift, mflr, load, extend, add, mtctr, jump = instructions[-9:]
+    if [op.mnemonic for op in (cmp, guard, shift, mflr, load, extend, add, mtctr, jump)] != [
+            "cmplwi", "bgt", "rldic", "mflr", "lwzx", "extsw", "add", "mtctr", "bctr"]:
+        return None
+    def regs(op):
+        return [operand.strip() for operand in op.operands.split(",")]
+    cmp_args, guard_args = regs(cmp), regs(guard)
+    if len(cmp_args) == 2:
+        cmp_args.insert(0, "cr0")
+    if len(guard_args) == 1:
+        guard_args.insert(0, "cr0")
+    cc, index, limit = cmp_args
+    scaled, source, amount, mask = regs(shift)
+    value, left, right = regs(load)
+    base = mflr.operands.strip()
+    dest, a, b = regs(add)
+    if (guard_args[0] != cc or source != index or (int(amount, 0), int(mask, 0)) != (2, 30)
+            or {left, right} != {scaled, base} or regs(extend) != [value, value]
+            or {a, b} != {base, value} or mtctr.operands.strip() != dest):
+        return None
+    table = jump.addr + 4
+    count = int(limit, 0) + 1
+    if not 2 <= count <= 256 or table + count * 4 > high or not toc:
+        return None
+    # The incoming LR belongs to the caller. A local TOC load followed by
+    # mtlr must explicitly establish the address of this inline table.
+    possible = toc if isinstance(toc, (list, tuple)) else [toc]
+    register = None
+    for op in reversed(instructions[:-9]):
+        if op.mnemonic in {"bl", "blrl", "bctrl", "blr", "bctr"}:
+            return None
+        if register is None:
+            if op.mnemonic == "mtlr":
+                register = op.operands.strip()
+            continue
+        args = regs(op)
+        if not args or args[0] != register or op.mnemonic.startswith(("st", "cmp")):
+            continue
+        if op.mnemonic != "lwz" or not args[1].endswith("(r2)"):
+            return None
+        offset = int(args[1][:-4], 0)
+        if not any(read_u32(t + offset) == table for t in possible):
+            return None
+        cases = set()
+        for i in range(count):
+            value = read_u32(table + i * 4)
+            if value is None:
+                return None
+            address = (table + value) & 0xffffffff
+            if address & 3 or not low <= address < high or table <= address < table + count * 4:
+                return None
+            cases.add(address)
+        return sorted(cases)
+    return None
+
+
 def lift(work, sdk, elf, jobs):
     imports = work / "imports.json"
     image = elf.read_bytes()
@@ -75,13 +135,22 @@ def lift(work, sdk, elf, jobs):
     toc_window = "v0 <= t < v1 and (t & 3) == 0"
     if any(source.count(anchor) != 1 for anchor in (select, dispatch, toc_window)):
         raise ValueError("The SDK PPU lifter changed. Verify its import and TOC lowering.")
+    anchor = '        _dbg(all_insns[i].addr, "bctr found")'
+    if source.count(anchor) != 1:
+        raise ValueError("The SDK PPU jump-table discovery changed.")
+    source = source.replace(anchor, """        from lift_ppu import lr_inline_switch
+        anchored = lr_inline_switch(all_insns[max(0, i-64):i+1], read_u32, toc, text_lo, text_hi)
+        if anchored:
+            tables[all_insns[i].addr] = anchored
+            continue
+""" + anchor)
     source = source.replace(toc_window, "v0 <= t < v1 + 0x8000 and (t & 3) == 0")
     source = source.replace(select, "lifter.toc_base = 0")
     source = source.replace(dispatch, f'f"    vm_write64(ctx->gpr[1] + ({slot}), ctx->gpr[2]); " ' + dispatch)
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         path = Path(tmp) / "ppu_lifter.py"
         path.write_text(source)
-        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(sdk_tools))
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=os.pathsep.join([str(Path(__file__).resolve().parent), str(sdk_tools)]))
         subprocess.run([sys.executable, path, elf, "--functions", work / "functions.json",
                         "--hle-stubs", imports, "--jobs", str(jobs), *limit, "-o", Path(tmp) / "ppu"],
                        check=True, cwd=work, env=env)
@@ -90,7 +159,9 @@ def lift(work, sdk, elf, jobs):
         target.mkdir(exist_ok=True)
         names = {file.name for file in emitted.iterdir()}
         for file in emitted.iterdir():
-            os.replace(file, target / file.name)
+            destination = target / file.name
+            if not destination.exists() or file.read_bytes() != destination.read_bytes():
+                os.replace(file, destination)
         # Only remove generated siblings once every chunk has been written.
         for file in target.glob("ppu_recomp_*.cpp"):
             if file.name not in names:

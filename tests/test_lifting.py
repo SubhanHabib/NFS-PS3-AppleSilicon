@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from lift_ppu import executable_end, saved_toc_slot
+from lift_ppu import executable_end, lr_inline_switch, saved_toc_slot
 from lift_overlays import absolute_switch_targets, switch_targets
 
 
@@ -19,6 +19,22 @@ class PpuELFTests(unittest.TestCase):
         struct.pack_into(">II4Q", image, 64, 0, 1, 6, 0x1000, 0, 0x60)
         struct.pack_into(">II4Q", image, 128, 0, 1, 2, 0x1060, 0, 0x1000)
         self.assertEqual(executable_end(image), 0x1060)
+
+    def test_relative_switch_with_table_pointer_in_link_register(self):
+        code = [("lwz", "r7, -0x18(r2)"), ("mtlr", "r7"), ("cmplwi", "cr2, r8, 2"),
+                ("bgt", "cr2, 0x104"), ("rldic", "r9, r8, 2, 30"), ("mflr", "r11"),
+                ("lwzx", "r5, r9, r11"), ("extsw", "r5, r5"), ("add", "r4, r11, r5"),
+                ("mtctr", "r4"), ("bctr", "")]
+        insns = [SimpleNamespace(addr=0x100 + i * 4, mnemonic=m, operands=o)
+                 for i, (m, o) in enumerate(code)]
+        table = insns[-1].addr + 4
+        contents = {0x7e8: table, table: 0xfffffff0, table + 4: 0x30, table + 8: 0x30}
+        def targets(toc):
+            return lr_inline_switch(insns, contents.get, toc, 0x100, 0x200)
+        self.assertEqual(targets([0x600, 0x800]), [table - 16, table + 0x30])
+        self.assertIsNone(targets(0x600))
+        contents[table + 4] = 4
+        self.assertIsNone(targets(0x800))
 
     def test_import_uses_its_actual_signed_stack_displacement(self):
         image = bytearray(192)

@@ -105,6 +105,8 @@ static void *runGame(void *raw) {
         setenv("PS3_TITLE", game->title, 1);
         if (strcmp(game->id, "BLES00175") == 0)
             setenv("GCM_FRAGMENTED_DEFAULT_RING", "1", 0);
+        if (strcmp(game->id, "BLES00449") == 0)
+            setenv("GCM_WAIT_FOR_JUMP_PATCH", "1", 0);
         setenv("SPU_LIFTED_RECV", "1", 0);
         // Carbon's audio jobs and Undercover's intro wait for real SPU signals.
         if (strcmp(game->id, "BLUS30016") == 0 || strcmp(game->id, "BLES00449") == 0)

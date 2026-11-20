@@ -39,7 +39,7 @@
 		<string>@platform@</string>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>2</string>
+	<string>3</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.racing-games</string>
 	<key>LSRequiresIPhoneOS</key>

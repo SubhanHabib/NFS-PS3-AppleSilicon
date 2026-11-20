@@ -8,7 +8,11 @@ An experimental native Apple Silicon launcher for personal PS3 discs of Need for
 | Carbon, USA | BLUS30016 | 01.00 | JB folder |
 | Undercover, Europe | BLES00449 | 01.00 | JB folder |
 
-Carbon completed both laps of the Main Street circuit on the iPhone 17e simulator. The game recorded eighth place in 14:26.57 after controller input for acceleration, steering and resetting the car. ProStreet reached the Portland Sector Shootout and quarter-mile drag on the iPhone 18 Pro simulator. Undercover completed its HDD installation and reached the first chapter loading screen on an iPad simulator. A scored ProStreet finish, an Undercover finish and gameplay on a physical device still need verification.
+| Game | Simulator race verification |
+| --- | --- |
+| ProStreet | The combined launcher completed all three Portland quarter-mile drag runs on the iPhone 18 Pro simulator. The Volkswagen R32 recorded 1:12.52, 46.47 and 34.62 seconds. It crossed at 115 mph on its best run and earned 576 points. |
+| Carbon | In the combined launcher, the RX-8 finished both laps of the Main Street circuit on the iPhone 17e simulator in 14:06.26. The game recorded eighth place and the Vandal reward. |
+| Undercover | The iPhone 17 simulator cleared the opening police pursuit, saved career progress and reached the Ashby Street Sprint. The road appears grey during gameplay. Sprint completion is still being tested. |
 
 All three revisions registered 1280 × 720 display buffers in the simulator. The mobile Metal view scales this 16:9 picture to fit the screen. Individual effects can render at other resolutions.
 
