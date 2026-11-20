@@ -1,0 +1,65 @@
+--- rsx_metal_backend.m
++++ rsx_metal_backend.m
+@@ -3028,18 +3028,19 @@
+ 
+ /* ---- resources ----------------------------------------------------------- */
+ 
+-static u32 eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
+-                              u32 mips, u32 faces, u32 remap, u32 rsx_fmt)
++static u32 eng_create_sampled_texture(void* user, rsx_be_format fmt, u32 w, u32 h,
++                              u32 mips, MTLTextureType type, u32 depth, u32 remap, u32 rsx_fmt)
+ {
+     (void)user;
+     if (!s_dev || !w || !h) return 0;
+     MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+     const int bc = !bc_decode_needed() ? 0 :
+         fmt == RSX_BE_FMT_BC1 ? 1 : fmt == RSX_BE_FMT_BC2 ? 2 : fmt == RSX_BE_FMT_BC3 ? 3 : 0;
+-    td.textureType      = (faces == 6) ? MTLTextureTypeCube : MTLTextureType2D;
++    td.textureType      = type;
+     td.pixelFormat      = bc ? MTLPixelFormatRGBA8Unorm : eng_pixel_format(fmt);
+     td.width            = w;
+     td.height           = h;
++    td.depth            = depth;
+     td.mipmapLevelCount = mips ? mips : 1;
+     td.usage            = MTLTextureUsageShaderRead;
+     /* The crossbar's selectors arrive in its own A,R,G,B field order; destR is
+@@ -3054,6 +3055,19 @@
+     return handle;
+ }
+ 
++static u32 eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
++                              u32 mips, u32 faces, u32 remap, u32 rsx_fmt)
++{
++    return eng_create_sampled_texture(user, fmt, w, h, mips,
++             faces == 6 ? MTLTextureTypeCube : MTLTextureType2D, 1, remap, rsx_fmt);
++}
++
++static u32 eng_volume_create(void* user, rsx_be_format fmt, u32 w, u32 h, u32 depth,
++                             u32 mips, u32 remap, u32 rsx_fmt)
++{
++    return eng_create_sampled_texture(user, fmt, w, h, mips, MTLTextureType3D, depth, remap, rsx_fmt);
++}
++
+ static void eng_texture_upload(void* user, u32 handle, u32 face, u32 mip,
+                                u32 w, u32 h, const void* src, u32 row_bytes,
+                                u32 rows)
+@@ -3062,6 +3076,11 @@
+     id<MTLTexture> t = eng_obj(handle);
+     if (!t || !src || !row_bytes) return;
+     eng_obj_wait_idle(handle);
++    if (t.textureType == MTLTextureType3D) {
++        [t replaceRegion:MTLRegionMake3D(0, 0, face, w, h, 1) mipmapLevel:mip slice:0
++               withBytes:src bytesPerRow:row_bytes bytesPerImage:(NSUInteger)row_bytes * rows];
++        return;
++    }
+     if (s_eng_obj_bc[handle - 1]) {
+         const u32 bpr = w * 4u;
+         u8* rgba = (u8*)malloc((size_t)bpr * h);
+@@ -5005,6 +5024,7 @@
+     .init                 = eng_init,
+     .shutdown             = eng_shutdown,
+     .submit_and_wait      = eng_submit_and_wait,
++    .volume_create        = eng_volume_create,
+     .texture_create       = eng_texture_create,
+     .texture_upload       = eng_texture_upload,
+     .texture_release      = eng_obj_release,

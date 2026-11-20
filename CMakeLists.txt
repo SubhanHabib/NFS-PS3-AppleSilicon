@@ -17,8 +17,11 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(port_runtime "${CMAKE_CURRENT_BINARY_DIR}/port-runtime")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_runtime.py"
     "${PS3RECOMP_DIR}" "${port_runtime}" COMMAND_ERROR_IS_FATAL ANY)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/prepare_runtime.py tools/patches/hdd-game-data.patch tools/patches/memory-containers.patch tools/patches/spu-group-members.patch tools/patches/ppu-process-args.patch tools/patches/vdec-native-mpeg.patch tools/patches/gcm-flip-ring.patch tools/patches/gcm-explicit-address.patch tools/patches/gcm-default-fragments.patch tools/patches/gcm-reserve-callback.patch tools/patches/rsx-multisample-surface.patch tools/patches/savedata-stat-end.patch tools/patches/spu-dma-poll.patch)
-foreach(rel IN ITEMS libs/system/cellGame.c libs/input/cellPad.c libs/system/cellSaveData.c libs/video/cellGcmSys.c libs/video/rsx_dispatch.c runtime/syscalls/sys_memory.c libs/codec/cellVdec.c runtime/syscalls/lv2_register.c runtime/spu/spu_channels.c runtime/syscalls/sys_fs.c libs/filesystem/cellFs.c runtime/ppu/ppu_sysprx.cpp runtime/ppu/ppu_fs.cpp runtime/ppu/ppu_loader.cpp)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/prepare_runtime.py tools/patches/hdd-game-data.patch tools/patches/memory-containers.patch tools/patches/spu-group-members.patch tools/patches/ppu-process-args.patch tools/patches/vdec-native-mpeg.patch tools/patches/gcm-flip-ring.patch tools/patches/gcm-explicit-address.patch tools/patches/gcm-default-fragments.patch tools/patches/gcm-memory-transfer.patch tools/patches/gcm-reserve-callback.patch tools/patches/rsx-multisample-surface.patch
+    tools/patches/rsx-volume-engine.patch tools/patches/rsx-volume-interface.patch
+    tools/patches/rsx-volume-metal.patch tools/patches/rsx-volume-shader.patch tools/patches/savedata-stat-end.patch tools/patches/spu-dma-poll.patch)
+foreach(rel IN ITEMS libs/system/cellGame.c libs/input/cellPad.c libs/system/cellSaveData.c libs/video/cellGcmSys.c libs/video/rsx_dispatch.c
+    libs/video/rsx_draw_engine.c libs/video/rsx_fp_decompiler.c libs/video/rsx_metal_backend.m runtime/syscalls/sys_memory.c libs/codec/cellVdec.c runtime/syscalls/lv2_register.c runtime/spu/spu_channels.c runtime/syscalls/sys_fs.c libs/filesystem/cellFs.c runtime/ppu/ppu_sysprx.cpp runtime/ppu/ppu_fs.cpp runtime/ppu/ppu_loader.cpp)
     get_filename_component(name "${rel}" NAME)
     get_filename_component(subdir "${rel}" DIRECTORY)
     if(subdir STREQUAL "runtime/ppu")
@@ -33,13 +36,18 @@ foreach(rel IN ITEMS libs/system/cellGame.c libs/input/cellPad.c libs/system/cel
     set_source_files_properties("${port_runtime}/${name}" TARGET_DIRECTORY ${owner} PROPERTIES
         INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/${subdir};${CMAKE_CURRENT_SOURCE_DIR}/apple")
 endforeach()
+set_source_files_properties("${port_runtime}/rsx_metal_backend.m" TARGET_DIRECTORY ps3recomp_runtime PROPERTIES
+    COMPILE_OPTIONS "-fobjc-arc" LANGUAGE OBJC)
 get_target_property(runtime_sources ps3recomp_runtime SOURCES)
 list(FILTER runtime_sources EXCLUDE REGEX "/spu_interp[.]c$")
 set_property(TARGET ps3recomp_runtime PROPERTY SOURCES "${runtime_sources}")
 if(NOT EXISTS "${NFS_VIDEO_PREFIX}/lib/libavcodec.a")
     message(FATAL_ERROR "Supply -DNFS_VIDEO_PREFIX pointing to the target library build from tools/build_video_deps.py.")
 endif()
-target_sources(ps3recomp_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apple/GameData.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/NativeSpu.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/MpegVideo.c")
+target_sources(ps3recomp_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apple/GameData.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/NativeSpu.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/MpegVideo.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/apple/RsxVolume.c")
+set_source_files_properties(apple/RsxVolume.c TARGET_DIRECTORY ps3recomp_runtime PROPERTIES
+    INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/video")
 set_source_files_properties(apple/MpegVideo.c TARGET_DIRECTORY ps3recomp_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${NFS_VIDEO_PREFIX}/include")
 target_link_libraries(MyGameRecomp PRIVATE "${NFS_VIDEO_PREFIX}/lib/libavcodec.a"

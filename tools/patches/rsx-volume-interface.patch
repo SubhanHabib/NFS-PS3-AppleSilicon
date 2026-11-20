@@ -1,0 +1,13 @@
+--- rsx_draw_engine.h
++++ rsx_draw_engine.h
+@@ -247,6 +247,10 @@
+     void  (*draw_arena)(void* user, rsx_topology topology, u64 vb_pos,
+                         u32 vertex_count, u32 stride, u64 ib_pos,
+                         u32 index_count);
++    /* Optional native volume. texture_upload uses its face argument as the
++     * Z slice for this resource, and texture_release retires the handle. */
++    u32 (*volume_create)(void* user, rsx_be_format fmt, u32 w, u32 h, u32 depth,
++                         u32 mips, u32 remap, u32 rsx_fmt);
+ } rsx_draw_backend;
+ 
+ /* ---- the engine --------------------------------------------------------- */
