@@ -2,7 +2,9 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <GameController/GameController.h>
+#if __has_include(<MetalFX/MetalFX.h>)
 #import <MetalFX/MetalFX.h>
+#endif
 #import "GameHost.h"
 #include <string.h>
 #include <SDL3/SDL.h>
@@ -10,9 +12,8 @@
 #include <SDL3/SDL_main.h>
 #include "rsx_metal_backend.h"
 
-extern "C" void port_touch_pad_attach(void *);
-extern "C" void port_touch_pad_gamepads(int);
-extern "C" void port_touch_pad_menu(int);
+#import "RecompGamepadCore.h"
+extern "C" void cellPad_set_touch_state(int on, unsigned buttons, unsigned lx, unsigned ly, unsigned rx, unsigned ry);
 static NSString *const sceneKey = @"NFSSceneResolution";
 static NSString *const outputKey = @"NFSOutputResolution";
 static NSString *const scalerKey = @"NFSUpscaler";
@@ -53,12 +54,14 @@ static NSString *graphicsValue(NSString *key) {
 @property(nonatomic,strong) CADisplayLink *displayLink;
 @property(nonatomic) BOOL running, choosingKey;
 @property(nonatomic) const Game *selected;
+@property(nonatomic,strong) MetalSurface *surface;
+@property(nonatomic,strong) RGPControllerView *pad;
+@property(nonatomic) BOOL menuOpen, hasGamepad;
+@property(nonatomic,copy) NSString *touchOverride;
 @end
-static __weak Library *library;
 @implementation Library
 - (void)viewDidLoad {
     [super viewDidLoad];
-    library = self;
     self.view.backgroundColor = UIColor.systemBackgroundColor;
     UILabel *heading = [UILabel new];
     heading.text = @"NFS PS3 Recomps";
@@ -113,12 +116,17 @@ static __weak Library *library;
     return [UIMenu menuWithTitle:title children:actions];
 }
 - (void)updateGraphicsMenu {
+    #if __has_include(<MetalFX/MetalFX.h>)
     BOOL temporal = NO;
     if (@available(iOS 17.4, *)) temporal = [MTLFXTemporalScalerDescriptor supportsDevice:MTLCreateSystemDefaultDevice()];
     NSArray *names = temporal ? @[@"MetalFX Temporal", @"MetalFX Spatial", @"Linear"] : @[@"MetalFX Spatial", @"Linear"];
     NSArray *values = temporal ? @[@"temporal", @"spatial", @"linear"] : @[@"spatial", @"linear"];
+    #else
+    NSArray *names = @[@"Linear"];
+    NSArray *values = @[@"linear"];
+    #endif
     UIMenu *upscaler = [self graphicsSetting:@"Upscaling" key:scalerKey labels:names values:values];
-    if (!temporal && [graphicsValue(scalerKey) isEqual:@"temporal"])
+    if (![values containsObject:graphicsValue(scalerKey)])
         ((UIAction *)upscaler.children.firstObject).state = UIMenuElementStateOn;
     self.graphics.menu = [UIMenu menuWithChildren:@[
         [self graphicsSetting:@"Game resolution" key:sceneKey labels:@[@"960 × 540 (720p for Undercover)", @"1280 × 720"] values:@[@"75", @"100"]],
@@ -181,10 +189,35 @@ static __weak Library *library;
         }
     });
 }
+- (void)updatePadVisibility {
+    if (!self.pad) return;
+    BOOL forcedOff = [self.touchOverride isEqual:@"0"];
+    BOOL autoHide = ![self.touchOverride isEqual:@"1"] && self.hasGamepad && !self.pad.separatePanel;
+    BOOL inactive = self.view.window.windowScene.activationState != UISceneActivationStateForegroundActive;
+    BOOL hide = forcedOff || autoHide || self.menuOpen || inactive;
+    if (self.pad.hidden != hide) {
+        self.pad.hidden = hide;
+        [self.pad resetTouches];
+    }
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (!self.pad) return;
+    RGPLayout layout = RGPLayoutForView(self.view);
+    self.surface.frame = layout.game;
+    self.pad.frame = layout.controls;
+    self.pad.separatePanel = layout.separate;
+    self.pad.backgroundColor = layout.separate ? [UIColor colorWithWhite:0.065 alpha:1] : UIColor.clearColor;
+    [self updatePadVisibility];
+}
 - (void)pump:(CADisplayLink *)link {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {}
-    port_touch_pad_gamepads(SDL_HasGamepad() ? 1 : 0);
+    self.hasGamepad = SDL_HasGamepad();
+    [self updatePadVisibility];
+}
+- (void)sceneActivityChanged:(NSNotification *)notification {
+    [self updatePadVisibility];
 }
 - (void)launch {
     if (_running) return;
@@ -197,21 +230,39 @@ static __weak Library *library;
     NSString *sceneScale = strcmp(self.selected->id, "BLES00449") == 0 ? @"100" : graphicsValue(sceneKey);
     setenv("RENDER_SCALE", sceneScale.UTF8String, 0);
     setenv("NFS_UPSCALER", graphicsValue(scalerKey).UTF8String, 0);
-    surface.autoresizingMask = UIViewAutoresizingFlexibleHeight | UIViewAutoresizingFlexibleWidth;
+    self.surface = surface;
     [self.view insertSubview:surface atIndex:0];
-    [surface setNeedsLayout];
-    [surface layoutIfNeeded];
-    rsx_metal_backend_set_layer((__bridge void *)surface.layer);
     _stack.hidden = YES;
     SDL_SetMainReady();
     SDL_Init(SDL_INIT_AUDIO | SDL_INIT_GAMEPAD);
-    port_touch_pad_attach((__bridge void *)self.view.window);
+    self.touchOverride = NSProcessInfo.processInfo.environment[@"TOUCH_PAD"];
+    self.hasGamepad = SDL_HasGamepad();
+    self.pad = [[RGPControllerView alloc] initWithFrame:CGRectZero];
+    __weak RGPControllerView *pad = self.pad;
+    self.pad.onInput = ^(uint16_t buttons, int16_t lx, int16_t ly, int16_t rx, int16_t ry) {
+        cellPad_set_touch_state(!pad.hidden, RGPPlayStationButtons(buttons),
+                                RGPPlayStationAxis(lx), RGPPlayStationAxis(ly),
+                                RGPPlayStationAxis(rx), RGPPlayStationAxis(ry));
+    };
+    __weak Library *host = self;
+    self.pad.onMenu = ^{ [host showGameMenu]; };
+    [self.view addSubview:self.pad];
+    [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
+    [self.pad resetTouches];
+    [surface layoutIfNeeded];
+    rsx_metal_backend_set_layer((__bridge void *)surface.layer);
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sceneActivityChanged:)
+                                               name:UISceneDidActivateNotification object:self.view.window.windowScene];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sceneWillDeactivate:)
+                                               name:UISceneWillDeactivateNotification object:self.view.window.windowScene];
     UIApplication.sharedApplication.idleTimerDisabled = YES;
     _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(pump:)];
     [_displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     startGame(self.selected, ^(NSString *reason) {
         UIApplication.sharedApplication.idleTimerDisabled = NO;
-        port_touch_pad_menu(1);
+        self.menuOpen = YES;
+        [self updatePadVisibility];
         self.stack.hidden = NO; self.stack.backgroundColor = UIColor.systemBackgroundColor;
         self.status.text = [reason stringByAppendingString:@" Close and reopen NFS PS3 Recomps to return to the library."];
         for (UIView *row in self.stack.arrangedSubviews) {
@@ -221,15 +272,22 @@ static __weak Library *library;
         [self.view bringSubviewToFront:self.stack];
     });
 }
-@end
-extern "C" void port_game_menu_show(void) {
-    Library *host = library;
-    if (!host || host.presentedViewController) return;
-    port_touch_pad_menu(1);
-    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@(host.selected->title) message:nil preferredStyle:UIAlertControllerStyleAlert];
-    [menu addAction:[UIAlertAction actionWithTitle:@"Return to game" style:UIAlertActionStyleCancel handler:^(UIAlertAction *){ port_touch_pad_menu(0); }]];
-    [host presentViewController:menu animated:YES completion:nil];
+- (void)sceneWillDeactivate:(NSNotification *)notification {
+    self.pad.hidden = YES;
+    [self.pad resetTouches];
 }
+- (void)showGameMenu {
+    if (self.menuOpen || self.presentedViewController) return;
+    self.menuOpen = YES;
+    [self updatePadVisibility];
+    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@(self.selected->title) message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Return to game" style:UIAlertActionStyleCancel handler:^(UIAlertAction *) {
+        self.menuOpen = NO;
+        [self updatePadVisibility];
+    }]];
+    [self presentViewController:menu animated:YES completion:nil];
+}
+@end
 @interface NFSScene : UIResponder <UIWindowSceneDelegate>
 @property(nonatomic,strong) UIWindow *window;
 @end

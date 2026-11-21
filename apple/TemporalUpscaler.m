@@ -1,3 +1,4 @@
+#if __has_include(<MetalFX/MetalFX.h>)
 #import "TemporalUpscaler.h"
 
 static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format, NSUInteger width,
@@ -118,3 +119,4 @@ static void dispatchGrid(id<MTLComputeCommandEncoder> pass, id<MTLComputePipelin
     return YES;
 }
 @end
+#endif

@@ -39,6 +39,8 @@ Undercover’s opening pursuit responded to steering and throttle, registered tr
 
 Open the app, choose the ISO or the folder containing `PS3_GAME` in Files, then wait for import to finish. The importer identifies the disc, checks the executable, and installs the personal game files in the app's data container. Reopening the app lists installed games. Game files and the game cache use separate directories. A matching encrypted sector image needs its own disc key. Encrypted media have not been tested.
 
+During play, rotate an iPhone to portrait for a game screen above the full touch controller. A partially open iPhone Duo uses the horizontal hinge as the divider. Landscape uses the translucent control overlay.
+
 In the iPhone and iPad library, **Graphics** controls the game resolution, output resolution and upscaling for the next launch. By default, ProStreet and Carbon render display-sized scene targets at 960 × 540. Undercover keeps the original 1280 × 720 scene in both settings. Selecting 720p uses the original size for all titles. The output can be limited to 1080p or use the display resolution. Both preserve the game's aspect ratio.
 
 MetalFX Temporal uses the game's rendered color and depth. The renderer estimates motion between successive frames on the GPU and jitters the scene viewport. Movies and passes without a usable scene depth buffer use spatial scaling. Temporal mode requires a compatible GPU and iOS or iPadOS 17.4 or later. Spatial and linear modes are available in the same menu. Translated graphics shaders are cached in the app's private Caches directory as the player encounters them.
@@ -49,7 +51,9 @@ The **private IPA** includes ARM64 game logic translated from each included disc
 
 ## Building a personal copy
 
-Use a Mac with Xcode, Python 3.10 or later, CMake 3.25 or later, Ninja and RPCS3. The build reads the ps3recomp SDK, Apple input and disc import sources from the Apple Silicon inFAMOUS fork. Public revision `fe69bea5ce556fff5d6ff834c74575a97e617856` has byte-identical copies of these dependencies to the local reference checkout used for the build. Supply matching static SDL3, glslang, SPIRV-Tools and SPIRV-Cross libraries under the SDK-specific prefixes in the dependency directory. The notice generator reads the corresponding sources from its `src` folder. [Pinned reference checkout](https://github.com/username-promised-to-me-3000-years-ago/inFAMOUSreborn-AppleSilicon/tree/fe69bea5ce556fff5d6ff834c74575a97e617856)
+Use a Mac with Xcode, Python 3.10 or later, CMake 3.25 or later, Ninja and RPCS3. The build reads the ps3recomp SDK and disc import sources from the Apple Silicon inFAMOUS fork. Public revision `fe69bea5ce556fff5d6ff834c74575a97e617856` has byte-identical copies of these dependencies to the local reference checkout used for the build. Supply matching static SDL3, glslang, SPIRV-Tools and SPIRV-Cross libraries under the SDK-specific prefixes in the dependency directory. The notice generator reads the corresponding sources from its `src` folder. [Pinned reference checkout](https://github.com/username-promised-to-me-3000-years-ago/inFAMOUSreborn-AppleSilicon/tree/fe69bea5ce556fff5d6ff834c74575a97e617856)
+
+Place the shared `RecompGamepad` package beside this checkout. The iOS CMake target links its Objective-C library for touch input and portrait/Duo layout.
 
 Set the paths to your local checkouts and private inputs in your shell, then build the dependencies for the target SDK. For iPhone and iPad, the reference checkout includes this command.
 
