@@ -16,13 +16,30 @@ An experimental native Apple Silicon launcher for personal PS3 discs of Need for
 
 All three revisions registered 1280 × 720 display buffers in the simulator. The mobile Metal view scales this 16:9 picture to fit the screen. Individual effects can render at other resolutions.
 
-In build 5, ProStreet averaged 60.23 visibly different road frames per second during a 60.007-second Portland Sector Shootout drive on iPhone 18 Pro Simulator. The simulated audio device received every requested frame. Carbon completed both Main Street laps in 3:07.64 on iPhone 17e Simulator. Its car and HUD remained visible throughout the measured race opening. Some sections of street and buildings still disappear during the longer race. Build 5 gameplay figures are simulator measurements.
+In build 5, ProStreet averaged 60.23 visibly different road frames per second during a 60.007-second Portland Sector Shootout drive on iPhone 18 Pro Simulator. The simulated audio device received every requested frame. Carbon completed both Main Street laps in 3:07.64 on iPhone 17e Simulator. Its car and HUD remained visible throughout the measured race opening. Some sections of street and buildings still disappear during the longer race.
+
+## Build 6 on the M4 iPad Pro
+
+These results count frames presented by Metal on a physical 11-inch iPad Pro. Build 6 used a 1920 × 1080 temporal output, with a 960 × 540 scene for ProStreet and Carbon. Undercover uses its native 1280 × 720 scene to preserve the full-width lighting pass. The Build 5 ProStreet comparison used its original 1280 × 720 scene and 2560 × 1440 spatial output.
+
+| Game and interval | Build 5 displayed FPS | Build 6 displayed FPS |
+| --- | ---: | ---: |
+| ProStreet Portland Sector Shootout, 60 seconds | 47.10 | 55.60 |
+| ProStreet Portland quarter-mile acceleration, 10 seconds per run | 58.00 | 54.90 early run, 44.40 final package |
+| Carbon Main Street race opening, 12 seconds | — | 62.50 |
+| Undercover opening pursuit, 12 seconds | — | 27.75 |
+
+In the Sector Shootout the count of frame intervals above 50 ms fell from 24 to zero. Both RX-8 runs included a collision, and the drivers took different lines. In the quarter-mile, the same R32 and controller sequence reached 41% of the strip at 85–86 mph in the first two runs. The longest interval was 54.17 ms on Build 5, 33.33 ms in the early Build 6 run, and 41.67 ms on the final package. The final package finished the heat in 38.27 seconds at 134 mph. The slower frame rate in that last sample came after extended device testing. Its cause remains unverified.
+
+The Sector Shootout and Carbon samples preceded the final mobile launcher change that selects Undercover’s scene resolution. The renderer and recompilation modules were the same for those samples and the final package. During the Carbon opening the roadway, player car and HUD were visible. The character on the starting grid still has stretched face and clothing geometry.
+
+Undercover’s opening pursuit responded to steering and throttle, registered traffic collisions and awarded near-miss points. Its 95th-percentile frame interval was 50.00 ms. At 540p an artificial lighting boundary cut across the right quarter of the street. The launcher selects 720p for this title, which restores the full-width road and sky.
 
 ## What the player does
 
 Open the app, choose the ISO or the folder containing `PS3_GAME` in Files, then wait for import to finish. The importer identifies the disc, checks the executable, and installs the personal game files in the app's data container. Reopening the app lists installed games. Game files and the game cache use separate directories. A matching encrypted sector image needs its own disc key. Encrypted media have not been tested.
 
-In the iPhone and iPad library, **Graphics** controls the game resolution, output resolution and upscaling for the next launch. The 540p option renders display-sized scene targets at 960 × 540. The 720p option keeps their original size. The output can be limited to 1080p or use the display resolution. Both preserve the game's aspect ratio.
+In the iPhone and iPad library, **Graphics** controls the game resolution, output resolution and upscaling for the next launch. By default, ProStreet and Carbon render display-sized scene targets at 960 × 540. Undercover keeps the original 1280 × 720 scene in both settings. Selecting 720p uses the original size for all titles. The output can be limited to 1080p or use the display resolution. Both preserve the game's aspect ratio.
 
 MetalFX Temporal uses the game's rendered color and depth. The renderer estimates motion between successive frames on the GPU and jitters the scene viewport. Movies and passes without a usable scene depth buffer use spatial scaling. Temporal mode requires a compatible GPU and iOS or iPadOS 17.4 or later. Spatial and linear modes are available in the same menu. Translated graphics shaders are cached in the app's private Caches directory as the player encounters them.
 
