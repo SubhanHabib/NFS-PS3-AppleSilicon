@@ -19,6 +19,8 @@ class SurfaceViewTests(unittest.TestCase):
             subprocess.run(["patch", "-s", "-o", stage / "rsx_metal_backend.m",
                             video / "rsx_metal_backend.m", ROOT / "tools/patches/metal-surface-views.patch"],
                            check=True)
+            subprocess.run(["patch", "-s", stage / "rsx_metal_backend.m",
+                            ROOT / "tools/patches/metal-stencil-view.patch"], check=True)
             exe = stage / "test-views"
             subprocess.run([
                 "cc", "-O2", "-fobjc-arc", "-Wl,-dead_strip", "-I", stage, "-I", video,

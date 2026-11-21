@@ -9,7 +9,8 @@
 #include <string.h>
 #include <time.h>
 
-typedef enum { NFS_REACHED, NFS_PRESENTED, NFS_SKIPPED, NFS_GPU_DONE, NFS_GPU_CALLBACK } NfsFrameStage;
+typedef enum { NFS_REACHED, NFS_PRESENTED, NFS_SKIPPED, NFS_GPU_DONE, NFS_GPU_CALLBACK,
+               NFS_GPU_START } NfsFrameStage;
 typedef struct {
     NfsFrameTicket ticket;
     uint64_t host_ns;
@@ -55,7 +56,7 @@ static void flush_events(void)
     lost = 0;
     os_unfair_lock_unlock(&event_lock);
     const char *source[] = {"boot", "fifo", "immediate", "rsx", "fifo_tail"};
-    const char *stage[] = {"flip", "presented", "skipped", "gpu_done", "gpu_callback"};
+    const char *stage[] = {"flip", "presented", "skipped", "gpu_done", "gpu_callback", "gpu_start"};
     for (size_t i = 0; i < count; ++i) {
         const NfsFrameEvent *e = &batch[i];
         fprintf(csv, "%llu,%s,%u,%s,%llu\n", (unsigned long long)e->ticket.sequence,
@@ -128,17 +129,16 @@ void nfs_frame_track_drawable(NfsFrameTicket ticket, id<MTLDrawable> drawable, i
     if (!ticket.sequence) return;
     /* Simulator Metal exposes the GPU completion timestamp but omits the
      * drawable presentation API. The two event names stay distinct in CSV. */
-#if TARGET_OS_SIMULATOR
-    (void)drawable;
     [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        uint64_t start = (uint64_t)(completed.GPUStartTime * 1e9);
         uint64_t end = (uint64_t)(completed.GPUEndTime * 1e9);
         if (completed.status == MTLCommandBufferStatusCompleted) {
+            if (start && end >= start) append(ticket, NFS_GPU_START, start);
             if (end) append(ticket, NFS_GPU_DONE, end);
             else append(ticket, NFS_GPU_CALLBACK, (uint64_t)(CACurrentMediaTime() * 1e9));
         }
     }];
-#else
-    (void)command;
+#if !TARGET_OS_SIMULATOR
     [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
         CFTimeInterval t = shown.presentedTime;
         append(ticket, t > 0 ? NFS_PRESENTED : NFS_SKIPPED, (uint64_t)(t * 1e9));

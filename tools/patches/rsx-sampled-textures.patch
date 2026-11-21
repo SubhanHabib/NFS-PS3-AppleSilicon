@@ -1,0 +1,28 @@
+--- rsx_draw_engine.c
++++ rsx_draw_engine.c
+@@ -4370,7 +4370,24 @@
+     g.shkey = 0;
+     g.texk = 0;
+     s_bind_serial++;
+-    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
++    /* Leaving a texture addressed and enabled is common between materials.
++     * Uploads and snapshots cost work (and can split tile passes) even when
++     * the shader never issues a sample. The same validated instruction stream
++     * is used to compile the draw. Control flow and truncated shaders return
++     * all units from rsx_fp_texture_mask. */
++    u32 sampled = 0xFFFFu;
++#if defined(__APPLE__)
++    static int filter = -1;
++    if (filter < 0) filter = eng_env_flag("NFS_FILTER_TEXTURES", 1);
++    if (filter && s_gpr_armed && s_gpr.ret) {
++        sampled = eng_fp_tex_mask(s_gpr.fm, s_gpr.fp, s_gpr.fp_size);
++        /* The depth-bounds emulation uses this unit only if it was unbound
++         * by the guest. Keep its enable and type when checking eligibility. */
++        if (rsx_dsp_reg(&g.rsx, 0x0380u) & 1u) sampled |= 1u << ENG_DBT_UNIT;
++    }
++#endif
++    for (u32 remaining = sampled; remaining; remaining &= remaining - 1u) {
++        const u32 u = (u32)__builtin_ctz(remaining);
+         /* The enable bit alone first: SET_TEXTURE_CONTROL0 bit 31, the bit
+          * rsx_dsp_get_texture reports as t.enabled. Most of the 16 units are
+          * off, and decoding all of a unit's registers was ~3% of the RSX

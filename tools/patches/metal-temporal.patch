@@ -1,0 +1,322 @@
+--- source
++++ source
+@@ -51,6 +51,7 @@
+ #include <os/lock.h>
+ #if __has_include(<MetalFX/MetalFX.h>)
+ #import <MetalFX/MetalFX.h>
++#import "TemporalUpscaler.h"
+ #define PS3RECOMP_HAVE_METALFX 1
+ #else
+ #define PS3RECOMP_HAVE_METALFX 0
+@@ -2290,6 +2291,7 @@
+     u8 cwrite;  /* PASS_TRIM: writes any colour channel */
+     u8 blend;   /* PASS_DUMP: blending on */
+     u8 zwrite;  /* PASS_DUMP: writes depth */
++    u8 depth_compare; /* Metal compare function of a depth-tested draw */
+     u64 fph;    /* PASS_DUMP: fragment program (HLSL) hash */
+ } EngPipeline;
+ static EngPipeline s_eng_pipe[ENG_MAX_PIPES];
+@@ -2549,6 +2551,39 @@
+ static id<MTLFXSpatialScaler>     s_mfx;                  /* METALFX: game image -> screen size */
+ static id<MTLTexture>             s_mfx_out;
+ static int                        s_mfx_on = -1;
++// The serial Metal encode thread owns the frame inputs, history and jitter sequence.
++static NfsTemporalUpscaler *s_temporal;
++static id<MTLLibrary> s_motion_lib;
++static id<MTLTexture> s_scene_depth, s_present_image;
++static NSUInteger s_scanout_w, s_scanout_h, s_failed_iw, s_failed_ih, s_failed_ow, s_failed_oh;
++static MTLPixelFormat s_failed_format;
++static vector_float2 s_jitter;
++static u64 s_last_temporal_ns;
++static u32 s_scene_score, s_temporal_frames, s_spatial_frames, s_linear_frames, s_temporal_resets;
++static int s_temporal_on, s_scene_reversed, s_previous_reversed, s_temporal_stats, s_jitter_phase;
++
++static void eng_temporal_init(void)
++{
++    const char *mode = getenv("NFS_UPSCALER");
++    s_temporal_on = 0;
++    if (mode && strcmp(mode, "linear") == 0) s_mfx_on = 0;
++    else if (mode && (!strcmp(mode, "spatial") || !strcmp(mode, "temporal"))) {
++        s_mfx_on = [MTLFXSpatialScalerDescriptor supportsDevice:s_dev];
++        if (@available(iOS 17.4, macOS 14.4, *)) {
++            if (!strcmp(mode, "temporal") && [MTLFXTemporalScalerDescriptor supportsDevice:s_dev]) {
++                NSURL *url = [NSBundle.mainBundle URLForResource:@"TemporalMotion" withExtension:@"msl"];
++                NSError *error = nil;
++                NSString *source = url ? [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:&error] : nil;
++                s_motion_lib = source ? [s_dev newLibraryWithSource:source options:nil error:&error] : nil;
++                s_temporal_on = s_motion_lib != nil;
++                if (!s_temporal_on) NSLog(@"[NFS MetalFX] motion kernels unavailable %@", error);
++            }
++        }
++    }
++    s_temporal_stats = getenv("NFS_FRAME_TIMING") || getenv("NFS_METALFX_STATS");
++    fprintf(stderr, "[NFS MetalFX] requested=%s temporal_available=%d\n", mode ? mode : "default", s_temporal_on);
++}
++
+ #endif
+ 
+ static NSString* const kEngHelperMSL = @
+@@ -2989,6 +3024,9 @@
+         s_eng_rec = s_eng_rec0;
+     }
+     NSError* err = nil;
++#if PS3RECOMP_HAVE_METALFX
++    eng_temporal_init();
++#endif
+     s_eng_helper_lib = [s_dev newLibraryWithSource:kEngHelperMSL options:nil error:&err];
+     if (!s_eng_helper_lib) {
+         fprintf(stderr, "[rsx engine/metal] helper shader compile failed: %s\n",
+@@ -3061,6 +3099,14 @@
+ #if PS3RECOMP_HAVE_METALFX
+     s_mfx = nil;
+     s_mfx_out = nil;
++    s_mfx_on = -1;
++    s_temporal = nil;
++    s_motion_lib = nil;
++    s_scene_depth = s_present_image = nil;
++    s_scene_score = s_temporal_frames = s_spatial_frames = s_linear_frames = s_temporal_resets = 0;
++    s_failed_iw = s_scanout_w = s_scanout_h = s_last_temporal_ns = 0;
++    s_jitter_phase = 0;
++    s_jitter = (vector_float2){0,0};
+ #endif
+     s_eng_active = 0;
+ }
+@@ -3568,6 +3614,7 @@
+     s_eng_pipe[slot].zuse   = (rs->depth_test || rs->stencil_enable) ? 1 : 0;
+     s_eng_pipe[slot].cwrite = (wm != MTLColorWriteMaskNone) ? 1 : 0;
+     s_eng_pipe[slot].blend  = rs->blend_enable ? 1 : 0;
++    s_eng_pipe[slot].depth_compare = dd.depthCompareFunction;
+     s_eng_pipe[slot].zwrite = (rs->depth_test && rs->depth_write) ? 1 : 0;
+     s_eng_pipe[slot].fph    = fnv1a64(ps_hlsl, (u32)strlen(ps_hlsl), 1469598103934665603ull);
+     /* CULL_FACE FRONT=0x0404 BACK=0x0405 FRONT_AND_BACK=0x0408 (front here,
+@@ -3935,6 +3982,8 @@
+     int cull, wind;
+     u32 sref; int sref_set;
+     MTLViewport vp; int vp_set;
++    int scene_pass;
++    u32 forward_vertices, reversed_vertices;
+     MTLScissorRect sc; int sc_set;
+     int vb_set, vcb_set, fcb_set;
+     u32 vb_off, vcb_off, fcb_off;
+@@ -3986,6 +4035,20 @@
+         st->sref = r->stencil_ref; st->sref_set = 1;
+     }
+     MTLViewport vp = { r->vp[0], r->vp[1], r->vp[2], r->vp[3], 0.0, 1.0 };
++#if PS3RECOMP_HAVE_METALFX
++    if (st->scene_pass && p->depth_compare != MTLCompareFunctionAlways &&
++        p->depth_compare != MTLCompareFunctionNever) {
++        vp.originX += s_jitter.x;
++        vp.originY += s_jitter.y;
++        if (p->zwrite) {
++            const u32 vertices = r->index_count ? r->index_count : r->vertex_count;
++            if (p->depth_compare == MTLCompareFunctionLess || p->depth_compare == MTLCompareFunctionLessEqual)
++                st->forward_vertices += vertices;
++            if (p->depth_compare == MTLCompareFunctionGreater || p->depth_compare == MTLCompareFunctionGreaterEqual)
++                st->reversed_vertices += vertices;
++        }
++    }
++#endif
+     if (!st->vp_set || memcmp(&st->vp, &vp, sizeof vp) != 0) {
+         [enc setViewport:vp]; st->vp = vp; st->vp_set = 1;
+     }
+@@ -4449,6 +4512,20 @@
+         const u32 i_first = i;
+         EngEncState st;
+         eng_enc_state_reset(&st);
++#if PS3RECOMP_HAVE_METALFX
++        if (s_temporal_on && depth && zbuf && zbuf != zfb &&
++            rp.depthAttachment.texture == zbuf && rp.depthAttachment.storeAction == MTLStoreActionStore) {
++            if (s_scene_depth == zbuf && rp.depthAttachment.loadAction == MTLLoadActionClear) {
++                s_scene_depth = nil;
++                s_scene_score = 0;
++            }
++            // The SDK allocates zeta at full guest canvas size. A scaled pass
++            // uses only the top-left region matching its actual color attachment.
++            st.scene_pass = attach && s_scanout_w > s_scanout_h &&
++                tex[0].width == s_scanout_w && tex[0].height == s_scanout_h &&
++                zbuf.width >= s_scanout_w && zbuf.height >= s_scanout_h;
++        }
++#endif
+         while (i < count && recs[i].kind == ENG_REC_DRAW &&
+                eng_record_targets_are(&recs[i], rt, nrt) &&
+                (recs[i].depth == depth ||
+@@ -4456,6 +4533,16 @@
+             eng_encode_draw(enc, &recs[i], stage, &st);
+             i++;
+         }
++#if PS3RECOMP_HAVE_METALFX
++        const u32 score = st.forward_vertices + st.reversed_vertices;
++        if (score && (s_scene_depth == zbuf || score > s_scene_score)) {
++            const int reversed = st.reversed_vertices > st.forward_vertices;
++            if (s_scene_depth != zbuf || reversed != s_scene_reversed) s_scene_score = 0;
++            s_scene_score += score;
++            s_scene_depth = zbuf;
++            s_scene_reversed = reversed;
++        }
++#endif
+         if (s_gpu_stats == 1) atomic_fetch_add(&s_gs_draw, i - i_first);
+         if (pd) eng_pass_dump(recs, i_first, i, pd_pass++, rt, nrt, depth, zbuf == zfb,
+                               n_cc, have_clear_ds, p_cwrite, p_zuse);
+@@ -4507,6 +4594,51 @@
+     return ph < 0 || (g_ab_phase & 1) == ph;
+ }
+ 
++// The scene zeta can be separate from the final guest color target when the game
++// post-processes its world. Ignore depthless FMV, menus, and isolated UI triangles.
++static id<MTLTexture> eng_temporal_upscale(id<MTLCommandBuffer> cb, id<MTLTexture> src,
++                                          NSUInteger ow, NSUInteger oh)
++{
++    if (!s_temporal_on || src.width <= src.height ||
++        fabs((double)src.width / src.height - (double)s_width / s_height) > 0.02 ||
++        s_scene_score < 96 || !s_scene_depth ||
++        s_scene_depth.width < src.width || s_scene_depth.height < src.height) return nil;
++    if (ow > src.width * 2) { oh = oh * src.width * 2 / ow; ow = src.width * 2; }
++    if (oh > src.height * 2) { ow = ow * src.height * 2 / oh; oh = src.height * 2; }
++    if (ow <= src.width || oh <= src.height) return nil;
++    if (s_failed_iw == src.width && s_failed_ih == src.height && s_failed_format == src.pixelFormat &&
++        s_failed_ow == ow && s_failed_oh == oh) return nil;
++    BOOL recreated = !s_temporal || s_temporal.scaler.inputWidth != src.width ||
++        s_temporal.scaler.inputHeight != src.height || s_temporal.scaler.colorTextureFormat != src.pixelFormat ||
++        s_temporal.scaler.outputWidth != ow || s_temporal.scaler.outputHeight != oh;
++    if (recreated) {
++        s_temporal = [[NfsTemporalUpscaler alloc] initWithDevice:s_dev library:s_motion_lib
++            color:src width:ow height:oh];
++        if (!s_temporal) {
++            s_failed_iw = src.width; s_failed_ih = src.height; s_failed_format = src.pixelFormat;
++            s_failed_ow = ow; s_failed_oh = oh;
++            fprintf(stderr, "[NFS MetalFX] unavailable input=%lux%lu format=%lu output=%lux%lu\n",
++                    src.width, src.height, (unsigned long)src.pixelFormat, ow, oh);
++            return nil;
++        }
++    }
++    u64 now = eng_now_ns();
++    BOOL reset = recreated || s_last_temporal_ns == 0 || now - s_last_temporal_ns > 200000000ull ||
++                 s_previous_reversed != s_scene_reversed;
++    if (![s_temporal encode:cb color:src depth:s_scene_depth jitter:s_jitter reversed:s_scene_reversed reset:reset])
++        return nil;
++    s_last_temporal_ns = now;
++    if (reset) ++s_temporal_resets;
++    s_previous_reversed = s_scene_reversed;
++    // Viewport displacement in input pixels, in Metal's top-left coordinate system.
++    static const vector_float2 offsets[] = {
++        {0,-1.f/6}, {-.25f,1.f/6}, {.25f,-7.f/18}, {-.375f,-1.f/18},
++        {.125f,5.f/18}, {-.125f,-5.f/18}, {.375f,1.f/18}, {-.4375f,7.f/18}
++    };
++    s_jitter = offsets[(unsigned)s_jitter_phase++ & 7u];
++    return s_temporal.output;
++}
++
+ /* Upscale src towards ow x oh; returns the scaled image, or nil to fall back
+  * to the plain blit. Kept within 2x per axis (the final blit, linear, scales
+  * whatever is left). */
+@@ -4562,7 +4694,7 @@
+ #endif
+ 
+ static void eng_blit_to_display(id<MTLCommandBuffer> cb, id<MTLTexture> src,
+-                                id<MTLTexture> dst)
++                                id<MTLTexture> dst, BOOL present)
+ {
+     if (!src || !dst || !s_eng_helper_lib) return;
+     if (!s_eng_blit_pso || s_eng_blit_pso_fmt != [dst pixelFormat]) {
+@@ -4592,23 +4724,42 @@
+         if (dw / dh > sw / sh) { vp.width = floor(dh * sw / sh); vp.originX = floor((dw - vp.width) / 2); }
+         else                   { vp.height = floor(dw * sh / sw); vp.originY = floor((dh - vp.height) / 2); }
+     }
+-    /* The letterboxed image is scaled to a size of its own: MetalFX when on,
+-     * linear filtering for the rest. The full-target blit keeps its sampler. */
+-    id<MTLTexture>      img  = src;
+-    id<MTLSamplerState> samp = s_eng_point_sampler;
+-    /* RENDER_SCALE: a game image below 720p is upscaled like a letterboxed
+-     * one even when the shapes match (a 16:9 window). */
+-    extern int rsx_engine_render_scaled(void);
+-    if (letterbox || rsx_engine_render_scaled()) {
++    id<MTLTexture> img = src;
+ #if PS3RECOMP_HAVE_METALFX
+-        if (vp.width > sw && vp.height > sh && eng_metalfx_on() && eng_metalfx_phase_ok()) {
+-            id<MTLTexture> up = eng_metalfx_upscale(cb, src, (NSUInteger)vp.width, (NSUInteger)vp.height);
+-            if (up) img = up;
++    if (present) {
++        id<MTLTexture> up = nil;
++        const char *mode = "linear";
++        if (vp.width > sw && vp.height > sh && eng_metalfx_phase_ok()) {
++            up = eng_temporal_upscale(cb, src, (NSUInteger)vp.width, (NSUInteger)vp.height);
++            if (up) { mode = "temporal"; ++s_temporal_frames; }
++            else if (eng_metalfx_on()) {
++                up = eng_metalfx_upscale(cb, src, (NSUInteger)vp.width, (NSUInteger)vp.height);
++                if (up) { mode = "spatial"; ++s_spatial_frames; }
++            }
+         }
+-#endif
+-        if ((double)[img width] != vp.width || (double)[img height] != vp.height)
+-            samp = s_eng_linear_sampler;
++        if (!up) ++s_linear_frames;
++        if (!up || up != s_temporal.output) {
++            s_last_temporal_ns = 0;
++            s_jitter_phase = 0;
++            s_jitter = (vector_float2){0,0};
++        }
++        const u32 total = s_linear_frames + s_spatial_frames + s_temporal_frames;
++        if (s_temporal_stats && (total == 1 || !(total % 120) ||
++            (up && up == s_temporal.output && s_temporal_frames == 1))) {
++            fprintf(stderr, "[NFS MetalFX] mode=%s input=%lux%lu scaled=%lux%lu viewport=%.0fx%.0f temporal=%u reset=%u history_pairs=%u spatial=%u linear=%u depth_vertices=%u\n",
++                    mode, src.width, src.height, (up ? up : src).width, (up ? up : src).height,
++                    vp.width, vp.height, s_temporal_frames, s_temporal_resets, s_temporal_frames - s_temporal_resets,
++                    s_spatial_frames, s_linear_frames, s_scene_score);
++        }
++        s_present_image = up;
++        s_scanout_w = src.width; s_scanout_h = src.height;
+     }
++    // A diagnostic screenshot samples this frame's output. Encoding the scaler
++    // a second time would advance history twice and give the player a different frame.
++    if (s_present_image) img = s_present_image;
++#endif
++    id<MTLSamplerState> samp = ((double)img.width == vp.width && (double)img.height == vp.height)
++        ? s_eng_point_sampler : s_eng_linear_sampler;
+     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+     rp.colorAttachments[0].texture     = dst;
+     rp.colorAttachments[0].loadAction  = letterbox ? MTLLoadActionClear : MTLLoadActionDontCare;
+@@ -4705,7 +4856,7 @@
+     id<MTLTexture> t = [s_dev newTextureWithDescriptor:td];
+     id<MTLBuffer> buf = [s_dev newBufferWithLength:(NSUInteger)w * h * 4u options:MTLResourceStorageModeShared];
+     if (!t || !buf) return;
+-    eng_blit_to_display(cb, src, t);
++    eng_blit_to_display(cb, src, t, NO);
+     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+     [bl copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+              sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0
+@@ -4778,8 +4929,15 @@
+         s_eng_enc_serial = b->serial;
+         eng_encode_records(cb, b->stage, b->recs, b->count, b->zfallback);
+         s_eng_enc_serial = 0;
+-        if (b->present && dst) eng_blit_to_display(cb, b->present, dst);
+-        if (b->present) eng_present_shot(cb, b->present, dst);
++        if (b->present) {
++            if (dst) eng_blit_to_display(cb, b->present, dst, YES);
++            eng_present_shot(cb, b->present, dst);
++#if PS3RECOMP_HAVE_METALFX
++            s_scene_depth = s_present_image = nil;
++            s_scene_score = 0;
++            if (!dst) { s_last_temporal_ns = 0; s_jitter = (vector_float2){0,0}; }
++#endif
++        }
+         if (drawable) {
+             nfs_frame_track_drawable(b->timing, drawable, cb);
+             [cb presentDrawable:drawable];
+@@ -4960,8 +5118,15 @@
+         eng_encode_records(cb, stage, s_eng_rec, s_eng_rec_count, s_depth);
+         s_eng_enc_serial = 0;
+         const u32 serial = s_eng_serial++;
+-        if (present_dst && dst) eng_blit_to_display(cb, present_dst, dst);
+-        if (present_dst) eng_present_shot(cb, present_dst, dst);
++        if (present_dst) {
++            if (dst) eng_blit_to_display(cb, present_dst, dst, YES);
++            eng_present_shot(cb, present_dst, dst);
++#if PS3RECOMP_HAVE_METALFX
++            s_scene_depth = s_present_image = nil;
++            s_scene_score = 0;
++            if (!dst) { s_last_temporal_ns = 0; s_jitter = (vector_float2){0,0}; }
++#endif
++        }
+         if (drawable) {
+             nfs_frame_track_drawable(nfs_frame_current(), drawable, cb);
+             [cb presentDrawable:drawable];

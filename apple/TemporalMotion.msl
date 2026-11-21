@@ -1,0 +1,129 @@
+#include <metal_stdlib>
+using namespace metal;
+
+constexpr sampler linearPixel(coord::pixel, filter::linear, address::clamp_to_edge);
+
+// Sample at the raster jitter to put both luminance images in the same coordinate system.
+kernel void sceneLuminance(texture2d<half> color [[texture(0)]],
+                           texture2d<half, access::write> luma [[texture(1)]],
+                           constant float2 &jitter [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+    half3 rgb = color.sample(linearPixel, float2(p) * 2.0f + 1.0f + jitter).rgb;
+    luma.write(dot(rgb, half3(0.2126h, 0.7152h, 0.0722h)), p);
+}
+
+static float patchError(texture2d<half> previous, float2 at, half4 current, half center) {
+    half4 other(previous.sample(linearPixel, at + float2(-1.5f,-1.5f)).r,
+                previous.sample(linearPixel, at + float2(1.5f,-1.5f)).r,
+                previous.sample(linearPixel, at + float2(-1.5f,1.5f)).r,
+                previous.sample(linearPixel, at + float2(1.5f,1.5f)).r);
+    return dot(abs(current - other), half4(0.2h)) + 0.2f * abs(center - previous.sample(linearPixel, at).r);
+}
+
+// Each SIMD group estimates the camera motion in a 64x64 region. Test every
+// displacement within 24 input pixels on the half-resolution luminance image.
+// A single sparse search is shared by 64 finer blocks, which still track
+// independent motion at object boundaries.
+kernel void sceneRegion(texture2d<half> now [[texture(0)]], texture2d<half> previous [[texture(1)]],
+                        texture2d<half, access::write> regions [[texture(2)]],
+                        uint2 cell [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                        uint lanes [[threads_per_simdgroup]]) {
+    const float2 at = float2(cell) * 32.0f + 16.0f;
+    constexpr float2 offsets[] = {{0,0}, {-5,-4}, {5,-4}, {-5,4}, {5,4}};
+    half patch[5];
+    float stationary = 0;
+    for (uint k = 0; k < 5; ++k) {
+        patch[k] = now.sample(linearPixel, at + offsets[k]).r;
+        stationary += abs(patch[k] - previous.sample(linearPixel, at + offsets[k]).r);
+    }
+    if (stationary == 0.0f) {
+        if (lane == 0) regions.write(half4(0), cell);
+        return;
+    }
+
+    float best = INFINITY;
+    uint winner = 0;
+    for (uint i = lane; i < 625; i += lanes) {
+        float2 delta = float2(int(i % 25) - 12, int(i / 25) - 12);
+        float error = dot(abs(delta), float2(0.0005f));
+        for (uint k = 0; k < 5; ++k)
+            error += abs(patch[k] - previous.sample(linearPixel, at + delta + offsets[k]).r);
+        if (error < best) { best = error; winner = i; }
+    }
+    float minimum = simd_min(best);
+    uint selected = simd_min(best == minimum ? winner : 625u);
+    if (lane == 0) {
+        half2 delta = half2(int(selected % 25) - 12, int(selected / 25) - 12);
+        regions.write(half4(delta,0,1), cell);
+    }
+}
+
+// Resolve the backward motion of each 8x8 input block. Try the region prediction
+// and, where the patch disagrees, a second neighborhood around zero for the
+// car, stationary HUD, or another surface crossing the camera's motion.
+kernel void sceneFlow(texture2d<half> now [[texture(0)]], texture2d<half> previous [[texture(1)]],
+                      texture2d<half, access::write> tiles [[texture(2)]],
+                      texture2d<half, access::read> regions [[texture(3)]], uint2 p [[thread_position_in_grid]]) {
+    float2 at = float2(p) * 4.0f + 2.0f;
+    half4 patch(now.sample(linearPixel, at + float2(-1.5f,-1.5f)).r,
+                now.sample(linearPixel, at + float2(1.5f,-1.5f)).r,
+                now.sample(linearPixel, at + float2(-1.5f,1.5f)).r,
+                now.sample(linearPixel, at + float2(1.5f,1.5f)).r);
+    half center = now.sample(linearPixel, at).r;
+    float2 best = 0;
+    float error = patchError(previous, at, patch, center);
+    if (error > 0.006f) {
+        float2 prediction = float2(regions.read(p / 8).xy);
+        for (uint region = 0; region < 2; ++region) {
+            if (region && (error < 0.005f || all(prediction == 0))) break;
+            float2 around = region ? float2(0) : prediction;
+            for (int y = -1; y <= 1; ++y) {
+                for (int x = -1; x <= 1; ++x) {
+                    float2 delta = around + float2(x,y);
+                    float cost = patchError(previous, at + delta, patch, center)
+                               + dot(abs(delta), float2(0.00025f));
+                    if (cost < error) { error = cost; best = delta; }
+                }
+            }
+        }
+    }
+    tiles.write(half4(half2(best * 2.0f),0,1), p);
+}
+
+// A cut changes both the image and its brightness distribution. Pans can change the
+// first without the second. The reactive mask can reject history on the very same frame.
+kernel void sceneCut(texture2d<half> now [[texture(0)]], texture2d<half> previous [[texture(1)]],
+                     device uint &cut [[buffer(0)]]) {
+    int histogram[8] = {};
+    uint changed = 0;
+    for (uint y = 0; y < 6; ++y) {
+        for (uint x = 0; x < 8; ++x) {
+            float2 uv = (float2(x,y) + 0.5f) / float2(8,6);
+            float2 pos = uv * float2(now.get_width(), now.get_height());
+            half a = now.sample(linearPixel, pos).r, b = previous.sample(linearPixel, pos).r;
+            histogram[min(uint(a*8),7u)]++;
+            histogram[min(uint(b*8),7u)]--;
+            changed += abs(a-b) > 0.14h;
+        }
+    }
+    uint difference = 0;
+    for (uint i = 0; i < 8; ++i) difference += abs(histogram[i]);
+    cut = changed >= 29 && difference >= 24;
+}
+
+kernel void sceneInputs(texture2d<half> now [[texture(0)]], texture2d<half> previous [[texture(1)]],
+                        texture2d<half> tiles [[texture(2)]], depth2d<float, access::read> zeta [[texture(3)]],
+                        texture2d<float, access::write> depth [[texture(4)]],
+                        texture2d<half, access::write> motion [[texture(5)]],
+                        texture2d<half, access::write> reactive [[texture(6)]],
+                        device const uint &cut [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+    float2 pos = (float2(p) + 0.5f) * 0.5f;
+    half2 v = tiles.sample(linearPixel, pos * 0.25f).xy;
+    half here = now.sample(linearPixel, pos).r;
+    half same = abs(here - previous.sample(linearPixel, pos).r);
+    half match = abs(here - previous.sample(linearPixel, pos + float2(v) * 0.5f).r);
+    // At moving silhouettes, an interpolated block vector can point at another surface.
+    if (same < match) { v = 0; match = same; }
+    motion.write(half4(v,0,1), p);
+    depth.write(zeta.read(p), p);
+    reactive.write(cut ? 1.0h : smoothstep(0.025h,0.15h,match), p);
+}

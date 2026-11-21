@@ -36,9 +36,9 @@ extern uint64_t nfs_selected_count;
         ("sys_memory.c", "runtime/syscalls/sys_memory.c", "memory-containers.patch"),
         ("lv2_register.c", "runtime/syscalls/lv2_register.c", "spu-group-members.patch"),
         ("rsx_draw_engine.h", "libs/video/rsx_draw_engine.h", "rsx-volume-interface.patch"),
-        ("rsx_draw_engine.c", "libs/video/rsx_draw_engine.c", "rsx-volume-engine.patch", "rsx-scanout-timing.patch"),
+        ("rsx_draw_engine.c", "libs/video/rsx_draw_engine.c", "rsx-volume-engine.patch", "rsx-scanout-timing.patch", "rsx-sampled-textures.patch"),
         ("rsx_fp_decompiler.c", "libs/video/rsx_fp_decompiler.c", "rsx-volume-shader.patch"),
-        ("rsx_metal_backend.m", "libs/video/rsx_metal_backend.m", "rsx-volume-metal.patch", "metal-ordered-scanout.patch", "metal-surface-views.patch"),
+        ("rsx_metal_backend.m", "libs/video/rsx_metal_backend.m", "rsx-volume-metal.patch", "metal-ordered-scanout.patch", "metal-surface-views.patch", "metal-stencil-view.patch", "metal-temporal.patch", "metal-shader-cache.patch"),
         ("rsx_dispatch.c", "libs/video/rsx_dispatch.c", "rsx-multisample-surface.patch"),
         ("cellGcmSys.c", "libs/video/cellGcmSys.c", "gcm-flip-ring.patch", "gcm-explicit-address.patch",
          "gcm-default-fragments.patch", "gcm-memory-transfer.patch", "gcm-ordered-scanout.patch", "gcm-live-offset-tables.patch", "gcm-deferred-scanout.patch"),
@@ -82,8 +82,9 @@ extern uint64_t nfs_selected_count;
             text = replace_one(text, anchor, '#include "WritableMounts.h"\n' + anchor + "\n    " + change)
         else:
             text = replace_one(text, '#include "spu_dma.h"', '#include "nfs_spu_dma.h"')
-            # Keep the saved decrementer and PPU on the SDK's monotonic clock.
-            # Darwin can return that clock directly in nanoseconds.
+            # The guest observes elapsed decrementer ticks. Darwin's continuous
+            # raw clock advances through sleep and avoids a wall-clock conversion
+            # on each SPU channel poll. SDK checkpoint timestamps use POSIX time.
             text = replace_one(text, """    struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
 #if defined(__APPLE__)
@@ -91,7 +92,9 @@ extern uint64_t nfs_selected_count;
       return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + (uint64_t)g_ss_clock_off_ns; }
 #else""", """#if defined(__APPLE__)
     extern volatile int64_t g_ss_clock_off_ns;
-    return clock_gettime_nsec_np(CLOCK_MONOTONIC) + (uint64_t)g_ss_clock_off_ns;
+    extern int g_ss_on;
+    if (g_ss_on) return clock_gettime_nsec_np(CLOCK_MONOTONIC) + (uint64_t)g_ss_clock_off_ns;
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);""")

@@ -37,6 +37,19 @@ class RsxVolumeTests(unittest.TestCase):
         ], check=True)
         subprocess.run([exe], check=True)
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires the Apple program memo")
+    def test_only_shader_sampled_textures_are_uploaded(self):
+        engine = patched_file(self.video, self.staging, "rsx_draw_engine.c", "rsx-sampled-textures.patch")
+        exe = self.staging / "test-sampled-textures"
+        subprocess.run([
+            os.environ.get("CC", "cc"), "-O2", "-Wl,-dead_strip", *self.includes,
+            "-I", self.video / "tests", ROOT / "tests/rsx_sampled_textures.c", engine,
+            *(self.video / name for name in ("rsx_dispatch.c", "rsx_fp_decompiler.c",
+              "rsx_vp_decompiler.c", "rsx_texture_layout.c", "rsx_vertex_fetch.c", "rsx_vertex_compact.c")),
+            "-o", exe,
+        ], check=True)
+        subprocess.run([exe], check=True)
+
     @unittest.skipUnless(sys.platform == "darwin" and os.environ.get("NFS_RSX_MAC_DEPS"),
                          "set NFS_RSX_MAC_DEPS to the macOS shader dependency prefix")
     def test_native_metal_interpolation(self):

@@ -23,7 +23,7 @@ def package_ios(bundle, work, adhoc=False):
     with tempfile.TemporaryDirectory(dir=work) as temporary:
         app = Path(temporary) / "Payload/NFSPS3.app"
         app.mkdir(parents=True)
-        for name in ("Info.plist", "NFSPS3", "THIRD_PARTY_NOTICES.txt", "Assets.car",
+        for name in ("Info.plist", "NFSPS3", "TemporalMotion.msl", "THIRD_PARTY_NOTICES.txt", "Assets.car",
                      "AppIcon60x60@2x.png", "AppIcon76x76@2x~ipad.png"):
             shutil.copy2(bundle / name, app / name)
         run("strip", "-x", app / "NFSPS3")

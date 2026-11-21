@@ -14,8 +14,6 @@ An experimental native Apple Silicon launcher for personal PS3 discs of Need for
 | Carbon | In the combined launcher, the RX-8 finished both laps of the Main Street circuit on the iPhone 17e simulator in 14:06.26. The game recorded eighth place and the Vandal reward. |
 | Undercover | The iPhone 17 simulator cleared the opening pursuit and saved career progress. With the road and traffic visible, the standard three-game launcher completed the Aubrey Street Sprint in 5:57.65, eighth of eight, with a top speed of 203 km/h. |
 
-All three games registered 1280 × 720 display buffers in the simulator. The mobile app scales that 16:9 picture to fit the screen.
-
 All three revisions registered 1280 × 720 display buffers in the simulator. The mobile Metal view scales this 16:9 picture to fit the screen. Individual effects can render at other resolutions.
 
 In build 5, ProStreet averaged 60.23 visibly different road frames per second during a 60.007-second Portland Sector Shootout drive on iPhone 18 Pro Simulator. The simulated audio device received every requested frame. Carbon completed both Main Street laps in 3:07.64 on iPhone 17e Simulator. Its car and HUD remained visible throughout the measured race opening. Some sections of street and buildings still disappear during the longer race. Build 5 gameplay figures are simulator measurements.
@@ -23,6 +21,10 @@ In build 5, ProStreet averaged 60.23 visibly different road frames per second du
 ## What the player does
 
 Open the app, choose the ISO or the folder containing `PS3_GAME` in Files, then wait for import to finish. The importer identifies the disc, checks the executable, and installs the personal game files in the app's data container. Reopening the app lists installed games. Game files and the game cache use separate directories. A matching encrypted sector image needs its own disc key. Encrypted media have not been tested.
+
+In the iPhone and iPad library, **Graphics** controls the game resolution, output resolution and upscaling for the next launch. The 540p option renders display-sized scene targets at 960 × 540. The 720p option keeps their original size. The output can be limited to 1080p or use the display resolution. Both preserve the game's aspect ratio.
+
+MetalFX Temporal uses the game's rendered color and depth. The renderer estimates motion between successive frames on the GPU and jitters the scene viewport. Movies and passes without a usable scene depth buffer use spatial scaling. Temporal mode requires a compatible GPU and iOS or iPadOS 17.4 or later. Spatial and linear modes are available in the same menu. Translated graphics shaders are cached in the app's private Caches directory as the player encounters them.
 
 The **source repository** consists of launcher source, translation and packaging tools, revision fingerprints, and patches for the reference SDK. Keep each disc, key, generated translation and compiled app outside this repository.
 
@@ -58,7 +60,7 @@ python3 tools/build_app.py "$PROSTREET_WORK" \
   --sdk iphoneos --fork "$FORK" --deps "$DEPS"
 ```
 
-The result is `NFS-PS3-Recomps-development-unsigned.ipa` in the first work directory. Add `--sideload` to also package `NFS-PS3-Recomps-development-sideload.ipa` the way the inFAMOUS project does. It carries an ad-hoc signature declaring the two memory entitlements for a sideloader to preserve when it signs. Both archives contain the same set of games. The project includes an entitlement template for the guest memory reservation in `apple/NFSPS3.entitlements`. Device signing, entitlement availability and memory limits depend on the provisioning used by the sideloader. This build was tested on simulators only.
+The result is `NFS-PS3-Recomps-development-unsigned.ipa` in the first work directory. Add `--sideload` to also package `NFS-PS3-Recomps-development-sideload.ipa` the way the inFAMOUS project does. It carries an ad-hoc signature declaring the two memory entitlements for a sideloader to preserve when it signs. Both archives contain the same set of games. The project includes an entitlement template for the guest memory reservation in `apple/NFSPS3.entitlements`. Device signing, entitlement availability and memory limits depend on the provisioning used by the sideloader.
 
 For the iPhone or iPad simulator, build the dependencies for `iphonesimulator` and pass `--sdk iphonesimulator`. For a macOS app, provide the matching ARM64 static dependencies under `$DEPS/macosx` and pass `--sdk macosx`. Both produce `app-<sdk>/app/NFSPS3.app` in the main work directory.
 
@@ -71,6 +73,8 @@ A new disc needs verified title/version and executable hashes, PPU function disc
 ## Measuring frame timing
 
 Set the launch environment variable `NFS_FRAME_TIMING=1` to write a new `NFS-frame-times-*.csv` file in the app’s Documents directory. A developer can set this in the Xcode Run scheme with “Debug executable” disabled and retrieve the app container after the run. An absolute path to a new, writable file also works. The logger batches writes twice a second. A forced quit can lose the most recent half second.
+
+On a development device, set `NFS_PLAY_TITLE` to an installed title ID to open it directly. With frame timing enabled, the Metal log reports the active scaler, input and output dimensions, history pairs and resets. The timing report pairs GPU start and end stamps for the command buffer that presented each frame. The GPU can also execute separately submitted draw work. Set `PS3RECOMP_METAL_GPU_STATS=1` to measure the combined GPU workload.
 
 For a simulator run, set `SIMCTL_CHILD_NFS_FRAME_TIMING` before launching the app through `xcrun simctl launch`. To summarize the whole capture, run the following command.
 

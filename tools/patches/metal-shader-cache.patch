@@ -1,0 +1,19 @@
+--- rsx_metal_backend.m
++++ rsx_metal_backend.m
+@@ -3422,6 +3422,7 @@
+ 
+ /* ---- pipelines ----------------------------------------------------------- */
+ 
++#include "ShaderCache.h"
+ static id<MTLFunction> eng_function(const char* hlsl, int stage,
+                                     const char* what)
+ {
+@@ -3434,7 +3435,7 @@
+     char name[64];
+     snprintf(name, sizeof name, "%s_%016llx.hlsl", what, (unsigned long long)hash);
+     dump_shader(name, hlsl);
+-    if (rsx_hlsl_to_msl(hlsl, stage, s_msl, sizeof s_msl, s_log, sizeof s_log) != 0) {
++    if (nfs_translate_shader(hlsl, stage, s_msl, sizeof s_msl, s_log, sizeof s_log) != 0) {
+         fprintf(stderr, "[rsx engine/metal] %s %016llx: %s\n", what,
+                 (unsigned long long)hash, s_log);
+     } else {

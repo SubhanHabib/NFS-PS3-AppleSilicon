@@ -39,7 +39,7 @@ def summarize(path, start_ns=None, end_ns=None, clock="monotonic"):
     if clock not in {"monotonic", "media"}:
         raise ValueError("clock must be monotonic or media")
     anchors = []
-    stages = {name: {} for name in ("flip", "presented", "gpu_done", "gpu_callback")}
+    stages = {name: {} for name in ("flip", "presented", "gpu_done", "gpu_callback", "gpu_start")}
     skipped = set()
     overflow = 0
     with Path(path).open(newline="") as src:
@@ -67,6 +67,12 @@ def summarize(path, start_ns=None, end_ns=None, clock="monotonic"):
             else:
                 raise ValueError(f"invalid time or event on line {rows.line_num}")
 
+    gpu_starts = stages.pop("gpu_start")
+    # Use Metal's native clock to subtract timestamps. A separately submitted
+    # draw buffer can precede the command buffer that contains the presentation.
+    gpu_durations = {serial: (end - gpu_starts[serial]) / 1e6
+                     for serial, end in stages["gpu_done"].items()
+                     if serial in gpu_starts and end >= gpu_starts[serial]}
     convert = None
     if clock == "monotonic":
         if anchors:
@@ -118,6 +124,13 @@ def summarize(path, start_ns=None, end_ns=None, clock="monotonic"):
             s["over_33_333_ms"] = sum(dt > 1000 / 30 for dt in ms)
             s["over_50_ms"] = sum(dt > 50 for dt in ms)
         result[event] = s
+    durations = sorted(ms for serial, ms in gpu_durations.items() if inside(stages["gpu_done"][serial]))
+    if durations:
+        result["present_command_buffer_gpu_ms"] = {
+            "samples": len(durations),
+            **{name: round(percentile(durations, q), 3)
+               for name, q in (("p50", .5), ("p95", .95), ("p99", .99), ("max", 1))}
+        }
     return result
 
 

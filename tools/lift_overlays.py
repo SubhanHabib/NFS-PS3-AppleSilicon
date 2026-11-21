@@ -15,7 +15,7 @@ JOBS = {
 
 # Pinned ELF offsets of flat jobs found hot in native race profiles.
 CACHED_JOB_OFFSETS = {
-    "prostreet": {0xB77400},
+    "prostreet": {0xB6D180, 0xB77400},
     "undercover": {0xBF9D00, 0xBFEA00, 0xC1E300},
 }
 

@@ -1,0 +1,56 @@
+--- rsx_metal_backend.m
++++ rsx_metal_backend.m
+@@ -2676,6 +2676,10 @@
+ typedef struct { id<MTLTexture> texture; u32 swizzle; } EngPooledView;
+ static EngPooledView s_pool_view[ENG_POOL_MAX];
+ static EngPooledView s_eng_obj_view[ENG_MAX_OBJECTS];
++/* Each depth handle owns the stencil view of that same texture. The encoder
++ * creates it on first use. The owner releases it after all encodes that
++ * reference the handle have drained, alongside the parent texture. */
++static id<MTLTexture> s_eng_stencil_view[ENG_MAX_OBJECTS];
+ static int s_view_stats = -1;
+ static u64 s_view_identity, s_view_live, s_view_pooled, s_view_new;
+ static eng_pool_key s_pool_key[ENG_POOL_MAX];
+@@ -2770,6 +2774,7 @@
+             s_pool_bytes += bytes;
+         }
+     }
++    s_eng_stencil_view[i] = nil;
+     s_eng_obj_view[i].texture = nil;
+     s_eng_obj_pool[i] = 0;
+     s_eng_obj[i] = nil;
+@@ -3014,6 +3019,7 @@
+     for (u32 i = 0; i < s_eng_obj_count; i++) {
+         s_eng_obj[i] = nil;
+         s_eng_obj_view[i].texture = nil;
++        s_eng_stencil_view[i] = nil;
+     }
+     memset(s_eng_obj_pool, 0, sizeof s_eng_obj_pool);
+     while (s_pool_n) eng_pool_drop_at(s_pool_n - 1u);
+@@ -4204,6 +4210,17 @@
+     fprintf(stderr, "%s\n", b);
+ }
+ 
++/* Called with a live handle resolved by eng_obj_enc on the serial encoder. */
++static id<MTLTexture> eng_stencil_view(u32 depth, id<MTLTexture> source)
++{
++    id<MTLTexture> view = s_eng_stencil_view[depth - 1];
++    if (!view) {
++        view = [source newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
++        s_eng_stencil_view[depth - 1] = view;
++    }
++    return view;
++}
++
+ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage,
+                                const EngRecord* recs, u32 count, id<MTLTexture> zfb)
+ {
+@@ -4237,7 +4254,7 @@
+             id<MTLRenderPipelineState> pso = r->resolve_color ? s_eng_zcolor_pso : s_eng_depth_pso;
+             if (!src || !dst || !pso) continue;
+             id<MTLTexture> sv = r->resolve_color
+-                ? [src newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8] : nil;
++                ? eng_stencil_view(r->depth, src) : nil;
+             if (r->resolve_color && !sv) continue;
+             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+             rp.colorAttachments[0].texture     = dst;

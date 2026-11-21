@@ -30,11 +30,55 @@ static void sampled_color(u32 handle, const u8 expected[4])
     assert(!memcmp(result.contents, expected, 4));
 }
 
+static void check_stencil_view(void)
+{
+    id<MTLCommandQueue> queue = [s_dev newCommandQueue];
+    const u32 handle = eng_depth_target_create(NULL, 8, 8);
+    assert(handle);
+    id<MTLTexture> depth = eng_obj_enc(handle);
+    id<MTLTexture> view = eng_stencil_view(handle, depth);
+    assert(view && eng_stencil_view(handle, depth) == view);
+    NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void stencil(texture2d<uint, access::read> image [[texture(0)]],"
+        "device uint *out [[buffer(0)]]) { out[0] = image.read(uint2(3, 3)).r; }";
+    NSError *error = nil;
+    id<MTLLibrary> library = [s_dev newLibraryWithSource:source options:nil error:&error];
+    id<MTLComputePipelineState> pipeline = [s_dev newComputePipelineStateWithFunction:
+        [library newFunctionWithName:@"stencil"] error:&error];
+    assert(pipeline);
+    id<MTLBuffer> pixel = [s_dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+    for (unsigned pass = 1; pass <= 2; ++pass) {
+        const unsigned value = 57 * pass;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.stencilAttachment.texture = depth;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.storeAction = MTLStoreActionStore;
+        rp.stencilAttachment.clearStencil = value;
+        [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+        id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setTexture:view atIndex:0];
+        [encoder setBuffer:pixel offset:0 atIndex:0];
+        [encoder dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [encoder endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && *(u32 *)pixel.contents == value);
+    }
+    eng_obj_release(NULL, handle);
+    assert(!s_eng_stencil_view[handle - 1]);
+    const u32 reused = eng_depth_target_create(NULL, 8, 8);
+    assert(reused == handle && eng_stencil_view(reused, eng_obj_enc(reused)) != view);
+    eng_obj_release(NULL, reused);
+}
+
 int main(void)
 {
     @autoreleasepool {
         s_dev = MTLCreateSystemDefaultDevice();
         if (!s_dev) return 77;
+        check_stencil_view();
         s_view_stats = 1;
         MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
             MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];

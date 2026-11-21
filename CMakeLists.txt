@@ -18,6 +18,7 @@ set(port_runtime "${CMAKE_CURRENT_BINARY_DIR}/port-runtime")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_runtime.py"
     "${PS3RECOMP_DIR}" "${port_runtime}" COMMAND_ERROR_IS_FATAL ANY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/prepare_runtime.py tools/patches/hdd-game-data.patch tools/patches/memory-containers.patch tools/patches/spu-group-members.patch tools/patches/ppu-process-args.patch tools/patches/vdec-native-mpeg.patch tools/patches/gcm-flip-ring.patch tools/patches/gcm-explicit-address.patch tools/patches/gcm-default-fragments.patch tools/patches/gcm-memory-transfer.patch tools/patches/gcm-reserve-callback.patch tools/patches/rsx-multisample-surface.patch
+    tools/patches/rsx-sampled-textures.patch tools/patches/metal-stencil-view.patch tools/patches/metal-temporal.patch tools/patches/metal-shader-cache.patch
     tools/patches/audio-port-clock.patch tools/patches/rsx-volume-engine.patch tools/patches/rsx-scanout-timing.patch
     tools/patches/gcm-live-offset-tables.patch tools/patches/gcm-deferred-scanout.patch tools/patches/netctl-log-level.patch tools/patches/runner-fifo-wakeup.patch tools/patches/gcm-ordered-scanout.patch tools/patches/metal-ordered-scanout.patch tools/patches/metal-surface-views.patch tools/patches/rsx-volume-interface.patch
     tools/patches/rsx-volume-metal.patch tools/patches/rsx-volume-shader.patch tools/patches/savedata-stat-end.patch tools/patches/spu-dma-poll.patch)
@@ -46,8 +47,8 @@ if(NOT EXISTS "${NFS_VIDEO_PREFIX}/lib/libavcodec.a")
     message(FATAL_ERROR "Supply -DNFS_VIDEO_PREFIX pointing to the target library build from tools/build_video_deps.py.")
 endif()
 target_sources(ps3recomp_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apple/GameData.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/NativeSpu.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/MpegVideo.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/apple/RsxVolume.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/FrameTiming.m")
-set_source_files_properties(apple/FrameTiming.m TARGET_DIRECTORY ps3recomp_runtime PROPERTIES COMPILE_OPTIONS "-fobjc-arc" LANGUAGE OBJC)
+    "${CMAKE_CURRENT_SOURCE_DIR}/apple/RsxVolume.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/FrameTiming.m" "${CMAKE_CURRENT_SOURCE_DIR}/apple/TemporalUpscaler.m")
+set_source_files_properties(apple/FrameTiming.m apple/TemporalUpscaler.m TARGET_DIRECTORY ps3recomp_runtime PROPERTIES COMPILE_OPTIONS "-fobjc-arc" LANGUAGE OBJC)
 set_source_files_properties(apple/RsxVolume.c TARGET_DIRECTORY ps3recomp_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/video")
 set_source_files_properties(apple/MpegVideo.c TARGET_DIRECTORY ps3recomp_runtime PROPERTIES
@@ -92,6 +93,12 @@ foreach(work IN LISTS PRIVATE_BUILD OTHER_BUILDS)
         # Use the original comparisons to preserve the runtime SPU_XFLOAT setting.
         set_property(SOURCE ${spu_cached} TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
             COMPILE_DEFINITIONS SPU_U128_VECARGS SPU_HELPERS_V130_NO_REDIRECT)
+        if(slug STREQUAL "prostreet")
+            # This profiled workload spends much of its time in float comparisons.
+            set_property(SOURCE "${work}/title-spu/prostreet_job28/spu_recomp_rc.c"
+                TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
+                COMPILE_OPTIONS "-include" "${CMAKE_CURRENT_SOURCE_DIR}/apple/SpuFloatCompare.h")
+        endif()
     endif()
     target_sources(MyGameRecomp PRIVATE ${ppu} ${spu} ${spu_cached} "${importer}")
 endforeach()
@@ -149,7 +156,8 @@ else()
 endif()
 add_custom_target(nfs_app_icons DEPENDS ${icons})
 add_dependencies(MyGameRecomp nfs_app_icons)
-target_sources(MyGameRecomp PRIVATE ${icons})
+target_sources(MyGameRecomp PRIVATE ${icons} apple/TemporalMotion.msl)
+set_source_files_properties(apple/TemporalMotion.msl TARGET_DIRECTORY MyGameRecomp PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 set_source_files_properties(${icons} TARGET_DIRECTORY MyGameRecomp PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 
 set(notices "${CMAKE_CURRENT_BINARY_DIR}/THIRD_PARTY_NOTICES.txt")

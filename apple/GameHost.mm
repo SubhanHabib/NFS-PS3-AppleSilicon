@@ -101,6 +101,11 @@ static void *runGame(void *raw) {
         setenv("PS3_TELEM", "0", 0);
         setenv("VRAM_DMA_LOG", "0", 0);
         setenv("NFS_CACHE_ROOT", cache.fileSystemRepresentation, 1);
+        // Keep host shaders outside the PS3's writable disk and save data.
+        NSURL *shaders = [[NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory
+            inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:@"NFS Metal Shaders/v1" isDirectory:YES];
+        if ([NSFileManager.defaultManager createDirectoryAtURL:shaders withIntermediateDirectories:YES attributes:nil error:nil])
+            setenv("NFS_METAL_SHADER_DIRECTORY", shaders.fileSystemRepresentation, 1);
         setenv("PS3_VFS_ROOT", disc.fileSystemRepresentation, 1);
         setenv("PS3_HDD0_ROOT", hdd.fileSystemRepresentation, 1);
         NSURL *saves = [hdd URLByAppendingPathComponent:@"home/00000001/savedata" isDirectory:YES];

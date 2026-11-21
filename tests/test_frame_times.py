@@ -41,6 +41,7 @@ class FrameTimeTests(unittest.TestCase):
                            "2,fifo,0,presented,1010000000\n3,fifo,1,skipped,0\n"
                            "5,immediate,0,presented,1120000000\n4,fifo,2,presented,1040000000\n"
                            "6,fifo_tail,0,presented,1120000000\n4,fifo,2,gpu_done,1030000000\n"
+                           "4,fifo,2,gpu_start,1027500000\n"
                            "0,overflow,0,lost,3\n")
             with self.assertRaisesRegex(ValueError, "no POSIX monotonic anchors"):
                 summarize(csv, 1000000000, 1200000000)
@@ -55,6 +56,7 @@ class FrameTimeTests(unittest.TestCase):
             self.assertEqual(shown["over_50_ms"], 1)
             self.assertEqual(shown["coincident_drawables"], 1)
             self.assertEqual(stats["gpu_done"]["frames"], 1)
+            self.assertEqual(stats["present_command_buffer_gpu_ms"]["p50"], 2.5)
             self.assertEqual(stats["skipped_drawables_by_guest_flip_time"], 1)
             self.assertEqual(stats["overflow_in_file"], 3)
             self.assertAlmostEqual(summarize(csv)["presented"]["fps"], 18.182, places=3)
@@ -62,6 +64,7 @@ class FrameTimeTests(unittest.TestCase):
                 out.write("900000000,clock,80,monotonic_anchor,7200000000\n"
                           "1200000000,clock,100,monotonic_anchor,7500000000\n")
             shifted = summarize(csv, 7300000000, 7500000000)
+            self.assertEqual(shifted["present_command_buffer_gpu_ms"], stats["present_command_buffer_gpu_ms"])
             self.assertEqual(shifted["flip"], stats["flip"])
             self.assertEqual(shifted["presented"], shown)
             with self.assertRaises(ValueError):

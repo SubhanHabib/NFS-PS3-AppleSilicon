@@ -2,6 +2,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <GameController/GameController.h>
+#import <MetalFX/MetalFX.h>
 #import "GameHost.h"
 #include <SDL3/SDL.h>
 #define SDL_MAIN_HANDLED
@@ -11,19 +12,39 @@
 extern "C" void port_touch_pad_attach(void *);
 extern "C" void port_touch_pad_gamepads(int);
 extern "C" void port_touch_pad_menu(int);
-@interface MetalSurface : UIView @end
+static NSString *const sceneKey = @"NFSSceneResolution";
+static NSString *const outputKey = @"NFSOutputResolution";
+static NSString *const scalerKey = @"NFSUpscaler";
+
+static NSString *graphicsValue(NSString *key) {
+    NSString *value = [NSUserDefaults.standardUserDefaults stringForKey:key];
+    if (value) return value;
+    if ([key isEqual:sceneKey]) return @"75";
+    if ([key isEqual:outputKey]) return @"1920";
+    return @"temporal";
+}
+
+@interface MetalSurface : UIView
+@property(nonatomic) CGFloat outputWidthLimit;
+@end
 @implementation MetalSurface
 + (Class)layerClass { return CAMetalLayer.class; }
 - (void)layoutSubviews {
     [super layoutSubviews];
     CAMetalLayer *layer = (CAMetalLayer *)self.layer;
     CGFloat scale = self.window.screen.scale ?: self.contentScaleFactor;
-    layer.drawableSize = CGSizeMake(self.bounds.size.width * scale, self.bounds.size.height * scale);
+    CGSize size = CGSizeMake(self.bounds.size.width * scale, self.bounds.size.height * scale);
+    if (size.width <= 0 || size.height <= 0) return;
+    CGFloat gameWidth = MIN(size.width, size.height * 16.0 / 9.0);
+    CGFloat ratio = self.outputWidthLimit > 0 ? MIN(1, self.outputWidthLimit / gameWidth) : 1;
+    CGSize pixels = CGSizeMake(round(size.width * ratio), round(size.height * ratio));
+    if (!CGSizeEqualToSize(layer.drawableSize, pixels)) layer.drawableSize = pixels;
 }
 @end
 
 @interface Library : UIViewController <UIDocumentPickerDelegate>
 @property(nonatomic,strong) UIButton *action;
+@property(nonatomic,strong) UIButton *graphics;
 @property(nonatomic,strong) UILabel *status;
 @property(nonatomic,strong) UIProgressView *progress;
 @property(nonatomic,strong) UIStackView *stack;
@@ -61,14 +82,57 @@ static __weak Library *library;
         [rows addObject:play];
     }
     [rows addObject:_action];
+    _graphics = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_graphics setTitle:@"Graphics" forState:UIControlStateNormal];
+    _graphics.showsMenuAsPrimaryAction = YES;
+    [self updateGraphicsMenu];
+    [rows addObject:_graphics];
     _stack = [[UIStackView alloc] initWithArrangedSubviews:rows];
-    _stack.axis = UILayoutConstraintAxisVertical; _stack.spacing = 14; _stack.translatesAutoresizingMaskIntoConstraints = NO;
+    _stack.axis = UILayoutConstraintAxisVertical;
+    _stack.spacing = self.traitCollection.verticalSizeClass == UIUserInterfaceSizeClassCompact ? 4 : 14;
+    _stack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_stack];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[[_stack.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],[_stack.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],[_stack.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor multiplier:0.9]]];
 }
+- (UIMenu *)graphicsSetting:(NSString *)title key:(NSString *)key labels:(NSArray<NSString *> *)labels
+                     values:(NSArray<NSString *> *)values {
+    NSMutableArray *actions = [NSMutableArray array];
+    NSString *current = graphicsValue(key);
+    __weak Library *host = self;
+    for (NSUInteger i = 0; i < values.count; i++) {
+        NSString *value = values[i];
+        UIAction *action = [UIAction actionWithTitle:labels[i] image:nil identifier:nil handler:^(UIAction *) {
+            [NSUserDefaults.standardUserDefaults setObject:value forKey:key];
+            [host updateGraphicsMenu];
+        }];
+        action.state = [current isEqual:value] ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [actions addObject:action];
+    }
+    return [UIMenu menuWithTitle:title children:actions];
+}
+- (void)updateGraphicsMenu {
+    BOOL temporal = NO;
+    if (@available(iOS 17.4, *)) temporal = [MTLFXTemporalScalerDescriptor supportsDevice:MTLCreateSystemDefaultDevice()];
+    NSArray *names = temporal ? @[@"MetalFX Temporal", @"MetalFX Spatial", @"Linear"] : @[@"MetalFX Spatial", @"Linear"];
+    NSArray *values = temporal ? @[@"temporal", @"spatial", @"linear"] : @[@"spatial", @"linear"];
+    UIMenu *upscaler = [self graphicsSetting:@"Upscaling" key:scalerKey labels:names values:values];
+    if (!temporal && [graphicsValue(scalerKey) isEqual:@"temporal"])
+        ((UIAction *)upscaler.children.firstObject).state = UIMenuElementStateOn;
+    self.graphics.menu = [UIMenu menuWithChildren:@[
+        [self graphicsSetting:@"Game resolution" key:sceneKey labels:@[@"960 × 540", @"1280 × 720"] values:@[@"75", @"100"]],
+        [self graphicsSetting:@"Output resolution" key:outputKey labels:@[@"Up to 1080p", @"Display resolution"] values:@[@"1920", @"0"]],
+        upscaler
+    ]];
+}
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    NSString *title = NSProcessInfo.processInfo.environment[@"NFS_PLAY_TITLE"];
+    if (title.length && !self.running) {
+        self.selected = installedGame(title);
+        if (self.selected) { [self launch]; return; }
+        self.status.text = [NSString stringWithFormat:@"No installed game matches %@.", title];
+    }
 #if TARGET_OS_SIMULATOR
     static BOOL attempted = NO;
     NSString *fixture = NSProcessInfo.processInfo.environment[@"NFS_IMPORT_PATH"];
@@ -126,16 +190,24 @@ static __weak Library *library;
     _running = YES;
     self.view.backgroundColor = UIColor.blackColor;
     MetalSurface *surface = [[MetalSurface alloc] initWithFrame:self.view.bounds];
+    NSString *output = NSProcessInfo.processInfo.environment[@"NFS_OUTPUT_WIDTH"] ?: graphicsValue(outputKey);
+    surface.outputWidthLimit = output.doubleValue;
+    setenv("RENDER_SCALE", graphicsValue(sceneKey).UTF8String, 0);
+    setenv("NFS_UPSCALER", graphicsValue(scalerKey).UTF8String, 0);
     surface.autoresizingMask = UIViewAutoresizingFlexibleHeight | UIViewAutoresizingFlexibleWidth;
     [self.view insertSubview:surface atIndex:0];
+    [surface setNeedsLayout];
+    [surface layoutIfNeeded];
     rsx_metal_backend_set_layer((__bridge void *)surface.layer);
     _stack.hidden = YES;
     SDL_SetMainReady();
     SDL_Init(SDL_INIT_AUDIO | SDL_INIT_GAMEPAD);
     port_touch_pad_attach((__bridge void *)self.view.window);
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
     _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(pump:)];
     [_displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     startGame(self.selected, ^(NSString *reason) {
+        UIApplication.sharedApplication.idleTimerDisabled = NO;
         port_touch_pad_menu(1);
         self.stack.hidden = NO; self.stack.backgroundColor = UIColor.systemBackgroundColor;
         self.status.text = [reason stringByAppendingString:@" Close and reopen NFS PS3 Recomps to return to the library."];
