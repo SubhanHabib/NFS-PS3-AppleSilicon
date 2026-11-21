@@ -4,6 +4,7 @@
 #import <GameController/GameController.h>
 #import <MetalFX/MetalFX.h>
 #import "GameHost.h"
+#include <string.h>
 #include <SDL3/SDL.h>
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL_main.h>
@@ -120,7 +121,7 @@ static __weak Library *library;
     if (!temporal && [graphicsValue(scalerKey) isEqual:@"temporal"])
         ((UIAction *)upscaler.children.firstObject).state = UIMenuElementStateOn;
     self.graphics.menu = [UIMenu menuWithChildren:@[
-        [self graphicsSetting:@"Game resolution" key:sceneKey labels:@[@"960 × 540", @"1280 × 720"] values:@[@"75", @"100"]],
+        [self graphicsSetting:@"Game resolution" key:sceneKey labels:@[@"960 × 540 (720p for Undercover)", @"1280 × 720"] values:@[@"75", @"100"]],
         [self graphicsSetting:@"Output resolution" key:outputKey labels:@[@"Up to 1080p", @"Display resolution"] values:@[@"1920", @"0"]],
         upscaler
     ]];
@@ -192,7 +193,9 @@ static __weak Library *library;
     MetalSurface *surface = [[MetalSurface alloc] initWithFrame:self.view.bounds];
     NSString *output = NSProcessInfo.processInfo.environment[@"NFS_OUTPUT_WIDTH"] ?: graphicsValue(outputKey);
     surface.outputWidthLimit = output.doubleValue;
-    setenv("RENDER_SCALE", graphicsValue(sceneKey).UTF8String, 0);
+    // Undercover's full-screen lighting passes need their original 720p coordinates.
+    NSString *sceneScale = strcmp(self.selected->id, "BLES00449") == 0 ? @"100" : graphicsValue(sceneKey);
+    setenv("RENDER_SCALE", sceneScale.UTF8String, 0);
     setenv("NFS_UPSCALER", graphicsValue(scalerKey).UTF8String, 0);
     surface.autoresizingMask = UIViewAutoresizingFlexibleHeight | UIViewAutoresizingFlexibleWidth;
     [self.view insertSubview:surface atIndex:0];
