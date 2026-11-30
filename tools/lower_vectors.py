@@ -5,6 +5,8 @@ import re
 PATTERN = re.compile(r"/\* TODO: (vslb|vsrb|vsrab|vrlb|vslh|vsrh|vsrah|vrlh|vpkswss|vmx_x384) v(\d+), v(\d+), v(\d+) \*/;")
 # Cell unaligned stores. The ...l forms only add a cache hint.
 STORE = re.compile(r"/\* TODO: (stvlx|stvrx)l? v(\d+), r(\d+), r(\d+) \*/;")
+# Four-operand forms: vD, vA, vB, vC.
+MULTIPLY_SUM = re.compile(r"/\* TODO: (vmsumuhm) v(\d+), v(\d+), v(\d+), v(\d+) \*/;")
 TIMEBASE = re.compile(r"/\* mfspr r(\d+), (TBL|TBU): unsupported SPR -- no-op \*/;")
 
 
@@ -33,7 +35,9 @@ def lower(directory):
         original = path.read_text()
         source, count = PATTERN.subn(replace, original)
         source, stores = STORE.subn(store, source)
-        if count or stores:
+        source, sums = MULTIPLY_SUM.subn(
+            lambda m: f"ctx->vr[{m[2]}] = nfs_vmx::{m[1]}(ctx->vr[{m[3]}], ctx->vr[{m[4]}], ctx->vr[{m[5]}]);", source)
+        if count or stores or sums:
             source = '#include "ppu_recomp.h"\n#include "VectorOps.h"\n' + source
         source = lower_timebase(source)
         if source != original:

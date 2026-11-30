@@ -72,5 +72,15 @@ int main() {
     for (uint8_t value : ram) assert(value == 0);
     stvlx(bytes(1, 1), ram, 16);
     for (int i = 0; i < 16; ++i) assert(ram[16 + i] == 1 + i);
+    // vmsumuhm: word i = c[i] + a[2i]*b[2i] + a[2i+1]*b[2i+1], wrapping at 2^32.
+    ppu_vr ma{}, mb{}, mc{};
+    for (int i = 0; i < 8; ++i) { putHalf(ma, i, uint16_t(0xFFFF - i)); putHalf(mb, i, uint16_t(0x8000 + i)); }
+    for (int i = 0; i < 4; ++i) putWord(mc, i, i == 3 ? 0xFFFFFFFFu : 0x100u * i);
+    ppu_vr ms = vmsumuhm(ma, mb, mc);
+    for (int i = 0; i < 4; ++i) {
+        uint64_t sum = word(mc, i) + uint64_t(0xFFFF - 2*i) * (0x8000 + 2*i) + uint64_t(0xFFFF - 2*i - 1) * (0x8000 + 2*i + 1);
+        assert(word(ms, i) == uint32_t(sum));
+    }
+    assert(ms.b[0] == uint8_t(word(ms, 0) >> 24));
     return 0;
 }

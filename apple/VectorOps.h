@@ -14,6 +14,9 @@ inline uint32_t word(const ppu_vr &v, int i) {
 inline void putHalf(ppu_vr &v, int i, uint16_t value) {
     v.b[2*i] = value >> 8; v.b[2*i+1] = uint8_t(value);
 }
+inline void putWord(ppu_vr &v, int i, uint32_t value) {
+    putHalf(v, 2*i, uint16_t(value >> 16)); putHalf(v, 2*i+1, uint16_t(value));
+}
 inline ppu_vr vaddcuw(const ppu_vr &a, const ppu_vr &b) {
     ppu_vr out{};
     for (int i=0; i<4; ++i) out.b[4*i+3] = word(a,i) > UINT32_MAX - word(b,i);
@@ -73,6 +76,14 @@ inline void stvrx(const ppu_vr &s, uint8_t *base, uint64_t ea) {
     uint32_t sh = ea & 15;
     uint8_t *m = base + uint32_t(ea & ~0xFULL);
     for (uint32_t i=0; i < sh; ++i) m[i] = s.b[16-sh+i];
+}
+// Multiply-sum unsigned halfwords, modulo: each word of c plus the products of
+// the two halfword pairs in the same word of a and b. No saturation, no VSCR.
+inline ppu_vr vmsumuhm(const ppu_vr &a, const ppu_vr &b, const ppu_vr &c) {
+    ppu_vr out{};
+    for (int i=0; i<4; ++i)
+        putWord(out, i, word(c,i) + uint32_t(half(a,2*i)) * half(b,2*i) + uint32_t(half(a,2*i+1)) * half(b,2*i+1));
+    return out;
 }
 inline ppu_vr vpkswss(const ppu_vr &a, const ppu_vr &b, uint32_t &vscr) {
     ppu_vr out{};
