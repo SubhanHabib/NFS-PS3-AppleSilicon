@@ -9,4 +9,19 @@ TITLES = {
     "undercover": ("Undercover", "BLES00449",
                    "678c5a8502d0ee7e452830488cfbbb1862169c63d37a2a4abc4228dabeb4b3af",
                    "e8b358992639813ed0e1ab8698f3228fe866409aafaf29d44c7107fc852c817f"),
+    "hotpursuit": ("Hot Pursuit", "BLES00950",
+                   "95809f1bd453a20cd6f0f3241c0f6878139d8d0619489c69df9a315e7ba1a73d",
+                   "ae0a8cc25b0b2fe116520d2df661ae7a45dbe7e4b86ddb79acdc5b12c03df457"),
+    "mostwanted": ("Most Wanted", "BLES01660",
+                   "528408b3bd1e7c887b0d7aba075e0b1add050001f6cd30229d178d74cd501f6e",
+                   "a6b706a3c025cc1c2c084f66b31d17d607199d8230248ebafa99b14167d67a6d"),
+    "shift": ("Shift", "BLES00682",
+              "210cee81703d939daac7c4c81f16bbb9fdf3ba08498be8d0096f71dd3967f8a3",
+              "846afa44bda202443c1ee4c9bda0b9dddd5dfe1cccbc99dbd049905e3e28b877"),
+    "rivals": ("Rivals", "BLES01894",
+               "35deddac010c5c3cec6ea2007f7f6fe54621bee8f9658fb0be0abae6c196a3cc",
+               "2bfab4e81374c387c30ad6eb143aa16c44c0d789280943a840da4e1891eda188"),
 }
+
+# PARAM.SFO VERSION of each verified disc, where it is not 01.00.
+DISC_VERSIONS = {"rivals": "01.01"}

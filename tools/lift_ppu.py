@@ -166,6 +166,9 @@ def lift(work, sdk, elf, jobs):
         for file in target.glob("ppu_recomp_*.cpp"):
             if file.name not in names:
                 file.unlink()
+        # Every chunk is now plain; gzipped copies kept to save disk (namespace_title.py) are stale.
+        for file in target.glob("*.gz"):
+            file.unlink()
 
 
 

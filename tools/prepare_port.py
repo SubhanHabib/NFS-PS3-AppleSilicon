@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from lower_vectors import lower
-from titles import TITLES
+from titles import DISC_VERSIONS, TITLES
 from lift_spu_segments import lift
 from namespace_title import namespace
 from lift_overlays import lift_job_manager
@@ -71,6 +71,8 @@ def prepare(work, fork, vault):
             text = p.read_text().replace("BLES00175",title_id).replace("ProStreet",title)
             text = text.replace(SELF_HASH,self_hash).replace(ELF_HASH,elf_hash)
             text = text.replace("the European disc", "the US disc" if slug == "carbon" else "the European disc")
+            version = DISC_VERSIONS.get(slug, "01.00")
+            text = text.replace('"01.00"', f'"{version}"').replace("version 01.00", f"version {version}")
             p.write_text(text)
         lib = source / "import.dylib"
         subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-dynamiclib", source / "disc_import.c",
