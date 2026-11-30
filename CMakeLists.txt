@@ -170,7 +170,7 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/too
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/generate_catalog.py tools/titles.py)
 target_sources(MyGameRecomp PRIVATE "${catalog}")
 target_compile_options(MyGameRecomp PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
-target_sources(MyGameRecomp PRIVATE apple/HostHooks.cpp apple/GameHost.mm apple/CpuLog.c apple/PpuSpin.c)
+target_sources(MyGameRecomp PRIVATE apple/HostHooks.cpp apple/GameHost.mm apple/CpuLog.c apple/PpuSpin.c apple/LaterTitles.c apple/Taskset2.c apple/Fiber.c apple/JobQueue.c)
 set_source_files_properties(apple/GameHost.mm TARGET_DIRECTORY MyGameRecomp PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/system")
 target_include_directories(MyGameRecomp PRIVATE "${PRIVATE_BUILD}/port-import" "${CMAKE_CURRENT_SOURCE_DIR}/apple")

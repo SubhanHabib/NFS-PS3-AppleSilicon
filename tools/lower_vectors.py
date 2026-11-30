@@ -2,7 +2,9 @@
 from pathlib import Path
 import re
 
-PATTERN = re.compile(r"/\* TODO: (vslh|vrlh|vpkswss|vmx_x384) v(\d+), v(\d+), v(\d+) \*/;")
+PATTERN = re.compile(r"/\* TODO: (vslb|vsrb|vsrab|vrlb|vslh|vsrh|vsrah|vrlh|vpkswss|vmx_x384) v(\d+), v(\d+), v(\d+) \*/;")
+# Cell unaligned stores. The ...l forms only add a cache hint.
+STORE = re.compile(r"/\* TODO: (stvlx|stvrx)l? v(\d+), r(\d+), r(\d+) \*/;")
 TIMEBASE = re.compile(r"/\* mfspr r(\d+), (TBL|TBU): unsupported SPR -- no-op \*/;")
 
 
@@ -22,10 +24,16 @@ def lower(directory):
             op = "vaddcuw"
         sat = ", ctx->vscr" if op == "vpkswss" else ""
         return f"ctx->vr[{dest}] = nfs_vmx::{op}(ctx->vr[{left}], ctx->vr[{right}]{sat});"
+    def store(match):
+        op, value, base, index = match.groups()
+        # In indexed addressing an rA of 0 means the value 0, not r0.
+        ea = f"ctx->gpr[{index}]" if base == "0" else f"(ctx->gpr[{base}] + ctx->gpr[{index}])"
+        return f"nfs_vmx::{op}(ctx->vr[{value}], vm_base, {ea});"
     for path in directory.glob("*.cpp"):
         original = path.read_text()
         source, count = PATTERN.subn(replace, original)
-        if count:
+        source, stores = STORE.subn(store, source)
+        if count or stores:
             source = '#include "ppu_recomp.h"\n#include "VectorOps.h"\n' + source
         source = lower_timebase(source)
         if source != original:

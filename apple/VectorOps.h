@@ -29,6 +29,51 @@ inline ppu_vr vslh(const ppu_vr &a, const ppu_vr &b) {
     for (int i=0; i<8; ++i) putHalf(out,i,uint32_t(half(a,i)) << (half(b,i)&15));
     return out;
 }
+// Per-element shifts and rotates. Only the low 3 (byte) or 4 (halfword)
+// bits of each b element are used.
+inline ppu_vr vslb(const ppu_vr &a, const ppu_vr &b) {
+    ppu_vr out{};
+    for (int i=0; i<16; ++i) out.b[i] = uint8_t(a.b[i] << (b.b[i]&7));
+    return out;
+}
+inline ppu_vr vsrb(const ppu_vr &a, const ppu_vr &b) {
+    ppu_vr out{};
+    for (int i=0; i<16; ++i) out.b[i] = a.b[i] >> (b.b[i]&7);
+    return out;
+}
+inline ppu_vr vsrab(const ppu_vr &a, const ppu_vr &b) {
+    ppu_vr out{};
+    for (int i=0; i<16; ++i) out.b[i] = uint8_t(std::bit_cast<int8_t>(a.b[i]) >> (b.b[i]&7));
+    return out;
+}
+inline ppu_vr vrlb(const ppu_vr &a, const ppu_vr &b) {
+    ppu_vr out{};
+    for (int i=0; i<16; ++i) out.b[i] = std::rotl(a.b[i], b.b[i]&7);
+    return out;
+}
+inline ppu_vr vsrh(const ppu_vr &a, const ppu_vr &b) {
+    ppu_vr out{};
+    for (int i=0; i<8; ++i) putHalf(out,i,half(a,i) >> (half(b,i)&15));
+    return out;
+}
+inline ppu_vr vsrah(const ppu_vr &a, const ppu_vr &b) {
+    ppu_vr out{};
+    for (int i=0; i<8; ++i) putHalf(out,i,uint16_t(std::bit_cast<int16_t>(half(a,i)) >> (half(b,i)&15)));
+    return out;
+}
+// Cell unaligned stores, the mirror of lvlx and lvrx. The low 4 bits of ea
+// split the aligned quadword: stvlx writes s[0..15-sh] from ea to the end of
+// it, stvrx writes s[16-sh..15] from its start up to ea. Neither crosses it.
+inline void stvlx(const ppu_vr &s, uint8_t *base, uint64_t ea) {
+    uint32_t sh = ea & 15;
+    uint8_t *m = base + uint32_t(ea & ~0xFULL);
+    for (uint32_t i=0; sh+i < 16; ++i) m[sh+i] = s.b[i];
+}
+inline void stvrx(const ppu_vr &s, uint8_t *base, uint64_t ea) {
+    uint32_t sh = ea & 15;
+    uint8_t *m = base + uint32_t(ea & ~0xFULL);
+    for (uint32_t i=0; i < sh; ++i) m[i] = s.b[16-sh+i];
+}
 inline ppu_vr vpkswss(const ppu_vr &a, const ppu_vr &b, uint32_t &vscr) {
     ppu_vr out{};
     for (int i=0; i<8; ++i) {

@@ -11,6 +11,11 @@ JOBS = {
     "carbon": [(0xA01A00, 0x80, 0x2BA0, 0x1E60)],
     "prostreet": [(0xC17580, 0x80, 0x2A00, 0x1D00), (0xC10400, None, 0x2780, 0x5F0)],
     "undercover": [(0xD2BA00, 0x80, 0x2780, 0x1C10)],
+    # Later engines keep no fixed-address manager in the ELF. Their SPURS jobs
+    # are all relocatable, so only the sized descriptors are lifted.
+    "hotpursuit": [],
+    "mostwanted": [],
+    "rivals": [],
 }
 
 # Pinned ELF offsets of flat jobs found hot in native race profiles.
@@ -45,6 +50,8 @@ def sized_jobs(elf, fixed_offset):
 def jobs_for(slug, elf):
     if slug not in JOBS:
         return []
+    if not JOBS[slug]:
+        return sized_jobs(elf, None)
     fixed = JOBS[slug][0]
     sized = sized_jobs(elf, fixed[0])
     if slug == "undercover":

@@ -15,6 +15,7 @@ from titles import TITLES
 from lift_spu_segments import lift
 from namespace_title import namespace
 from lift_overlays import lift_job_manager
+from lift_job_binaries import lift_job_binaries
 
 ROOT = Path(__file__).resolve().parents[1]
 SELF_HASH = "07c98e0b0ebe6f0e28786f94804816a3687aab6afc86ef6f02c9e3632af477f8"
@@ -33,6 +34,7 @@ def prepare_spu(work, sdk, slug):
         # Generate these before flat jobs, which supply their own overlay resolver.
         subprocess.run([sys.executable, sdk / "tools/spu_regcache.py", stage / "title-spu"], check=True)
         lift_job_manager(stage, sdk, slug)
+        lift_job_binaries(stage, sdk, slug)
         source = stage / "title-spu"
         target = work / "title-spu"
         outputs = {path.relative_to(source) for path in source.rglob("*") if path.is_file()}
