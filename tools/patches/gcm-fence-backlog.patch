@@ -1,0 +1,320 @@
+--- source
++++ source
+@@ -1547,18 +1547,35 @@
+ }
+ 
+ 
++/* NFS fence statistics, all titles (the [REFPOLL] NFS 10 s line). */
++static unsigned long long g_nfs_ref_ovf = 0;                  /* oldest fences dropped: queue full */
++static volatile u32 g_nfs_bk_max10 = 0, g_nfs_bk_max = 0;   /* biggest backlog: queued, not yet published */
++static SRWLOCK s_ref_pub_lock;   /* defined below */
++
+ static void gcm_ref_push_at(u32 v, u32 getoff)
+ {
+     { static int _d = -1; if (_d < 0) _d = getenv("GCM_REFLOG") ? 1 : 0;
+       if (_d) fprintf(stderr, "[refq] drained fence 0x%X at getoff=%08X\n", v, getoff); }
+     u32 t = s_ref_qtail;
+     if (t - s_ref_qhead >= GCM_REF_QLEN) {   /* overflow: drop oldest (keeps liveness) */
+-        s_ref_qhead++;
++        /* NFS: under the publish lock, so it cannot race a publication or a backlog jump. Only the FIFO
++         * thread pushes, and it never holds the lock here. */
++        AcquireSRWLockExclusive(&s_ref_pub_lock);
++        if (t - s_ref_qhead >= GCM_REF_QLEN) { s_ref_qhead++; g_nfs_ref_ovf++; }
++        ReleaseSRWLockExclusive(&s_ref_pub_lock);
+         static int _o = 0;
+         if ((_o < 4 && _o++ < 4)) fprintf(stderr, "[cellGcmSys] fence queue overflow -- oldest dropped\n");
+     }
+     s_ref_q[t % GCM_REF_QLEN] = v;
++#if defined(__GNUC__) || defined(__clang__)
++    __atomic_thread_fence(__ATOMIC_RELEASE);   /* NFS: the slot is visible before the new tail (ARM) */
++#endif
+     s_ref_qtail = t + 1;
++    { const u32 dq = t + 1 - s_ref_qhead;
++      if (dq <= GCM_REF_QLEN) {
++          if (dq > g_nfs_bk_max10) g_nfs_bk_max10 = dq;
++          if (dq > g_nfs_bk_max) g_nfs_bk_max = dq;
++      } }
+ }
+ 
+ /* Global fence-publication counter: lets the lwmutex convoy trace correlate a
+@@ -1576,11 +1593,54 @@
+     return (unsigned long long)(n.QuadPart / (f.QuadPart / 1000000));
+ }
+ 
++/* NFS: bound the fence backlog at the start of each wait (GCM_REF_QMAX; default GCM_REF_QLEN = off).
++ * Undercover queues about 100 fences a frame. Between its render-thread finishes nothing polls the ref
++ * register, so only the per-frame tick publishes (one a frame) and the queue fills to 4096. The next
++ * finish (func_00886CF0) then waits for the newest fence, one publication per poll, 200 us apart:
++ * the regular 0.9 s freezes in free roam and chases.
++ *
++ * func_00886CF0 compares ref == target (exact), not >=. That is only safe, on hardware too, because its
++ * target is the newest fence: the render thread queues nothing after it while it waits. So the bound
++ * is applied once, at the first poll of a new wait (a thread's first poll after a 5 ms gap): the queue
++ * skips to the newest GCM_REF_QMAX fences, which still hold that target. Inside a wait, and at the
++ * ticks, fences are published in order, as before. The queue already dropped the oldest fence when
++ * 4096 were queued. A wait that sees no progress for 2 s with nothing left to publish is rescued:
++ * the last 4096 fences are replayed in order and the bound is switched off (cellGcm_ref_on_poll). */
++static u32 s_nfs_qmax = 0;
++static u32 nfs_ref_qmax(void)
++{
++    if (__builtin_expect(!s_nfs_qmax, 0)) {
++        const char* e = getenv("GCM_REF_QMAX");
++        const long m = e ? atol(e) : 0;
++        s_nfs_qmax = (m > 0 && m < GCM_REF_QLEN) ? (u32)m : GCM_REF_QLEN;
++        if (s_nfs_qmax < GCM_REF_QLEN)
++            fprintf(stderr, "[REFPOLL] NFS fence backlog bound %u at the start of each wait (GCM_REF_QMAX)\n", s_nfs_qmax);
++    }
++    return s_nfs_qmax;
++}
++static unsigned long long g_nfs_ref_skipped = 0, g_nfs_ref_jumps = 0, g_nfs_test_drops = 0;
++static volatile u32 g_nfs_ref_cur = 0;   /* the value last published to ref */
++
++/* Caller holds s_ref_pub_lock. */
++static void nfs_ref_bound_jump(void)
++{
++    const u32 h = s_ref_qhead, t = s_ref_qtail, qmax = nfs_ref_qmax();
++    if (qmax < GCM_REF_QLEN && t - h > qmax && t - h <= GCM_REF_QLEN) {
++        g_nfs_ref_skipped += t - qmax - h;
++        g_nfs_ref_jumps++;
++        s_ref_qhead = t - qmax;
++    }
++}
++
+ static void gcm_ref_publish_one(void)
+ {
+     u32 h = s_ref_qhead;
+     if (h == s_ref_qtail) return;
++#if defined(__GNUC__) || defined(__clang__)
++    __atomic_thread_fence(__ATOMIC_ACQUIRE);   /* NFS: pairs with the push's release */
++#endif
+     vm_write32(GCM_CONTROL_GUEST_ADDR + 8, s_ref_q[h % GCM_REF_QLEN]);
++    g_nfs_ref_cur = s_ref_q[h % GCM_REF_QLEN];
+     /* stderr, deliberately: [DRAIN] uses printf and stdout is block-buffered
+      * when redirected, so its interleaving with an stderr probe is not a
+      * timeline. Same stream = same ordering. */
+@@ -1671,7 +1731,7 @@
+  * multi-threaded; the SPSC queue head raced and publication order broke --
+  * boot froze with all threads parked on fences that were never published in
+  * order). TryAcquire: a contended poll just reads the current ref. */
+-static SRWLOCK s_ref_pub_lock = SRWLOCK_INIT;
++static SRWLOCK s_ref_pub_lock = SRWLOCK_INIT;   /* NFS: declared earlier for the queue-full path */
+ /* v207: where the FIFO thread is (main.cpp frame_clock + rf_wait_pumping): 0 other, 1 idle kick wait, 2 walking the FIFO,
+  * 3 present/hand-off, 4 window pump, 5 waiting for the render thread. [REFPOLL] splits dry polls by it. */
+ volatile int g_fifo_where = 0;
+@@ -1717,16 +1777,178 @@
+     last = now.QuadPart;
+     g_v243c_st[7] = now.QuadPart;
+ }
++/* ---- NFS fence-wait log (all titles) -------------------------------------------------------------
++ * A "wait" = one thread polling ref at one call site with gaps under 5 ms. Per wait: its length, and
++ * whether it ended with fences still queued behind the value it accepted ("non-tail": the waiter did
++ * not need the newest fence). Call sites ("readers") are the host return addresses of the recompiled
++ * function that reads ref; the 10 s line names them. A wait over 2 s prints a WATCHDOG line. A wait
++ * that sees ref not move for 2 s while it keeps spinning, with nothing queued and the FIFO walker at
++ * put, cannot finish by itself: if fences were dropped, it is rescued (replay, bound off; at most 3). */
++#if defined(_MSC_VER) && !defined(__clang__)
++#define NFS_TLS __declspec(thread)
++#else
++#define NFS_TLS _Thread_local
++#endif
++#ifndef _WIN32
++#include <dlfcn.h>
++#endif
++#define NFS_SITES 8
++static void* volatile s_nfs_site[NFS_SITES];
++static unsigned long long s_nfs_site_waits10[NFS_SITES], s_nfs_site_waits[NFS_SITES], s_nfs_site_nontail[NFS_SITES];
++static unsigned long long s_nfs_site_maxus[NFS_SITES], s_nfs_site_polls10[NFS_SITES];
++static unsigned long long g_nfs_waits10, g_nfs_nontail, g_nfs_watchdogs, g_nfs_wait_max10, g_nfs_wait_max;
++static int g_nfs_wait_max10_site = -1, g_nfs_wait_max_site = -1;
++static unsigned g_nfs_rescues;
++static unsigned long long s_nfs_rescue_us, s_nfs_test_at;
++static NFS_TLS void* t_wsiteptr;                      /* this thread's current wait */
++static NFS_TLS unsigned long long t_w0, t_wlast;
++static NFS_TLS unsigned t_wpolls, t_wdepth;
++static NFS_TLS int t_wsite = -1, t_wjump, t_wslow;
++static NFS_TLS void* t_ssiteptr;                      /* stuck check: polls since the ref value last moved */
++static NFS_TLS unsigned long long t_s0, t_slast, t_spolls;
++static NFS_TLS u32 t_sval;
++static NFS_TLS int t_sstuck;
++
++static void nfs_site_name(void* site, char* out, size_t n)
++{
++#ifndef _WIN32
++    Dl_info di;
++    if (site && dladdr(site, &di) && di.dli_fbase) {
++        const unsigned long off = (unsigned long)((char*)site - (char*)di.dli_fbase);
++        if (di.dli_sname && di.dli_saddr)
++            snprintf(out, n, "%s+0x%lx (image+0x%lx)", di.dli_sname,
++                     (unsigned long)((char*)site - (char*)di.dli_saddr), off);
++        else
++            snprintf(out, n, "image+0x%lx", off);
++        return;
++    }
++#endif
++    snprintf(out, n, "%p", site);
++}
++
++static int nfs_site_index(void* site)
++{
++    for (int k = 0; k < NFS_SITES; k++) {
++        void* s = s_nfs_site[k];
++        if (s == site) return k;
++        if (s) continue;
++#if defined(__GNUC__) || defined(__clang__)
++        if (!__sync_bool_compare_and_swap(&s_nfs_site[k], (void*)0, site)) {
++            if (s_nfs_site[k] == site) return k;
++            continue;
++        }
++#else
++        s_nfs_site[k] = site;
++#endif
++        char name[200]; nfs_site_name(site, name, sizeof name);
++        fprintf(stderr, "[REFPOLL] NFS fence reader #%d: %s%c", k, name, 10);
++        return k;
++    }
++    return -1;
++}
++
++/* Close this thread's current wait. */
++static void nfs_wait_end(void)
++{
++    if (t_wpolls >= 2) {
++        g_nfs_waits10++;
++        if (t_wsite >= 0) { s_nfs_site_waits10[t_wsite]++; s_nfs_site_waits[t_wsite]++; }
++        if (t_wdepth) { g_nfs_nontail++; if (t_wsite >= 0) s_nfs_site_nontail[t_wsite]++; }
++    }
++    if (t_wslow)
++        fprintf(stderr, "[REFPOLL] NFS WATCHDOG: that wait at reader #%d ended after %.0f ms (%u polls)%c",
++                t_wsite, (t_wlast - t_w0) / 1000.0, t_wpolls, 10);
++}
++
++/* Caller holds s_ref_pub_lock (on_poll and the tick). */
++static void nfs_ref_report(unsigned long long nus)
++{
++    static unsigned long long last = 0, ovf_last = 0, drop_last = 0;
++    if (!last) { last = nus; return; }
++    if (nus - last < 10000000ull) return;
++    last = nus;
++    const unsigned long long ovf = g_nfs_ref_ovf, all = g_nfs_ref_skipped + ovf + g_nfs_test_drops;
++    fprintf(stderr, "[REFPOLL] NFS 10s: fences dropped %llu (all %llu: bound %llu in %llu jumps, queue full %llu, test %llu)"
++            " | backlog max %u (10 s), %u (all) | waits %llu, longest %.1f ms (10 s, reader #%d), %.1f ms (all, reader #%d)"
++            " | non-tail waits %llu | watchdogs %llu, rescues %u | bound %u%c",
++            all - drop_last, all, g_nfs_ref_skipped, g_nfs_ref_jumps, ovf, g_nfs_test_drops,
++            g_nfs_bk_max10, g_nfs_bk_max, g_nfs_waits10, g_nfs_wait_max10 / 1000.0, g_nfs_wait_max10_site,
++            g_nfs_wait_max / 1000.0, g_nfs_wait_max_site, g_nfs_nontail, g_nfs_watchdogs, g_nfs_rescues,
++            nfs_ref_qmax(), 10);
++    char line[1024]; int o = 0;
++    for (int k = 0; k < NFS_SITES && s_nfs_site[k] && o < (int)sizeof line - 120; k++)
++        o += snprintf(line + o, sizeof line - o, " | #%d %llu waits (10 s), %llu polls (10 s), longest %.1f ms, non-tail %llu of %llu",
++                      k, s_nfs_site_waits10[k], s_nfs_site_polls10[k], s_nfs_site_maxus[k] / 1000.0,
++                      s_nfs_site_nontail[k], s_nfs_site_waits[k]);
++    if (o) fprintf(stderr, "[REFPOLL] NFS readers%s%c", line, 10);
++    for (int k = 0; k < NFS_SITES; k++) { s_nfs_site_waits10[k] = 0; s_nfs_site_polls10[k] = 0; }
++    ovf_last = ovf; drop_last = all; (void)ovf_last;
++    g_nfs_bk_max10 = 0; g_nfs_waits10 = 0; g_nfs_wait_max10 = 0; g_nfs_wait_max10_site = -1;
++}
++
+ void cellGcm_ref_on_poll(void)
+ {
+     if (__builtin_expect(v243c_rfbound_on(), 0)) v243c_fence_note();   /* v243C RFBOUND */
++    /* NFS: which wait is this poll part of? (thread-local, no lock) */
++    const unsigned long long nus = ps3_qpc_us();
++#if defined(__GNUC__) || defined(__clang__)
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wframe-address"
++    /* 0 = vm_read32, 1 = the recompiled reader. vm_read32 is a real (non-leaf) function with a frame record
++     * (arm64 keeps frame pointers), so one level up is safe. */
++    void* const site = __builtin_return_address(1);
++#pragma clang diagnostic pop
++#else
++    void* const site = 0;
++#endif
++    if (!t_wlast || nus - t_wlast > 5000 || site != t_wsiteptr) {
++        nfs_wait_end();
++        t_w0 = nus; t_wpolls = 0; t_wsiteptr = site; t_wsite = nfs_site_index(site); t_wjump = 1; t_wslow = 0;
++        if (!s_nfs_test_at) {
++            const char* e = getenv("GCM_REF_TEST_DROP");
++            s_nfs_test_at = (e && atol(e) > 0) ? nus + (unsigned long long)atol(e) * 1000000ull : ~0ull;
++        }
++    }
++    t_wpolls++; t_wlast = nus;
++    if (t_wsite >= 0) s_nfs_site_polls10[t_wsite]++;
++    { const unsigned long long wd = nus - t_w0;
++      if (wd > g_nfs_wait_max10) { g_nfs_wait_max10 = wd; g_nfs_wait_max10_site = t_wsite; }
++      if (wd > g_nfs_wait_max) { g_nfs_wait_max = wd; g_nfs_wait_max_site = t_wsite; }
++      if (t_wsite >= 0 && wd > s_nfs_site_maxus[t_wsite]) s_nfs_site_maxus[t_wsite] = wd;
++      if (wd > 2000000ull && !t_wslow) {
++          t_wslow = 1; g_nfs_watchdogs++;
++          fprintf(stderr, "[REFPOLL] NFS WATCHDOG: fence wait over 2 s (%.0f ms, %u polls) at reader #%d: ref 0x%X, %u queued, %llu dropped so far%c",
++                  wd / 1000.0, t_wpolls, t_wsite, g_nfs_ref_cur, s_ref_qtail - s_ref_qhead,
++                  g_nfs_ref_skipped + g_nfs_ref_ovf + g_nfs_test_drops, 10);
++      } }
++    { const u32 cur = g_nfs_ref_cur;
++      if (!t_slast || nus - t_slast > 50000 || cur != t_sval || site != t_ssiteptr) {
++          if (t_sstuck)
++              fprintf(stderr, "[REFPOLL] NFS WATCHDOG: the stuck wait at reader #%d ended after %.0f ms (%s)%c",
++                      t_wsite, (t_slast - t_s0) / 1000.0, cur != t_sval ? "ref moved" : "the thread stopped polling", 10);
++          t_s0 = nus; t_spolls = 0; t_sval = cur; t_ssiteptr = site; t_sstuck = 0;
++      }
++      t_spolls++; t_slast = nus; }
+     /* Pace: leave each published value observable for >= ~200us of spins
+      * (equality-waiters at any poll rate see every value; still ~5000/s so
+      * loading's fence storms clear in seconds, not minutes). */
+     static LARGE_INTEGER s_freq;
+     static volatile LONGLONG s_last_pub;
+-    if (!TryAcquireSRWLockExclusive(&s_ref_pub_lock))
++    if (!TryAcquireSRWLockExclusive(&s_ref_pub_lock)) {
++        t_wdepth = s_ref_qtail - s_ref_qhead;
+         return;
++    }
++    if (t_wjump) { t_wjump = 0; nfs_ref_bound_jump(); }   /* NFS: first locked poll of a new wait */
++    if (__builtin_expect(s_nfs_test_at && nus >= s_nfs_test_at, 0) && !g_nfs_test_drops && t_wpolls >= 2 && s_ref_qtail - s_ref_qhead == 1
++        && vm_read32(GCM_CONTROL_GUEST_ADDR + 0) == s_fifo_getoff) {
++        /* GCM_REF_TEST_DROP=secs: once, while a thread waits and the FIFO walker is at put, drop the only queued
++         * fence (the newest), unpublished. An exact-compare waiter for it now hangs: this checks the watchdog
++         * and the rescue. */
++        g_nfs_test_drops++;
++        fprintf(stderr, "[REFPOLL] NFS TEST: dropped fence 0x%X (the only one queued) during a wait at reader #%d%c",
++                s_ref_q[s_ref_qhead % GCM_REF_QLEN], t_wsite, 10);
++        s_ref_qhead++;
++    }
+     if (!s_freq.QuadPart) QueryPerformanceFrequency(&s_freq);
+     LARGE_INTEGER now; QueryPerformanceCounter(&now);
+     /* v85: gap configurable (GCM_REF_GAP_US, default 200). inFamous' frame-begin fence wait
+@@ -1763,6 +1985,28 @@
+           for (int k = 0; k < 8; k++) s_dry_where[k] = 0; }
+         st_polls = st_queued = st_dry = st_depth = 0; st_t0 = now.QuadPart;
+     }
++    /* NFS: depth after this poll; stuck check and rescue; 10 s report */
++    t_wdepth = s_ref_qtail - s_ref_qhead;
++    if (!t_sstuck && nus - t_s0 > 2000000ull && t_spolls > (nus - t_s0) / 5000) {
++        t_sstuck = 1;
++        if (!t_wslow) g_nfs_watchdogs++;
++        fprintf(stderr, "[REFPOLL] NFS WATCHDOG: fence wait stuck over 2 s at reader #%d: ref 0x%X has not moved (%llu polls), %u queued, %llu dropped so far%c",
++                t_wsite, g_nfs_ref_cur, t_spolls, t_wdepth, g_nfs_ref_skipped + g_nfs_ref_ovf + g_nfs_test_drops, 10);
++    }
++    if (t_sstuck && g_nfs_rescues < 3 && nus - s_nfs_rescue_us > 2000000ull) {
++        const u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
++        const unsigned long long dropped = g_nfs_ref_skipped + g_nfs_ref_ovf + g_nfs_test_drops;
++        if (s_ref_qhead == s_ref_qtail && put == s_fifo_getoff && dropped) {
++            const u32 t = s_ref_qtail;
++            s_ref_qhead = t >= GCM_REF_QLEN ? t - GCM_REF_QLEN : 0;
++            s_nfs_qmax = GCM_REF_QLEN;
++            g_nfs_rescues++; s_nfs_rescue_us = nus;
++            fprintf(stderr, "[REFPOLL] NFS RESCUE #%u: reader #%d stuck %.0f ms on ref 0x%X, nothing queued, FIFO at put: "
++                    "replaying the last %u fences in order; backlog bound off%c",
++                    g_nfs_rescues, t_wsite, (nus - t_s0) / 1000.0, g_nfs_ref_cur, t - s_ref_qhead, 10);
++        }
++    }
++    nfs_ref_report(nus);
+     ReleaseSRWLockExclusive(&s_ref_pub_lock);
+     if (dry && s_gcm_kick_ev)
+         SetEvent(s_gcm_kick_ev);       /* dry: ask the present thread to walk */
+@@ -3116,6 +3360,7 @@
+ 
+     AcquireSRWLockExclusive(&s_ref_pub_lock);                           /* ref */
+     gcm_ref_publish_one();
++    nfs_ref_report(ps3_qpc_us());                                      /* NFS 10 s fence line */
+     ReleaseSRWLockExclusive(&s_ref_pub_lock);
+     if (__builtin_expect(v243c_rb, 0)) {   /* v243C RFBOUND */
+         LARGE_INTEGER q1; QueryPerformanceCounter(&q1);

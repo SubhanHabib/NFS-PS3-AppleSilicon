@@ -15,9 +15,15 @@ JOBS = {
 
 # Pinned ELF offsets of flat jobs found hot in native race profiles.
 CACHED_JOB_OFFSETS = {
-    "prostreet": {0xB6D180, 0xB77400},
-    "undercover": {0xBF9D00, 0xBFEA00, 0xC1E300},
+    # Build 13: also the next six by iPhone job CPU (job21, job27, job15, job13, job10, job7).
+    "prostreet": {0xB6D180, 0xB77400, 0xB51C00, 0xB76200, 0xB8BF00, 0xB8AD00, 0xB86700, 0xB81D00},
+    "undercover": {0xBF9D00, 0xBFEA00, 0xC1E300, *(SND_RC := {
+        # Build 15: the sound kernel's jobs and the "_job" glue (fixed, 0xD2BA00).
+        0xD2BA00, 0xC45700, 0xC47480, 0xC49080, 0xC49980, 0xC4B880, 0xC4ED00, 0xC4F700,
+        0xC50200, 0xC50F80, 0xC51E80, 0xC56A00, 0xC57B80, 0xC6A300, 0xC6BB00, 0xD24C00})},
 }
+# These twins go through nfs_snd_rc_select (apple/NativeSpu.c): default on (Build 15, exact check passed with apple/SpuOpaqueCompare.h), NFS_SND_RC=0 off.
+SND_RC_OFFSETS = {"undercover": SND_RC}
 
 
 def sized_jobs(elf, fixed_offset):
@@ -158,6 +164,106 @@ def overlay_candidates(offsets):
     return ends, indices
 
 
+def job_lookup_source(name, va, base, size, origin, entry_fn, rc_decl, bucket_ends, function_indices, hint=True):
+    """The host-side lookup appended to a lifted job (tools/job_lookup_hint.py rewrites built work trees).
+
+    The scan tries each function of the pc's bucket in address order (each try checks the job header
+    in local store) and takes the first match. Build 16 (hint=True): first try the load address of
+    the last match on this SPU (ctx->spu_id & 7), with the same checks; a hit skips the scan.
+    nfs_job_hint (apple/NativeSpu.c, NFS_JOB_HINT): 1 on (default), 0 off, 2 check (also scan, count differences).
+    hint=False gives the lookup before Build 16, word for word."""
+    # A fixed image may have an unaligned origin. Relocatable images load at multiples of 128.
+    load_residue = (origin or 0) % 128
+    base_check = f"if (load != {base}) continue;" if origin is not None else ""
+    tables = f"""    static const uint16_t bucket_ends[] = {{{", ".join(map(str, bucket_ends))}}};
+    static const uint16_t function_indices[] = {{{", ".join(map(str, function_indices))}}};
+"""
+    head = f"""
+#include "spu_interp.h"
+extern unsigned char *vm_base;
+"""
+    if not hint:
+        return head + f"""{rc_decl}spu_lifted_fn {name}_lookup(spu_context *ctx, uint32_t pc) {{
+{tables}    if (!vm_base || (pc & 3u) || pc >= SPU_LS_SIZE) return NULL;
+    const uint8_t *original = vm_base + 0x{va:x};
+    unsigned bucket = ((pc - {load_residue}u) & 127u) / 4;
+    for (unsigned i = bucket_ends[bucket]; i < bucket_ends[bucket + 1]; ++i) {{
+        const spu_func_entry *entry = &spu_function_table[function_indices[i]];
+        uint32_t off = entry->addr - 0x{base:x};
+        if (off > pc) break;
+        uint32_t load = pc - off;
+        {base_check}
+        if (load + 0x{size:x} > SPU_LS_SIZE) continue;
+        uint32_t end = entry[1].func ? entry[1].addr - 0x{base:x} : 0x{size:x};
+        if (end <= off || end > 0x{size:x}) continue;
+        if (memcmp(ctx->ls + load + 0x10, original + 0x10, 0x10) ||
+            memcmp(ctx->ls + pc, original + off, end - off)) continue;
+        if (memcmp(ctx->ls + load + 0x20, original + 0x20, 128)) continue;
+        g_spu_frag_delta = load - 0x{base:x};
+        return {entry_fn};
+    }}
+    return NULL;
+}}
+"""
+    return head + f"""extern int nfs_job_hint;
+extern void nfs_job_hint_check(const char *, uint32_t, spu_lifted_fn, uint32_t, spu_lifted_fn, uint32_t);
+{rc_decl}spu_lifted_fn {name}_lookup(spu_context *ctx, uint32_t pc) {{
+{tables}    static uint32_t last_load[8];   /* Build 16: the last match's load address + 1, per SPU (spu_id & 7) */
+    if (!vm_base || (pc & 3u) || pc >= SPU_LS_SIZE) return NULL;
+    const uint8_t *original = vm_base + 0x{va:x};
+    unsigned bucket = ((pc - {load_residue}u) & 127u) / 4;
+    uint32_t *hint = &last_load[ctx->spu_id & 7u];
+    const int mode = nfs_job_hint;
+    spu_lifted_fn hit = NULL;   /* the hint's function (entry->func) */
+    uint32_t hit_delta = 0;
+    const uint32_t h = mode ? __atomic_load_n(hint, __ATOMIC_RELAXED) : 0u;
+    if (h && pc >= h - 1u) {{
+        const uint32_t load = h - 1u, want = pc - load + 0x{base:x};
+        unsigned lo = bucket_ends[bucket], hi = bucket_ends[bucket + 1];
+        while (lo < hi) {{
+            const unsigned mid = (lo + hi) / 2;
+            if (spu_function_table[function_indices[mid]].addr < want) lo = mid + 1; else hi = mid;
+        }}
+        if (lo < bucket_ends[bucket + 1] && spu_function_table[function_indices[lo]].addr == want) {{
+            const spu_func_entry *entry = &spu_function_table[function_indices[lo]];
+            const uint32_t off = want - 0x{base:x};
+            const uint32_t end = entry[1].func ? entry[1].addr - 0x{base:x} : 0x{size:x};
+            if (load + 0x{size:x} <= SPU_LS_SIZE && end > off && end <= 0x{size:x} &&
+                !memcmp(ctx->ls + load + 0x10, original + 0x10, 0x10) &&
+                !memcmp(ctx->ls + pc, original + off, end - off) &&
+                !memcmp(ctx->ls + load + 0x20, original + 0x20, 128)) {{
+                if (mode == 1) {{
+                    g_spu_frag_delta = load - 0x{base:x};
+                    return {entry_fn};
+                }}
+                hit = entry->func;
+                hit_delta = load - 0x{base:x};
+            }}
+        }}
+    }}
+    for (unsigned i = bucket_ends[bucket]; i < bucket_ends[bucket + 1]; ++i) {{
+        const spu_func_entry *entry = &spu_function_table[function_indices[i]];
+        uint32_t off = entry->addr - 0x{base:x};
+        if (off > pc) break;
+        uint32_t load = pc - off;
+        {base_check}
+        if (load + 0x{size:x} > SPU_LS_SIZE) continue;
+        uint32_t end = entry[1].func ? entry[1].addr - 0x{base:x} : 0x{size:x};
+        if (end <= off || end > 0x{size:x}) continue;
+        if (memcmp(ctx->ls + load + 0x10, original + 0x10, 0x10) ||
+            memcmp(ctx->ls + pc, original + off, end - off)) continue;
+        if (memcmp(ctx->ls + load + 0x20, original + 0x20, 128)) continue;
+        if (mode) __atomic_store_n(hint, load + 1u, __ATOMIC_RELAXED);
+        if (mode == 2) nfs_job_hint_check("{name}", pc, hit, hit_delta, entry->func, load - 0x{base:x});
+        g_spu_frag_delta = load - 0x{base:x};
+        return {entry_fn};
+    }}
+    if (mode == 2 && hit) nfs_job_hint_check("{name}", pc, hit, hit_delta, NULL, 0);
+    return NULL;
+}}
+"""
+
+
 def cache_flat_jobs(work, sdk, sources):
     """Transform the lifted job bodies before their host-side lookup is appended."""
     from build_spu_workloads import debase_includes
@@ -224,39 +330,11 @@ def lift_job_manager(work, sdk, slug):
         selected = offset in CACHED_JOB_OFFSETS.get(slug, ())
         if selected:
             cached_sources[name] = src
-        entry_fn = "spu_rc_select(entry->func)" if selected else "entry->func"
-        rc_decl = "extern spu_lifted_fn spu_rc_select(spu_lifted_fn);\n" if selected else ""
+        sel = "nfs_snd_rc_select" if offset in SND_RC_OFFSETS.get(slug, ()) else "spu_rc_select"
+        entry_fn = f"{sel}(entry->func)" if selected else "entry->func"
+        rc_decl = f"extern spu_lifted_fn {sel}(spu_lifted_fn);\n" if selected else ""
         bucket_ends, function_indices = overlay_candidates([fn.start_addr - base for fn in lifter.functions])
-        # A fixed image may have an unaligned origin. Relocatable images load at multiples of 128.
-        load_residue = (origin or 0) % 128
-        base_check = f"if (load != {base}) continue;" if origin is not None else ""
-        src += f"""
-#include "spu_interp.h"
-extern unsigned char *vm_base;
-{rc_decl}spu_lifted_fn {name}_lookup(spu_context *ctx, uint32_t pc) {{
-    static const uint16_t bucket_ends[] = {{{", ".join(map(str, bucket_ends))}}};
-    static const uint16_t function_indices[] = {{{", ".join(map(str, function_indices))}}};
-    if (!vm_base || (pc & 3u) || pc >= SPU_LS_SIZE) return NULL;
-    const uint8_t *original = vm_base + 0x{va:x};
-    unsigned bucket = ((pc - {load_residue}u) & 127u) / 4;
-    for (unsigned i = bucket_ends[bucket]; i < bucket_ends[bucket + 1]; ++i) {{
-        const spu_func_entry *entry = &spu_function_table[function_indices[i]];
-        uint32_t off = entry->addr - 0x{base:x};
-        if (off > pc) break;
-        uint32_t load = pc - off;
-        {base_check}
-        if (load + 0x{size:x} > SPU_LS_SIZE) continue;
-        uint32_t end = entry[1].func ? entry[1].addr - 0x{base:x} : 0x{size:x};
-        if (end <= off || end > 0x{size:x}) continue;
-        if (memcmp(ctx->ls + load + 0x10, original + 0x10, 0x10) ||
-            memcmp(ctx->ls + pc, original + off, end - off)) continue;
-        if (memcmp(ctx->ls + load + 0x20, original + 0x20, 128)) continue;
-        g_spu_frag_delta = load - 0x{base:x};
-        return {entry_fn};
-    }}
-    return NULL;
-}}
-"""
+        src += job_lookup_source(name, va, base, size, origin, entry_fn, rc_decl, bucket_ends, function_indices)
         (dest/"spu_recomp.c").write_text(src)
         for path in (dest/"spu_recomp.c",dest/"spu_recomp.h"):
             debase_includes(str(path))

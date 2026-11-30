@@ -13,6 +13,11 @@ void spu_coh_notify_write(uint32_t a) { (void)a; }
 void spu_lockline_lock(void) {}
 void spu_lockline_unlock(void) {}
 
+/* One fake notify queue (id 1) whose waiting-event count the test sets. */
+static int queued_events = -1;
+uint32_t sys_event_find_queue_by_key(uint64_t key) { return key ? 1 : 0; }
+int sys_event_queue_count_by_id(uint32_t id) { return id == 1 ? queued_events : -1; }
+
 enum { channels = 2, slots = 8, block_floats = channels * CELL_AUDIO_BLOCK_SAMPLES };
 static float ring[2][slots][block_floats];
 
@@ -79,6 +84,51 @@ static void check_device_queue(void)
     s_sdl_audio_dev = NULL;
 }
 
+static void check_device_start(void)
+{
+    assert(SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy"));
+    assert(audio_backend_init() == 0);
+    assert(SDL_AudioStreamDevicePaused(s_sdl_audio_dev));
+    float block[block_floats] = {0};
+    for (unsigned queued = 0; queued < s_device_target_frames; queued += CELL_AUDIO_BLOCK_SAMPLES) {
+        assert(SDL_AudioStreamDevicePaused(s_sdl_audio_dev));
+        audio_backend_submit(block, CELL_AUDIO_BLOCK_SAMPLES);
+    }
+    assert(!SDL_AudioStreamDevicePaused(s_sdl_audio_dev));
+    audio_backend_shutdown();
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+}
+
+/* The guest sees the read index of the event it is handling, not the live one. */
+static void check_synced_index(void)
+{
+    s_audio_initialized = 1;
+    s_notify_queues[0].in_use = 1;
+    s_notify_queues[0].key = 0x52;
+    s_ports[1].in_use = s_ports[1].running = 0;
+    start_port(0);
+    s_ports[0].read_index = 16;
+    assert(audio_lag_blocks() == 4);
+    queued_events = 2;                 /* two events wait, the mixer pushes a third */
+    audio_mix_one_block();
+    assert(s_ports[0].read_index == 17);
+    assert(vm_read64(8) == (17 - 3) % slots);
+    queued_events = 1;                 /* the game took one */
+    cellAudio_notify_received(0x52);
+    assert(vm_read64(8) == (17 - 1) % slots);
+    queued_events = 0;
+    cellAudio_notify_received(0x52);
+    assert(vm_read64(8) == 17 % slots);
+    assert(audio_cons_block(&s_ports[0], slots) == (17 - 4) % slots);
+    queued_events = 9;                 /* never further behind than lag + 1 */
+    cellAudio_notify_received(0x52);
+    assert(vm_read64(8) == (17 - 5) % slots);
+    cellAudio_notify_received(0x99);   /* other queues leave it alone */
+    assert(vm_read64(8) == (17 - 5) % slots);
+    s_ports[0].running = 0;
+    s_notify_queues[0].in_use = 0;
+}
+
 int main(void)
 {
     vm_base = calloc(32, 1);
@@ -108,6 +158,8 @@ int main(void)
     assert(!audio_mix_one_block());
     check_playback_queue();
     check_device_queue();
+    check_device_start();
+    check_synced_index();
     free(vm_base);
     mutex_destroy(&s_audio_mutex);
     return 0;

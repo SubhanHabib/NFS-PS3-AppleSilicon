@@ -18,6 +18,8 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format, N
     unsigned _slot;
 }
 
+- (id<MTLBuffer>)cutFlag { return _cut; }
+
 - (instancetype)initWithDevice:(id<MTLDevice>)device library:(id<MTLLibrary>)library
                          color:(id<MTLTexture>)color width:(NSUInteger)width height:(NSUInteger)height
 {

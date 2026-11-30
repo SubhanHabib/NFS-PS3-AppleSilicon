@@ -1,0 +1,118 @@
+--- rsx_metal_backend.m
++++ rsx_metal_backend.m
+@@ -358,6 +358,25 @@
+ static int create_depth(void);
+ static void eng_enc_drain(void);
+ 
++#if !TARGET_OS_IPHONE
++/* NFS_MAC_DRAWABLE=WxH (test only, macOS): the window's drawable is this size
++ * instead of the game surface's, so the Mac present goes the way a phone's or
++ * a tablet's does (letterbox, MetalFX spatial or temporal, linear). The window
++ * stays game-sized and shows the drawable scaled. Unset: unchanged. */
++static CGSize eng_mac_drawable(u32 w, u32 h)
++{
++    static int inited;
++    static unsigned fw, fh;
++    if (!inited) {
++        inited = 1;
++        const char* e = getenv("NFS_MAC_DRAWABLE");
++        if (!e || sscanf(e, "%ux%u", &fw, &fh) != 2 || !fw || !fh || fw > 8192 || fh > 8192) fw = fh = 0;
++        else fprintf(stderr, "[rsx metal] test drawable %ux%u (NFS_MAC_DRAWABLE)\n", fw, fh);
++    }
++    return (fw && fh) ? CGSizeMake((CGFloat)fw, (CGFloat)fh) : CGSizeMake((CGFloat)w, (CGFloat)h);
++}
++#endif
++
+ /* Is this raw RSX offset one of the buffers cellGcmSetDisplayBuffer
+  * registered? The D3D12 backend takes the same private hook to tell a draw
+  * aimed at the scanout from one aimed at an offscreen surface. */
+@@ -383,7 +402,7 @@
+      * The encoder thread (ENC_THREAD) may be asking the layer for a drawable:
+      * let it finish first. */
+     eng_enc_drain();
+-    if (s_layer) s_layer.drawableSize = CGSizeMake((CGFloat)w, (CGFloat)h);
++    if (s_layer) s_layer.drawableSize = eng_mac_drawable(w, h);
+ #endif
+     if (s_depth && create_depth() != 0)
+         fprintf(stderr, "[RSX metal] depth/stencil resize to %ux%u failed; "
+@@ -504,7 +523,7 @@
+     s_layer.device          = s_dev;
+     s_layer.pixelFormat     = MTLPixelFormatBGRA8Unorm;
+     s_layer.framebufferOnly = YES;
+-    s_layer.drawableSize    = CGSizeMake((CGFloat)s_width, (CGFloat)s_height);
++    s_layer.drawableSize    = eng_mac_drawable(s_width, s_height);
+     /* PS3RECOMP_METAL_DISPLAY_SYNC=0: present without waiting for the
+      * display's refresh (frame rate above the refresh rate; may tear in
+      * full screen). Default: synced, as CAMetalLayer comes. */
+@@ -2562,6 +2581,8 @@
+ static u64 s_last_temporal_ns;
+ static u32 s_scene_score, s_temporal_frames, s_spatial_frames, s_linear_frames, s_temporal_resets;
+ static int s_temporal_on, s_scene_reversed, s_previous_reversed, s_temporal_stats, s_jitter_phase;
++static const char *s_present_mode = "linear";   /* this present's path, for the PRESENT_SHOT log */
++static int s_present_reset;
+ 
+ static int eng_temporal_load(void)
+ {
+@@ -4657,6 +4678,7 @@
+                  s_previous_reversed != s_scene_reversed;
+     if (![s_temporal encode:cb color:src depth:s_scene_depth jitter:s_jitter reversed:s_scene_reversed reset:reset])
+         return nil;
++    s_present_reset = reset;
+     s_last_temporal_ns = now;
+     if (reset) ++s_temporal_resets;
+     s_previous_reversed = s_scene_reversed;
+@@ -4785,6 +4807,8 @@
+         }
+         s_present_image = up;
+         s_scanout_w = src.width; s_scanout_h = src.height;
++        s_present_mode = mode;
++        if (!up || up != s_temporal.output) s_present_reset = 0;
+     }
+     // A diagnostic screenshot samples this frame's output. Encoding the scaler
+     // a second time would advance history twice and give the player a different frame.
+@@ -4870,7 +4894,11 @@
+ #endif
+             snprintf(dir, sizeof dir, "%s", (d && *d) ? d : ".");
+         next_ns = eng_now_ns() + (u64)(every * 1e9);
+-        fprintf(stderr, "[present shot] every %.0f s, up to %d, into %s\n", every, max_n, dir);
++        /* PRESENT_SHOT_START=<s>: the first shot after s seconds (then every
++         * PRESENT_SHOT seconds). PRESENT_SHOT=0.001 takes each presented frame. */
++        const char* st = getenv("PRESENT_SHOT_START");
++        if (st && atof(st) > 0.0) next_ns = eng_now_ns() + (u64)(atof(st) * 1e9);
++        fprintf(stderr, "[present shot] every %.3f s, up to %d, into %s\n", every, max_n, dir);
+     }
+     if (!src || n >= max_n) return;
+     const u64 now = eng_now_ns();
+@@ -4897,8 +4925,32 @@
+     char path[1100];
+     snprintf(path, sizeof path, "%s/p%03d.bmp", dir, ++n);
+     NSString* ps = [NSString stringWithUTF8String:path];
++    const int shot_n = n;
++#if PS3RECOMP_HAVE_METALFX
++    const char* shot_mode = s_present_mode;
++    const int shot_reset = s_present_reset;
++    const unsigned shot_phase = (unsigned)s_jitter_phase;
++    id<MTLBuffer> cutb = nil;
++    if (s_temporal && s_present_image && s_present_image == s_temporal.output && s_temporal.cutFlag) {
++        cutb = [s_dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
++        id<MTLBlitCommandEncoder> cbl = cutb ? [cb blitCommandEncoder] : nil;
++        if (cbl) {
++            [cbl copyFromBuffer:s_temporal.cutFlag sourceOffset:0 toBuffer:cutb destinationOffset:0 size:4];
++            [cbl endEncoding];
++        }
++    }
++#else
++    const char* shot_mode = "linear";
++    const int shot_reset = 0;
++    const unsigned shot_phase = 0;
++    id<MTLBuffer> cutb = nil;
++#endif
++    const u64 shot_ns = now;
+     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+         (void)c;
++        fprintf(stderr, "[present shot] p%03d t=%.4f mode=%s reset=%d cut=%d jitter_phase=%u\n", shot_n,
++                (double)shot_ns * 1e-9, shot_mode, shot_reset,
++                cutb ? (int)*(const uint32_t*)[cutb contents] : -1, shot_phase);
+         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+             eng_write_bmp([ps UTF8String], (const u8*)[buf contents], w, h, rgba);
+         });

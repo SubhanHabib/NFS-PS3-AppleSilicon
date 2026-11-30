@@ -63,8 +63,8 @@ def build(args):
     extra = ";".join(str(path.resolve()) for path in args.also)
     run("cmake", "-S", ROOT, "-B", build_dir, "-G", "Ninja", *flags, *shader_flags,
         "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_OSX_ARCHITECTURES=arm64", f"-DCMAKE_OSX_SYSROOT={sysroot}",
-        "-DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH", f"-DCMAKE_PREFIX_PATH={prefix}", "-DCMAKE_C_FLAGS_RELEASE=-O1",
-        "-DCMAKE_CXX_FLAGS_RELEASE=-O1", f"-DINFAMOUS_FORK={args.fork.resolve()}", f"-DPRIVATE_BUILD={work}", f"-DOTHER_BUILDS={extra}", f"-DNFS_VIDEO_PREFIX={video_prefix}")
+        "-DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH", f"-DCMAKE_PREFIX_PATH={prefix}", "-DCMAKE_C_FLAGS_RELEASE=-O2 -DNDEBUG",
+        "-DCMAKE_CXX_FLAGS_RELEASE=-O2 -DNDEBUG", f"-DINFAMOUS_FORK={args.fork.resolve()}", f"-DPRIVATE_BUILD={work}", f"-DOTHER_BUILDS={extra}", f"-DNFS_VIDEO_PREFIX={video_prefix}")
     run("cmake", "--build", build_dir, "--target", "MyGameRecomp", "--parallel", str(args.jobs))
     bundle = build_dir / "app/NFSPS3.app"
     if sdk == "iphoneos":

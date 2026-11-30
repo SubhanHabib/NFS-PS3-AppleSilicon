@@ -1,0 +1,36 @@
+--- a/runtime/syscalls/lv2_register.c
++++ b/runtime/syscalls/lv2_register.c
+@@ -713,6 +713,33 @@
+     spu_thread_t* t = (spu_thread_t*)arg;
+ #if defined(__APPLE__)
+     { char nm[32]; snprintf(nm, sizeof nm, "spu thread %u", (unsigned)t->tid); pthread_setname_np(nm); }   /* Instruments, IOS_CPU_LOG_SECS */
++    /* NFS_SPU_QOS=ut|df|in|ui: scheduling class of the SPU worker threads.
++     * Unset, they inherit it from the PPU thread that started them. ut sends
++     * them to the efficiency cores so the PPU threads keep the fast cores.
++     * NFS_SPU_QOS_GROUPS=<hex group>,... limits it to those groups. */
++    { const char* e = getenv("NFS_SPU_QOS");
++      if (e && e[0] && e[1]) {
++          const char* only = getenv("NFS_SPU_QOS_GROUPS");
++          int pick = 1;
++          if (only && *only) {
++              pick = 0;
++              for (const char* p = only; *p; ) {
++                  char* end; unsigned long g = strtoul(p, &end, 16);
++                  if (end == p) break;
++                  if (g == t->group_id) pick = 1;
++                  p = *end ? end + 1 : end;
++              }
++          }
++          qos_class_t q = QOS_CLASS_UNSPECIFIED;
++          if (e[0] == 'u' && e[1] == 't') q = QOS_CLASS_UTILITY;
++          else if (e[0] == 'd' && e[1] == 'f') q = QOS_CLASS_DEFAULT;
++          else if (e[0] == 'i' && e[1] == 'n') q = QOS_CLASS_USER_INITIATED;
++          else if (e[0] == 'u' && e[1] == 'i') q = QOS_CLASS_USER_INTERACTIVE;
++          if (pick && q != QOS_CLASS_UNSPECIFIED) {
++              const int rc = pthread_set_qos_class_self_np(q, 0);
++              fprintf(stderr, "[spu-qos] spu thread %u group 0x%X: %s (%d)\n", (unsigned)t->tid, (unsigned)t->group_id, e, rc);
++          }
++      } }
+ #endif
+     spu_lifted_thread_result r;
+     spu_lifted_thread_run(t->sctx, &r);

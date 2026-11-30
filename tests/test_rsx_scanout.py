@@ -28,3 +28,16 @@ class ScanoutTests(unittest.TestCase):
             subprocess.run(["cc", "-std=c17", "-Wall", "-Wextra", "-I", ROOT / "apple",
                             "-I", stage, ROOT / "tests/rsx_scanout.c", "-o", exe], check=True)
             subprocess.run([exe], check=True)
+
+    def test_registered_scanout_never_substitutes_scratch_or_another_buffer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            prepare(Path(os.environ["PS3RECOMP_DIR"]), stage)
+            engine = (stage / "rsx_draw_engine.c").read_text()
+            start = engine.index("static u32 eng_present_surface(u32 buffer_id)")
+            end = engine.index("static void sink_flip(", start)
+            (stage / "present_surface.inc").write_text(engine[start:end])
+            exe = stage / "test-present-surface"
+            subprocess.run(["cc", "-std=c17", "-Wall", "-Wextra", "-I", stage,
+                            ROOT / "tests/rsx_present_surface.c", "-o", exe], check=True)
+            subprocess.run([exe], check=True)

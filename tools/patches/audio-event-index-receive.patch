@@ -1,0 +1,28 @@
+--- a/runtime/syscalls/sys_event.c
++++ b/runtime/syscalls/sys_event.c
+@@ -616,6 +616,10 @@
+                     n, max_gap / 1e6, slow, very_slow, max_backlog);
+             window = now; n = slow = very_slow = max_backlog = 0; max_gap = 0;
+         }
++    }
++    if (audio_receiver && evt.source && !evt.data1 && !evt.data2 && !evt.data3) {
++        extern void cellAudio_notify_received(uint64_t key);
++        cellAudio_notify_received(evt.source);
+     }
+ #endif
+     /* lv2 sys_event_queue_receive returns the event in REGISTERS r4..r7
+@@ -1015,6 +1019,14 @@
+ /* Public helper: resolve an event queue by its ipc_key (as registered at
+  * sys_event_queue_create). Returns the queue_id (1-based) or 0 if none. Used by
+  * cellAudio to route the audio-period notify event to the game's queue. */
++/* Events waiting in a queue, or -1 if it is unknown or inactive. */
++int sys_event_queue_count_by_id(uint32_t queue_id)
++{
++    if (queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX) return -1;
++    sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
++    return q->active ? (int)LV2_PEEK(q->count) : -1;
++}
++
+ uint32_t sys_event_find_queue_by_key(uint64_t key)
+ {
+     if (key == 0) return 0;

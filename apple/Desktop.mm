@@ -1,47 +1,59 @@
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "GameHost.h"
+#import "RecompLauncher.h"
 
 @interface Desktop : NSObject <NSApplicationDelegate>
 @property(nonatomic,strong) NSWindow *window;
-@property(nonatomic,strong) NSTextField *status;
-@property(nonatomic,strong) NSButton *button;
+@property(nonatomic,strong) NSViewController *launcher;
+@property(nonatomic,copy) NSString *message;
+@property(nonatomic,strong) NSNumber *fraction;
+@property(nonatomic,copy) NSArray *entries;
+@property(nonatomic) BOOL busy;
 @property(nonatomic) const Game *selected;
+@property(nonatomic,strong) id<NSObject> playing;
 @end
 @implementation Desktop
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
-    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,520,250) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,800,540) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
     self.window.title = @"NFS PS3 Recomps";
-    self.status = [NSTextField wrappingLabelWithString:@"Choose your PS3 disc image or game folder."];
-    self.status.frame = NSMakeRect(24,165,472,62);
-    self.button = [NSButton buttonWithTitle:@"Choose ISO or game folder" target:self action:@selector(selectOrPlay)];
-    self.button.frame = NSMakeRect(24,35,235,35);
-    [self.window.contentView addSubview:self.status]; [self.window.contentView addSubview:self.button];
-    for (unsigned i=0; i<gameCount; ++i) {
-        if (!installedGame(@(games[i].id))) continue;
-        NSButton *play = [NSButton buttonWithTitle:@(games[i].title) target:self action:@selector(playInstalled:)];
-        play.tag = i; play.frame = NSMakeRect(24+i*145,95,138,32);
-        [self.window.contentView addSubview:play];
-    }
+    [self reloadEntries]; [self refreshLauncher];
     [self.window center]; [self.window makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
+    // Automated tests start one installed title directly.
+    NSString *title = NSProcessInfo.processInfo.environment[@"NFS_PLAY_TITLE"];
+    if (title.length && (self.selected = installedGame(title))) [self launch];
 }
-- (void)playInstalled:(NSButton *)button {
-    self.selected = &games[button.tag]; [self launch];
+- (void)reloadEntries {
+    NSMutableArray *rows=[NSMutableArray array];
+    for (unsigned i=0;i<gameCount;i++) if (installedGame(@(games[i].id))) {
+        [rows addObject:@{@"id":@(games[i].id), @"title":[@"Play " stringByAppendingString:@(games[i].title)], @"play":@"1"}];
+    }
+    [rows addObject:@{@"id":@"import", @"title":@"Choose ISO or game folder", @"icon":@"folder.badge.plus"}];
+    self.entries=rows;
+}
+- (void)refreshLauncher {
+    NSDictionary *model=@{@"items":self.entries, @"message":self.message ?: @"", @"busy":@(self.busy), @"progress":self.fraction ?: NSNull.null};
+    __weak Desktop *host=self;
+    void (^action)(NSString *)=^(NSString *key) {
+        if (host.busy) return;
+        if ([key isEqual:@"import"]) { [host selectOrPlay]; return; }
+        host.selected=installedGame(key);
+        if (host.selected) [host launch];
+    };
+    if (self.launcher) { RGPUpdateLauncher((__bridge void *)self.launcher,model,action); return; }
+    self.launcher=(__bridge_transfer NSViewController *)RGPCreateLauncher(model,action);
+    self.window.contentViewController=self.launcher;
 }
 - (void)selectOrPlay {
     NSOpenPanel *panel = [NSOpenPanel openPanel]; panel.canChooseDirectories = YES;
     panel.allowedContentTypes = @[[UTType typeWithFilenameExtension:@"iso"], UTTypeFolder];
     if ([panel runModal] == NSModalResponseOK) [self loadDisc:panel.URL key:nil];
 }
-- (void)enableLibrary:(BOOL)enabled {
-    for (NSView *view in self.window.contentView.subviews)
-        if ([view isKindOfClass:NSButton.class]) [(NSButton *)view setEnabled:enabled];
-}
 - (void)loadDisc:(NSURL *)disc key:(NSURL *)key {
-    [self enableLibrary:NO];
-    importDisc(disc,key,^(double n, NSString *name){ self.status.stringValue = [NSString stringWithFormat:@"Importing %.0f%% · %@",n*100,name]; },
+    self.busy=YES; [self refreshLauncher];
+    importDisc(disc,key,^(double n, NSString *name){ self.message = name; self.fraction=@(n); [self refreshLauncher]; },
         ^(di_status result, NSString *message, const Game *game){
-            self.status.stringValue = message; [self enableLibrary:YES];
+            self.message=message; self.fraction=nil; self.busy=NO; [self reloadEntries]; [self refreshLauncher];
             if (result == DI_OK) { self.selected = game; [self launch]; }
             if (result == DI_ERR_NEED_KEY || result == DI_ERR_BAD_KEY) {
                 NSOpenPanel *panel = [NSOpenPanel openPanel]; panel.message = message;
@@ -50,9 +62,13 @@
         });
 }
 - (void)launch {
-    self.button.enabled = NO; self.status.stringValue = [NSString stringWithFormat:@"Running %s",self.selected->title];
-    [self enableLibrary:NO];
-    startGame(self.selected, ^(NSString *reason){ self.status.stringValue = reason; });
+    self.message = [NSString stringWithFormat:@"Running %s",self.selected->title];
+    self.busy=YES; [self refreshLauncher];
+    // Without this, macOS can move a game whose window is covered or whose display
+    // sleeps onto the efficiency cores only (App Nap), and play slows down.
+    self.playing = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
+                                                                 reason:@"Playing a game"];
+    startGame(self.selected, ^(NSString *reason){ self.message = reason; [self refreshLauncher]; });
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 @end

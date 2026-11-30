@@ -1,0 +1,116 @@
+--- rsx_draw_engine.c
++++ rsx_draw_engine.c
+@@ -1435,6 +1435,73 @@
+     "  if (m & 2) c.rgb = (c.rgb <= 0.04045) ? c.rgb / 12.92 : pow(max((c.rgb + 0.055) / 1.055, 0.0), 2.4);\n"
+     "  if (m & 1) c.rgb = c.rgb * 2.0 - 1.0;\n"
+     "  return c;\n}\n";
++
++/* NFS: FP_GAMMA (default 1; 0 = off). SET_SHADER_PACKER (0x1FEC), set by
++ * cellGcmSetFragmentProgramGammaEnable, is the RSX sRGB write: the colour a
++ * fragment program returns is encoded linear -> sRGB on its way into an
++ * 8-bit target. On this GPU generation the encode comes before the blend, so
++ * an encode at the end of the program gives the same result. Undercover reads
++ * its textures through the gamma bits (TEX_XF decodes them to linear) and
++ * relies on this write to encode the lit result back. Without it the picture
++ * was shown linear: too dark, with solid black shadows. */
++static int eng_fp_gamma_on(void)
++{
++    static int v = -1;
++    if (v < 0) {
++        v = eng_env_flag("FP_GAMMA", 1);
++        fprintf(stderr, "[rsx engine] fragment gamma write (SHADER_PACKER sRGB) %s (FP_GAMMA)\n",
++                v ? "ON" : "off");
++    }
++    return v;
++}
++
++static const char s_eng_srgb_out_fn[] =
++    "float3 rsx_srgb_out(float3 c) {\n"
++    "  c = saturate(c);\n"
++    "  return (c <= 0.0031308) ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;\n}\n";
++
++/* Encode the colour outputs of the program's final return. Returns how many
++ * outputs it encoded, or -1 when the program would not fit or has no final
++ * return in the decompiler's form. */
++static int eng_fp_gamma_rewrite(char* hlsl, size_t cap)
++{
++    char* marker = NULL;
++    for (char* p = strstr(hlsl, "    return "); p; p = strstr(p + 1, "    return "))
++        marker = p;
++    if (!marker) return -1;
++    char* expr = marker + strlen("    return ");
++    char* term = strstr(expr, ";\n}\n");
++    if (!term || term == expr || (size_t)(term - expr) >= 96) return -1;
++    char e[96];
++    memcpy(e, expr, (size_t)(term - expr));
++    e[term - expr] = '\0';
++    const int mrt = strstr(hlsl, "struct PSOutput") != NULL;
++    char tail[1024];
++    int n = snprintf(tail, sizeof tail, "    %s _rsx_g = %s;\n", mrt ? "PSOutput" : "float4", e);
++    int outs = 0;
++    if (mrt) {
++        for (u32 t = 0; t < 4; t++) {
++            char member[40];
++            snprintf(member, sizeof member, "float4 t%u : SV_TARGET%u;", t, t);
++            if (!strstr(hlsl, member)) continue;
++            n += snprintf(tail + n, sizeof tail - (size_t)n,
++                          "    _rsx_g.t%u.rgb = rsx_srgb_out(_rsx_g.t%u.rgb);\n", t, t);
++            outs++;
++        }
++    } else {
++        n += snprintf(tail + n, sizeof tail - (size_t)n, "    _rsx_g.rgb = rsx_srgb_out(_rsx_g.rgb);\n");
++        outs = 1;
++    }
++    n += snprintf(tail + n, sizeof tail - (size_t)n, "    return _rsx_g;\n}\n");
++    if (n <= 0 || (size_t)n >= sizeof tail || !outs) return -1;
++    const size_t fl = sizeof(s_eng_srgb_out_fn) - 1;
++    if ((size_t)(marker - hlsl) + (size_t)n + 1 + fl > cap) return -1;
++    memcpy(marker, tail, (size_t)n + 1);
++    const size_t used = strlen(hlsl);
++    memmove(hlsl + fl, hlsl, used + 1);
++    memcpy(hlsl, s_eng_srgb_out_fn, fl);
++    return outs;
++}
+ 
+ /* Every Sample / SampleBias / SampleLevel of a unit with a mode becomes
+  * rsx_txf(<sample>, mode). Returns how many it wrapped, or -1 when the
+@@ -2608,6 +2675,13 @@
+     }
+ 
+     const u32 dbt = (!fixed && g.dbt) ? 1u : 0u;
++    /* NFS FP_GAMMA: the sRGB write applies to 8-bit colour targets only, and
++     * only to a program that exports 16-bit registers: the RSX cannot encode
++     * from 32-bit exports (SHADER_CONTROL 0x40), as RPCS3 also models it.
++     * Undercover leaves the packer on for its post and exposure passes, which
++     * export 32-bit values; encoding those too turned the picture white. */
++    const u32 gam = (!fixed && rt_fmt == RSX_BE_FMT_R8G8B8A8 && !(fp_ctrl & 0x40u) &&
++                     rsx_dsp_reg(&g.rsx, 0x1FECu) != 0 && eng_fp_gamma_on()) ? 1u : 0u;
+ 
+     /* Every reader stops at count, so only count is reset (the block is
+      * 32 KB, and clearing it twice a draw was ~6% of this thread). */
+@@ -2657,7 +2731,7 @@
+             key = h;
+         }
+         if (!key) return 0;
+-        kw[0] = fp_ctrl & 0x40u;
++        kw[0] = (fp_ctrl & 0x40u) | (gam << 8);
+         kw[1] = texture_types;
+         kw[2] = vtex_mask;
+         kw[3] = shkey;
+@@ -2713,6 +2787,16 @@
+             if (logs < 12 || nx < 0) {
+                 logs++;
+                 fprintf(stderr, "[rsx engine] TEX_XF: %d sample(s) wrapped (unit modes 0x%04X)\n", nx, texk);
++            }
++        }
++        if (fi > 0 && gam) {
++            const int ng = eng_fp_gamma_rewrite(s_ps_hlsl, sizeof s_ps_hlsl);
++            if (ng < 0) fi = -1;
++            static u32 logs = 0;
++            if (logs < 6 || ng < 0) {
++                logs++;
++                fprintf(stderr, "[rsx engine] FP_GAMMA: sRGB write on %d output(s) (packer 0x%X)\n",
++                        ng, rsx_dsp_reg(&g.rsx, 0x1FECu));
+             }
+         }
+ #if defined(__APPLE__)

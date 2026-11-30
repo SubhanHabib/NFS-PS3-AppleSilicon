@@ -23,27 +23,71 @@ extern uint64_t nfs_selected_count;
 #define function_table nfs_selected_table
 #define function_table_count nfs_selected_count
 """)
+    # AUDIO_WAIT=1 (sys_event.c): time every lv2 call the audio receiver makes.
+    anchor = 'extern "C" void lv2_syscall(ppu_context* ctx)\n{'
+    loader = replace_one(loader, anchor, """#if defined(__APPLE__)
+extern "C" int nfs_audio_wait_on(void);
+extern "C" int nfs_audio_receiver_self(void);
+extern "C" void nfs_audio_wait_enter(uint32_t num, uint32_t obj);
+extern "C" void nfs_audio_wait_other(uint32_t num, uint32_t obj);
+extern "C" int nfs_audio_waker_self(void);
+extern "C" void nfs_audio_waker_note(uint32_t num, uint32_t obj, uint64_t t0, uint64_t t1);
+extern "C" void nfs_audio_wait_note(uint32_t num, uint32_t obj, uint32_t lr, int64_t rc,
+                                    uint64_t t0, uint64_t t1, uint64_t c0, uint64_t c1);
+struct NfsAudioWait {
+    ppu_context* c; uint32_t num, obj; uint64_t t0, c0; int on;
+    explicit NfsAudioWait(ppu_context* ctx) : c(ctx), num((uint32_t)ctx->gpr[11]), obj((uint32_t)ctx->gpr[3]), t0(0), c0(0), on(0) {
+        static int s_on = -1;
+        if (s_on < 0) s_on = nfs_audio_wait_on();
+        if (!s_on) return;
+        on = nfs_audio_receiver_self() ? 1 : 2;
+        if (on == 1) { t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); c0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); nfs_audio_wait_enter(num, obj); }
+        else {
+            if (num - 108u <= 2u) nfs_audio_wait_other(num, obj);   /* a cond signal: does it wake the sound thread? */
+            if (nfs_audio_waker_self()) { on = 3; t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }   /* the thread that wakes it */
+        }
+    }
+    ~NfsAudioWait() {
+        if (on == 3) { nfs_audio_waker_note(num, obj, t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)); return; }
+        if (!on || (on == 2 && !nfs_audio_receiver_self())) return;
+        const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c1 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        nfs_audio_wait_note(num, obj, (uint32_t)c->lr, (int64_t)(int32_t)c->gpr[3], on == 1 ? t0 : 0, t1, c0, c1);
+    }
+};
+#endif
+""" + anchor + """
+#if defined(__APPLE__)
+    NfsAudioWait _nfs_aw{ ctx };
+#endif""")
     loader_path = out / "ppu_loader.cpp"
     if not loader_path.exists() or loader_path.read_text() != loader:
         loader_path.write_text(loader)
     for name, relative, *patches in [
-        ("cellAudio.c", "libs/audio/cellAudio.c", "audio-port-clock.patch"),
+        ("cellAudio.c", "libs/audio/cellAudio.c", "audio-port-clock.patch", "audio-producer-stats.patch", "audio-event-index.patch"),
+        ("sys_event.c", "runtime/syscalls/sys_event.c", "audio-receiver-qos.patch", "audio-receiver-stats.patch", "audio-event-index-receive.patch",
+         "audio-receiver-wait.patch"),
         ("cellSaveData.c", "libs/system/cellSaveData.c", "savedata-stat-end.patch"),
-        ("nfs_spu_dma.h", "runtime/spu/spu_dma.h", "spu-dma-poll.patch"),
+        ("nfs_spu_dma.h", "runtime/spu/spu_dma.h", "spu-dma-poll.patch", "spu-dma-stack-guard.patch"),
         ("cellGame.c", "libs/system/cellGame.c", "hdd-game-data.patch"),
         ("cellNetCtl.c", "libs/network/cellNetCtl.c", "netctl-log-level.patch"),
-        ("main.cpp", "templates/project/main.cpp", "runner-fifo-wakeup.patch"),
+        ("main.cpp", "templates/project/main.cpp", "runner-fifo-wakeup.patch", "runner-background-park.patch"),
         ("sys_memory.c", "runtime/syscalls/sys_memory.c", "memory-containers.patch"),
-        ("lv2_register.c", "runtime/syscalls/lv2_register.c", "spu-group-members.patch"),
+        ("lv2_register.c", "runtime/syscalls/lv2_register.c", "spu-group-members.patch", "spu-thread-qos.patch"),
+        ("sys_ppu_thread.c", "runtime/syscalls/sys_ppu_thread.c", "ppu-thread-qos.patch", "ppu-stack-guard.patch"),
         ("rsx_draw_engine.h", "libs/video/rsx_draw_engine.h", "rsx-volume-interface.patch"),
-        ("rsx_draw_engine.c", "libs/video/rsx_draw_engine.c", "rsx-volume-engine.patch", "rsx-scanout-timing.patch", "rsx-sampled-textures.patch"),
+        ("rsx_draw_engine.c", "libs/video/rsx_draw_engine.c", "rsx-volume-engine.patch", "rsx-scanout-timing.patch", "rsx-sampled-textures.patch", "rsx-live-render-scale.patch", "rsx-rscale-zfix.patch", "rsx-fp-gamma.patch"),
         ("rsx_fp_decompiler.c", "libs/video/rsx_fp_decompiler.c", "rsx-volume-shader.patch"),
-        ("rsx_metal_backend.m", "libs/video/rsx_metal_backend.m", "rsx-volume-metal.patch", "metal-ordered-scanout.patch", "metal-surface-views.patch", "metal-stencil-view.patch", "metal-temporal.patch", "metal-shader-cache.patch"),
+        ("rsx_metal_backend.m", "libs/video/rsx_metal_backend.m", "rsx-volume-metal.patch", "metal-ordered-scanout.patch", "metal-surface-views.patch", "metal-stencil-view.patch", "metal-temporal.patch", "metal-shader-cache.patch", "metal-live-upscaler.patch", "metal-frame-pace.patch", "metal-present-diag.patch"),
         ("rsx_dispatch.c", "libs/video/rsx_dispatch.c", "rsx-multisample-surface.patch"),
         ("cellGcmSys.c", "libs/video/cellGcmSys.c", "gcm-flip-ring.patch", "gcm-explicit-address.patch",
-         "gcm-default-fragments.patch", "gcm-memory-transfer.patch", "gcm-ordered-scanout.patch", "gcm-live-offset-tables.patch", "gcm-deferred-scanout.patch"),
+         "gcm-default-fragments.patch", "gcm-memory-transfer.patch", "gcm-ordered-scanout.patch", "gcm-live-offset-tables.patch", "gcm-deferred-scanout.patch", "gcm-flip-pace.patch",
+         "gcm-fence-backlog.patch", "gcm-io-remap.patch"),
         ("ppu_sysprx.cpp", "runtime/ppu/ppu_sysprx.cpp", "gcm-reserve-callback.patch"),
         ("cellVdec.c", "libs/codec/cellVdec.c", "vdec-native-mpeg.patch"),
+        ("cellSpurs.c", "libs/spurs/cellSpurs.c", "spurs-task-claim.patch"),
+        ("spu_workload.c", "runtime/spu/spu_workload.c", "spu-task-claim.patch"),
+        # Unchanged; built from here so it finds the spu_context.h below (Build 18).
+        ("spu_drain.c", "runtime/spu/spu_drain.c"),
     ]:
         with tempfile.TemporaryDirectory(dir=out) as stage:
             source = Path(stage) / name
@@ -82,6 +126,19 @@ extern uint64_t nfs_selected_count;
             text = replace_one(text, anchor, '#include "WritableMounts.h"\n' + anchor + "\n    " + change)
         else:
             text = replace_one(text, '#include "spu_dma.h"', '#include "nfs_spu_dma.h"')
+            # NFS_DMA_GUARD (apple/StackGuard.c): note the PPU stwcx./stdcx. that write a job queue line,
+            # to name the PPU thread that queued a job that DMAs into a stack.
+            anchor = "void dep_note(uint32_t ea, uint32_t oldv, uint32_t newv, uint32_t kind, uint32_t pc, uint32_t who)\n{"
+            text = replace_one(text, anchor, anchor + """
+    if (kind == 4u && g_nfs_sg_on > 0) nfs_sg_cas_note(ea, pc, who);""")
+            # NFS_LLAR_ACQ (default on; apple/StackGuard.h): an acquire fence right after GETLLAR reads the lock line,
+            # on the re-poll fast path (after the compare) and on the full path (after the copy), so the SPU's next
+            # reads (the job descriptor) cannot be served before the line it just read.
+            fence = "if (g_nfs_llar_acq) __atomic_thread_fence(__ATOMIC_ACQUIRE);   /* NFS_LLAR_ACQ */"
+            anchor = "memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {\n              yz_lockstep_tick(ctx);"
+            text = replace_one(text, anchor, anchor.replace("{\n", "{\n              " + fence + "\n"))
+            anchor = "memcpy(ls, mem, MFC_ATOMIC_LINE);              /* line -> local store */"
+            text = replace_one(text, anchor, anchor + "\n        " + fence)
             # The guest observes elapsed decrementer ticks. Darwin's continuous
             # raw clock advances through sleep and avoids a wall-clock conversion
             # on each SPU channel poll. SDK checkpoint timestamps use POSIX time.
@@ -98,6 +155,285 @@ extern uint64_t nfs_selected_count;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);""")
+            # NFS_SPU_IDLE=<yield after>:<sleep after>:<sleep us>[:<work reads>[:<spinners>]]
+            # (unset = off).
+            # ProStreet's six Job Manager workers wait for queue work in a
+            # decrementer delay loop (rdch $ch8 again and again for up to 127
+            # ticks, then poll the queue). On hardware that spin is free; here
+            # it kept six host cores busy and starved the render threads.
+            # Three decrementer reads in a row from the same rdch, each within
+            # NFS_SPU_IDLE_SITE ns (default 2000) of the last, with no other
+            # channel read between them, mean "just waiting". (The jobs read
+            # the decrementer too, to time themselves; those reads are not
+            # waits, and parking there made the race sound late.) After <yield after> such waits
+            # with no work in between, yield; after <sleep after> (0 = never),
+            # sleep <sleep us> microseconds. More than <work reads> other channel
+            # reads between two waits (default 24), or 1 ms, count as work and
+            # reset the count.
+            # <spinners> above 0: past <sleep after>, at most that many idle
+            # workers keep polling (and yield); the others park for up to
+            # <sleep us>. A polling worker that claims a job (it reads the
+            # atomic status) or starts other work wakes one parked worker,
+            # which takes over the polling.
+            text = replace_one(text, """    uint64_t t0 = spu_lp_begin();
+    u128 r = spu_rdch_impl(ctx, channel);
+    spu_lp_end(t0, LP_RDCH);
+    return r;""", """    uint64_t t0 = spu_lp_begin();
+    if (channel == SPU_RdDec) nfs_spu_dec_wait(ctx, __builtin_return_address(0));
+    else {
+        nfs_dec_run = 0;
+        if (__builtin_expect(nfs_dec_spin, 0) && (channel == MFC_RdAtomicStat || ++nfs_dec_other > (uint32_t)nfs_dec_work))
+            nfs_spu_dec_busy();
+        else if (!nfs_dec_spin) nfs_dec_other++;
+    }
+    u128 r = spu_rdch_impl(ctx, channel);
+    spu_lp_end(t0, LP_RDCH);
+    return r;""")
+            text = replace_one(text, "static u128 spu_rdch_impl(spu_context* ctx, uint32_t channel);\n", """static u128 spu_rdch_impl(spu_context* ctx, uint32_t channel);
+#include <sched.h>
+#include <time.h>
+#include <pthread.h>
+static SPU_THREAD_LOCAL uint32_t nfs_dec_run, nfs_dec_other, nfs_dec_level, nfs_dec_spin;
+static SPU_THREAD_LOCAL uint64_t nfs_dec_last_ns;
+/* NFS_SPU_IDLE_LOG=<seconds>: per SPU thread group, how often the idle waits yield and park.
+   NFS_SPU_IDLE_SKIP=<group id>[,<group id>...] (hex): these groups only yield, never park. */
+static SPU_THREAD_LOCAL int nfs_dec_slot = -1, nfs_dec_noprk;
+static int nfs_dec_nslots, nfs_dec_log_s = -1;
+static uint32_t nfs_dec_grp[16];
+static uint64_t nfs_dec_st[16][6];   /* waits, yields, parks, park us, work resets, claims */
+static uint64_t nfs_dec_next_log;
+#define NFS_DEC_ST(i, v) do { if (nfs_dec_log_s > 0 && nfs_dec_slot >= 0) __atomic_fetch_add(&nfs_dec_st[nfs_dec_slot][i], (v), __ATOMIC_RELAXED); } while (0)
+static int nfs_dec_on = -1, nfs_dec_yield_after, nfs_dec_sleep_after, nfs_dec_sleep_us, nfs_dec_work = 24, nfs_dec_spinners;
+static int nfs_dec_nspin, nfs_dec_nparked;
+/* NFS_SPU_POLL=any: any idle worker may take the polling role (the rule before Build 12).
+   Default: only a worker that has run a job (nfs_spu_ran_job in apple/NativeSpu.c). */
+static int nfs_dec_poll_any;
+static inline int nfs_dec_may_poll(void)
+{
+    extern int nfs_spu_ran_job(void);
+    return nfs_dec_poll_any || nfs_spu_ran_job();
+}
+static pthread_mutex_t nfs_dec_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t nfs_dec_cv = PTHREAD_COND_INITIALIZER;
+/* This polling worker found work: give up the polling role and wake a parked worker to take it. */
+static void nfs_spu_dec_busy(void)
+{
+    nfs_dec_spin = 0;
+    NFS_DEC_ST(5, 1);
+    nfs_dec_other = (uint32_t)nfs_dec_work + 1;   /* the next wait starts a new idle stretch */
+    __atomic_fetch_sub(&nfs_dec_nspin, 1, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&nfs_dec_nparked, __ATOMIC_ACQUIRE) > 0) {
+        pthread_mutex_lock(&nfs_dec_mu);
+        pthread_cond_signal(&nfs_dec_cv);
+        pthread_mutex_unlock(&nfs_dec_mu);
+    }
+}
+/* Park sites for NFS_SPU_IDLE_LOG: where (host return address) the parked waits came from. */
+static void *nfs_dec_site_ra[16];
+static uint64_t nfs_dec_site_n[16];
+static void nfs_dec_note_site(void *ra)
+{
+    for (int i = 0; i < 16; i++) {
+        void *cur = __atomic_load_n(&nfs_dec_site_ra[i], __ATOMIC_ACQUIRE);
+        if (!cur) { void *z = NULL; if (!__atomic_compare_exchange_n(&nfs_dec_site_ra[i], &z, ra, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) cur = z; else cur = ra; }
+        if (cur == ra) { __atomic_fetch_add(&nfs_dec_site_n[i], 1, __ATOMIC_RELAXED); return; }
+    }
+}
+static SPU_THREAD_LOCAL void *nfs_dec_ra;
+static SPU_THREAD_LOCAL uint64_t nfs_dec_rt;
+static int nfs_dec_site_gap_ns = -1;
+static void nfs_spu_dec_wait(spu_context* ctx, void *ra)
+{
+    if (__builtin_expect(nfs_dec_on < 0, 0)) {
+        const char *e = getenv("NFS_SPU_IDLE");
+        nfs_dec_on = e && sscanf(e, "%d:%d:%d:%d:%d", &nfs_dec_yield_after, &nfs_dec_sleep_after, &nfs_dec_sleep_us, &nfs_dec_work,
+                                 &nfs_dec_spinners) >= 3 &&
+                     nfs_dec_yield_after > 0 && nfs_dec_sleep_after >= 0 && nfs_dec_sleep_us >= 0 && nfs_dec_work >= 0 &&
+                     nfs_dec_spinners >= 0;
+        if (nfs_dec_on)
+            fprintf(stderr, "[nfs] SPU idle waits: yield after %d, sleep %d us after %d, work above %d reads, %d polling (NFS_SPU_IDLE)\\n",
+                    nfs_dec_yield_after, nfs_dec_sleep_us, nfs_dec_sleep_after, nfs_dec_work, nfs_dec_spinners);
+        { const char *pa = getenv("NFS_SPU_POLL"); nfs_dec_poll_any = pa && !strcmp(pa, "any"); }
+        if (nfs_dec_on && nfs_dec_spinners)
+            fprintf(stderr, "[nfs] SPU idle waits: the polling role goes to %s (NFS_SPU_POLL)\\n",
+                    nfs_dec_poll_any ? "any idle worker" : "workers that have run a job");
+    }
+    if (!nfs_dec_on) return;
+    /* A wait is three reads from one place in the SPU code (the same rdch), each within
+       NFS_SPU_IDLE_SITE ns of the last (default 2000; 0 = any three reads in a row, the rule before Build 10).
+       ProStreet's jobs read the clock to time themselves, between short bits of work; counting
+       those as waits parked workers in the middle of jobs and made the race sound late. */
+    if (__builtin_expect(nfs_dec_site_gap_ns < 0, 0)) { const char *g = getenv("NFS_SPU_IDLE_SITE"); nfs_dec_site_gap_ns = g ? atoi(g) : 2000;
+        if (nfs_dec_site_gap_ns > 0) fprintf(stderr, "[nfs] SPU idle waits: same rdch, reads within %d ns (NFS_SPU_IDLE_SITE)\\n", nfs_dec_site_gap_ns); }
+    if (nfs_dec_site_gap_ns > 0) {
+        const uint64_t t = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        if (ra != nfs_dec_ra || t - nfs_dec_rt > (uint64_t)nfs_dec_site_gap_ns) { nfs_dec_ra = ra; nfs_dec_run = 1; }
+        nfs_dec_rt = t;
+    }
+    if (++nfs_dec_run != 3) return;
+    { extern void nfs_job_idle(void); nfs_job_idle(); }   /* job timing: this worker's job run ended */
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (__builtin_expect(nfs_dec_slot < 0, 0)) {
+        if (nfs_dec_log_s < 0) { const char *l = getenv("NFS_SPU_IDLE_LOG"); nfs_dec_log_s = l ? atoi(l) : 0; }
+        nfs_dec_slot = __atomic_fetch_add(&nfs_dec_nslots, 1, __ATOMIC_ACQ_REL) & 15;
+        nfs_dec_grp[nfs_dec_slot] = ctx->spu_group_id;
+        const char *k = getenv("NFS_SPU_IDLE_SKIP");
+        for (const char *q = k; q && *q; ) {
+            char *end; unsigned long g = strtoul(q, &end, 16);
+            if (end == q) break;
+            if (g == ctx->spu_group_id) nfs_dec_noprk = 1;
+            q = *end ? end + 1 : end;
+        }
+        fprintf(stderr, "[nfs] SPU idle slot %d = group 0x%x spu %u%s\\n", nfs_dec_slot, ctx->spu_group_id, ctx->spu_id,
+                nfs_dec_noprk ? " (yield only, NFS_SPU_IDLE_SKIP)" : "");
+    }
+    NFS_DEC_ST(0, 1);
+    if (nfs_dec_log_s > 0) {
+        uint64_t due = __atomic_load_n(&nfs_dec_next_log, __ATOMIC_RELAXED);
+        if (!due) __atomic_compare_exchange_n(&nfs_dec_next_log, &due, now + (uint64_t)nfs_dec_log_s * 1000000000ull, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        else if (now >= due && __atomic_compare_exchange_n(&nfs_dec_next_log, &due, now + (uint64_t)nfs_dec_log_s * 1000000000ull, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            char line[1024]; int n = snprintf(line, sizeof line, "[nfs-idle] per %ds (waits/yields/parks/park ms/work/claims):", nfs_dec_log_s);
+            int ns = __atomic_load_n(&nfs_dec_nslots, __ATOMIC_ACQUIRE); if (ns > 16) ns = 16;
+            for (int i = 0; i < ns && n < (int)sizeof line - 96; i++) {
+                uint64_t v[6]; for (int j = 0; j < 6; j++) v[j] = __atomic_exchange_n(&nfs_dec_st[i][j], 0, __ATOMIC_ACQ_REL);
+                n += snprintf(line + n, sizeof line - n, " g%x %llu/%llu/%llu/%llu/%llu/%llu", nfs_dec_grp[i], (unsigned long long)v[0],
+                              (unsigned long long)v[1], (unsigned long long)v[2], (unsigned long long)(v[3] / 1000), (unsigned long long)v[4],
+                              (unsigned long long)v[5]);
+            }
+            fprintf(stderr, "%s\\n", line);
+            { extern const struct mach_header *_dyld_get_image_header(uint32_t);
+              const uintptr_t base = (uintptr_t)_dyld_get_image_header(0);
+              n = snprintf(line, sizeof line, "[nfs-idle] park sites (offset in the app binary: parks):");
+              for (int i = 0; i < 16 && n < (int)sizeof line - 48; i++) {
+                  void *r = __atomic_load_n(&nfs_dec_site_ra[i], __ATOMIC_ACQUIRE); if (!r) break;
+                  n += snprintf(line + n, sizeof line - n, " 0x%lx:%llu", (unsigned long)((uintptr_t)r - base),
+                                (unsigned long long)__atomic_exchange_n(&nfs_dec_site_n[i], 0, __ATOMIC_ACQ_REL));
+              }
+              fprintf(stderr, "%s\\n", line); }
+            { extern void nfs_job_log(int); nfs_job_log(nfs_dec_log_s); }
+        }
+    }
+    /* Real work in between: many other channel reads, or a long gap. */
+    if (nfs_dec_other > (uint32_t)nfs_dec_work || now - nfs_dec_last_ns > 1000000ull) {
+        if (nfs_dec_level) NFS_DEC_ST(4, 1);
+        nfs_dec_level = 0;
+        if (nfs_dec_spin) { nfs_dec_spin = 0; __atomic_fetch_sub(&nfs_dec_nspin, 1, __ATOMIC_ACQ_REL); }
+    }
+    nfs_dec_other = 0;
+    if (nfs_dec_level < 0xFFFFu) nfs_dec_level++;
+    if (nfs_dec_sleep_after && nfs_dec_sleep_us && nfs_dec_level >= (uint32_t)nfs_dec_sleep_after && !nfs_dec_noprk) {
+        if (!nfs_dec_spinners) {
+            struct timespec ts = { 0, (long)nfs_dec_sleep_us * 1000L };
+            NFS_DEC_ST(2, 1);
+            if (nfs_dec_log_s > 0) nfs_dec_note_site(ra);
+            nanosleep(&ts, NULL);
+            NFS_DEC_ST(3, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - now);
+        } else if (nfs_dec_spin) {
+            NFS_DEC_ST(1, 1);
+            sched_yield();
+        } else if (nfs_dec_may_poll() && __atomic_add_fetch(&nfs_dec_nspin, 1, __ATOMIC_ACQ_REL) <= nfs_dec_spinners) {
+            nfs_dec_spin = 1;
+            NFS_DEC_ST(1, 1);
+            sched_yield();
+        } else {
+            if (nfs_dec_may_poll()) __atomic_fetch_sub(&nfs_dec_nspin, 1, __ATOMIC_ACQ_REL);
+            struct timespec rel = { nfs_dec_sleep_us / 1000000, (long)(nfs_dec_sleep_us % 1000000) * 1000L };
+            pthread_mutex_lock(&nfs_dec_mu);
+            __atomic_fetch_add(&nfs_dec_nparked, 1, __ATOMIC_ACQ_REL);
+            NFS_DEC_ST(2, 1);
+            if (nfs_dec_log_s > 0) nfs_dec_note_site(ra);
+            pthread_cond_timedwait_relative_np(&nfs_dec_cv, &nfs_dec_mu, &rel);
+            __atomic_fetch_sub(&nfs_dec_nparked, 1, __ATOMIC_ACQ_REL);
+            pthread_mutex_unlock(&nfs_dec_mu);
+            NFS_DEC_ST(3, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - now);
+        }
+    } else if (nfs_dec_level >= (uint32_t)nfs_dec_yield_after) {
+        NFS_DEC_ST(1, 1);
+        sched_yield();
+    }
+    nfs_dec_last_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+}
+""")
+            # Build 15 exact check of the sound jobs' rc twins (NFS_SND_VERIFY, apple/NativeSpu.c).
+            # spu_wrch / spu_rdch / spu_rchcnt first ask nfs_chv_* when g_nfs_chv_any is set (only with
+            # NFS_SND_VERIFY); spu_stop and the non-local exits (spu_halt_jump) tell it too.
+            # Off: one load of g_nfs_chv_any per call; the old bodies are inlined as before.
+            # Mac only (TARGET_OS_OSX): on iOS NFS_CHV_ANY is 0, so the hooks compile away.
+            # spu_rdch's idle detector gets the lifted call site as a parameter, so it sees the same address.
+            text = replace_one(text, '#include "nfs_spu_dma.h"', """#include "nfs_spu_dma.h"
+#include <TargetConditionals.h>
+extern int g_nfs_chv_any;
+#if TARGET_OS_OSX
+#define NFS_CHV_ANY __builtin_expect(g_nfs_chv_any, 0)
+#else
+#define NFS_CHV_ANY 0
+#endif
+void nfs_chv_wrch(spu_context*, uint32_t, u128, void (*)(spu_context*, uint32_t, u128));
+u128 nfs_chv_rdch(spu_context*, uint32_t, void*, u128 (*)(spu_context*, uint32_t, void*));
+uint32_t nfs_chv_rchcnt(spu_context*, uint32_t, uint32_t (*)(spu_context*, uint32_t));
+void nfs_chv_stop(spu_context*);
+void nfs_chv_leave(int);
+/* Build 15 exact check of any job's rc twins (NFS_VFY_JOBS): 1 = this thread gets the original lifted code,
+   2 = the rc twins, 0 = as SPU_REGCACHE says. Set only by the check (apple/NativeSpu.c); Mac only. */
+extern _Thread_local int g_nfs_rc_force;
+/* 1 on the check's helper threads. They run outside spu_run_with_halt (no halt frame), so the non-local
+   returns that need one (restart dispatch, stack reset, taskset resume) would be skipped there while the game
+   thread takes them. With this they take the same exit, and the check compares both paths at that point. */
+extern _Thread_local int g_nfs_chv_helper;
+#define NFS_CHV_HELPER (NFS_CHV_ANY && g_nfs_chv_helper)""")
+            text = replace_one(text, "int spu_rc_active(void)\n{\n", """int spu_rc_active(void)
+{
+    if (NFS_CHV_ANY && g_nfs_rc_force) return g_nfs_rc_force == 2;
+""")
+            rc_now = "(s_rc_state == 2 && s_rc_mode == 1) ? 1 : spu_rc_active()"
+            if text.count(rc_now) != 3:
+                raise ValueError(f"SDK sources differ at {rc_now!r}")
+            text = text.replace(rc_now, "(!NFS_CHV_ANY || !g_nfs_rc_force) && s_rc_state == 2 && s_rc_mode == 1 ? 1 : spu_rc_active()")
+            text = replace_one(text, "    g_spu_trampoline_fn = 0;\n    if (s_spu_halt_armed) spu_halt_jump(2);\n",
+                               "    g_spu_trampoline_fn = 0;\n    if (s_spu_halt_armed || NFS_CHV_HELPER) spu_halt_jump(2);\n")
+            text = replace_one(text, "if (!ctx->host_depth || !s_spu_halt_armed || ctx->policy_mode) return;",
+                               "if (!ctx->host_depth || !(s_spu_halt_armed || NFS_CHV_HELPER) || ctx->policy_mode) return;")
+            text = replace_one(text, "            s_spu_halt_armed && !ctx->policy_mode) {",
+                               "            (s_spu_halt_armed || NFS_CHV_HELPER) && !ctx->policy_mode) {")
+            text = replace_one(text, "static void spu_halt_jump(int code)\n{\n", """static void spu_halt_jump(int code)
+{
+    if (NFS_CHV_ANY) nfs_chv_leave(code);
+""")
+            text = replace_one(text, "void spu_stop(spu_context* ctx)\n{\n", """void spu_stop(spu_context* ctx)
+{
+    if (NFS_CHV_ANY) nfs_chv_stop(ctx);
+""")
+            text = replace_one(text, "void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)\n{\n", """static inline __attribute__((always_inline)) void nfs_wrch_body(spu_context* ctx, uint32_t channel, u128 value);
+static void nfs_wrch_orig(spu_context* ctx, uint32_t channel, u128 value) { nfs_wrch_body(ctx, channel, value); }
+void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+{
+    if (NFS_CHV_ANY) { nfs_chv_wrch(ctx, channel, value, nfs_wrch_orig); return; }
+    nfs_wrch_body(ctx, channel, value);
+}
+static inline __attribute__((always_inline)) void nfs_wrch_body(spu_context* ctx, uint32_t channel, u128 value)
+{
+""")
+            text = replace_one(text, "u128 spu_rdch(spu_context* ctx, uint32_t channel)\n{\n", """static inline __attribute__((always_inline)) u128 nfs_rdch_body(spu_context* ctx, uint32_t channel, void* nfs_ra);
+static u128 nfs_rdch_orig(spu_context* ctx, uint32_t channel, void* nfs_ra) { return nfs_rdch_body(ctx, channel, nfs_ra); }
+u128 spu_rdch(spu_context* ctx, uint32_t channel)
+{
+    if (NFS_CHV_ANY) return nfs_chv_rdch(ctx, channel, __builtin_return_address(0), nfs_rdch_orig);
+    return nfs_rdch_body(ctx, channel, __builtin_return_address(0));
+}
+static inline __attribute__((always_inline)) u128 nfs_rdch_body(spu_context* ctx, uint32_t channel, void* nfs_ra)
+{
+""")
+            text = replace_one(text, "nfs_spu_dec_wait(ctx, __builtin_return_address(0));", "nfs_spu_dec_wait(ctx, nfs_ra);")
+            text = replace_one(text, "uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)\n{\n", """static inline __attribute__((always_inline)) uint32_t nfs_rchcnt_body(spu_context* ctx, uint32_t channel);
+static uint32_t nfs_rchcnt_orig(spu_context* ctx, uint32_t channel) { return nfs_rchcnt_body(ctx, channel); }
+uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
+{
+    if (NFS_CHV_ANY) return nfs_chv_rchcnt(ctx, channel, nfs_rchcnt_orig);
+    return nfs_rchcnt_body(ctx, channel);
+}
+static inline __attribute__((always_inline)) uint32_t nfs_rchcnt_body(spu_context* ctx, uint32_t channel)
+{
+""")
             # stop+4 is a lifted entry. Let the indirect dispatcher resolve its
             # currently resident image, including images uploaded by another SPU job.
             start_recv = text.index("                uint32_t next = cont;")
@@ -121,6 +457,51 @@ extern uint64_t nfs_selected_count;
         dest = out / src.name
         if not dest.exists() or dest.read_text() != text:
             dest.write_text(text)
+    # Build 18: the SPU hot block (trampoline fn + irq_live_n) in two pthread TSD slots instead of a Darwin __thread,
+    # the same trick as Build 13's job offset (apple/SpuFragDelta.h). The port's runtime files in this directory
+    # (spu_drain.c, nfs_spu_dma.h) find this copy first; lifted SPU code and NativeSpu.c get it with -include
+    # (CMakeLists.txt), and its include guard turns the SDK's own spu_context.h into a no-op there.
+    # The __thread block is renamed nfs_hot_tlv, so a file that still uses the SDK header's g_spu_hot_tls
+    # fails to link instead of using other storage. NFS_HOT_TSD=0 keeps the __thread block (apple/NativeSpu.c).
+    header = (sdk / "runtime/spu/spu_context.h").read_text()
+    header = replace_one(header, '#include "../../include/ps3emu/ps3types.h"',
+                         f'#include "{(sdk / "include/ps3emu/ps3types.h").resolve()}"')
+    header = replace_one(header, """extern __thread spu_hot_tls g_spu_hot_tls;
+#  define SPU_HOT_TLS 1
+#  define SPU_HOT_TLS_DEFINE __thread spu_hot_tls g_spu_hot_tls
+""", """/* NFS Build 18 (tools/prepare_runtime.py): the block lives in two consecutive pthread TSD slots made before
+ * main (apple/NativeSpu.c): tramp in slot k, irq_live_n in slot k+1. An access is TPIDRRO_EL0 (the TSD base,
+ * low 3 bits masked) plus the key: no _tlv_get_addr call. Both slots start at 0 in every thread, like the
+ * __thread block. Same values, same thread; only the storage moved. With NFS_HOT_TSD=0, or if the startup
+ * check fails, nfs_hot_slot stays 0 and every access uses the old __thread block (nfs_hot_tlv). */
+extern __thread spu_hot_tls nfs_hot_tlv;
+extern unsigned long nfs_hot_slot;
+static inline __attribute__((always_inline)) spu_hot_tls *nfs_hot_ptr(void)
+{
+#  if defined(__aarch64__)
+    const unsigned long k = nfs_hot_slot;
+    if (__builtin_expect(k != 0, 1)) {
+        uintptr_t tsd;
+        __asm__("mrs %0, TPIDRRO_EL0" : "=r"(tsd));
+        return (spu_hot_tls *)((void **)(tsd & ~(uintptr_t)7) + k);
+    }
+#  endif
+    return &nfs_hot_tlv;
+}
+#  define g_spu_hot_tls (*nfs_hot_ptr())
+#  define SPU_HOT_TLS 1
+#  define SPU_HOT_TLS_DEFINE __thread spu_hot_tls nfs_hot_tlv
+""")
+    dest = out / "spu_context.h"
+    if not dest.exists() or dest.read_text() != header:
+        dest.write_text(header)
+        # The files here that include it by name (spu_channels.c through nfs_spu_dma.h) may still have a
+        # dependency list that names the SDK header, so ninja would not rebuild them. Touch them.
+        for other in sorted(out.iterdir()):
+            if other.suffix in (".c", ".h") and other.name != dest.name:
+                text = other.read_text(errors="ignore")
+                if '"spu_context.h"' in text or '"nfs_spu_dma.h"' in text:
+                    other.touch()
 
 
 if __name__ == "__main__":

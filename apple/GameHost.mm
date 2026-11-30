@@ -1,13 +1,48 @@
 #import "GameHost.h"
 #include "cellGame.h"
+#include <TargetConditionals.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <limits.h>
 #include <atomic>
+#include <mutex>
 
 int nfs_guest_main(int, char **);
 static void (^onGuestStop)(NSString *);
+extern "C" void nfs_cpu_log_start(void);
 static std::atomic<bool> didStop;
+static std::mutex frameQosLock;
+static pthread_t frameThread;
+static unsigned frameWorkers;
+static unsigned frameWorkersNeeded;
+static pthread_override_t frameQosOverride;
+
+extern "C" void nfs_frame_workers_started(unsigned count) {
+    std::lock_guard<std::mutex> guard(frameQosLock);
+    if (!frameThread || frameWorkers >= frameWorkersNeeded) return;
+    frameWorkers += count;
+    // ProStreet starts six resident Job Manager workers, Undercover five (one per
+    // SPU group, Build 18). Boost only the PPU that produces each frame, once
+    // those workers are running.
+    if (frameWorkers >= frameWorkersNeeded) {
+        frameQosOverride = pthread_override_qos_class_start_np(frameThread, QOS_CLASS_USER_INTERACTIVE, 0);
+        fprintf(stderr, "[NFS frame QoS] primary PPU override %s after %u workers\n",
+                frameQosOverride ? "active" : "failed", frameWorkers);
+    }
+}
+
+static void endFrameQos() {
+    std::lock_guard<std::mutex> guard(frameQosLock);
+    if (frameQosOverride) pthread_override_qos_class_end_np(frameQosOverride);
+    frameQosOverride = nullptr;
+    frameThread = nullptr;
+    frameWorkers = 0;
+    frameWorkersNeeded = 0;
+}
 NSURL *gameLibrary(void) {
+    // Developer override for automated tests: read a library imported elsewhere.
+    NSString *root = NSProcessInfo.processInfo.environment[@"NFS_LIBRARY_ROOT"];
+    if (root.length) return [NSURL fileURLWithPath:root isDirectory:YES];
     NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
     return [support URLByAppendingPathComponent:@"NFS PS3 Recomps" isDirectory:YES];
 }
@@ -111,11 +146,39 @@ static void *runGame(void *raw) {
         NSURL *saves = [hdd URLByAppendingPathComponent:@"home/00000001/savedata" isDirectory:YES];
         setenv("SAVEDATA_ROOT", saves.fileSystemRepresentation, 1);
         setenv("PS3_TITLE", game->title, 1);
-        if (strcmp(game->id, "BLES00175") == 0)
+        if (strcmp(game->id, "BLES00175") == 0) {
             setenv("GCM_FRAGMENTED_DEFAULT_RING", "1", 0);
-        if (strcmp(game->id, "BLES00449") == 0)
+            // Raise the PPU thread that makes each frame once the six job workers run.
+            setenv("NFS_FRAME_QOS", "1", 0);
+        }
+        if (strcmp(game->id, "BLES00449") == 0) {
             setenv("GCM_WAIT_FOR_JUMP_PATCH", "1", 0);
+            // Build 15: Undercover queues about 100 RSX fences a frame and nothing reads them
+            // between its render-thread finishes, so 4096 piled up and each finish then took
+            // 0.9 s (the regular freezes in free roam and police chases). When a wait starts,
+            // skip to the newest 32 (the finish waits for the newest one). GCM_REF_QMAX=4096
+            // turns it off. See tools/patches/gcm-fence-backlog.patch.
+            setenv("GCM_REF_QMAX", "32", 0);
+            // Build 18: raise the PPU thread that makes each frame once the five job workers run,
+            // as for ProStreet. NFS_FRAME_QOS=0 turns it off.
+            setenv("NFS_FRAME_QOS", "1", 0);
+        }
+        // ProStreet's and Undercover's idle SPU job threads spin on the decrementer.
+        // Let them yield, then sleep, with one left polling. A wait is three reads from
+        // one place within 2 us, so the jobs' own timing reads do not count (Build 10).
+        // Carbon's job threads do not spin. NFS_SPU_IDLE=0 or NFS_FRAME_QOS=0 turns one off.
+        if (strcmp(game->id, "BLES00175") == 0 || strcmp(game->id, "BLES00449") == 0)
+            setenv("NFS_SPU_IDLE", "8:64:200:24:1", 0);
         setenv("SPU_LIFTED_RECV", "1", 0);
+#if TARGET_OS_IPHONE
+        // Build 14: no checksum helper threads on iPhone and iPad. They work ahead on last frame's
+        // textures (TEXCS) and vertex ranges (GEOCS), but each new FIFO put throws that work away:
+        // about 11 % of the texture work and, in Carbon, 4 % of the geometry work was used. They
+        // took 20-30 % of an efficiency core, the cores the SPU jobs and the sound jobs need.
+        // The RSX thread hashes what it uses itself (same results). Set either to 1 to turn it back on.
+        setenv("PS3RECOMP_ENGINE_TEXCS", "0", 0);
+        setenv("PS3RECOMP_ENGINE_GEOCS", "0", 0);
+#endif
         // Carbon's audio jobs and Undercover's intro wait for real SPU signals.
         if (strcmp(game->id, "BLUS30016") == 0 || strcmp(game->id, "BLES00449") == 0)
             setenv("SPU_CH_BLOCK", "1", 1);
@@ -128,13 +191,22 @@ static void *runGame(void *raw) {
         game->selectCode();
         char title[] = "NFSPS3";
         char *argv[] = {title, elf, nullptr};
+        const char *frameQos = getenv("NFS_FRAME_QOS");
+        const unsigned qosWorkers = strcmp(game->id, "BLES00175") == 0 ? 6 : strcmp(game->id, "BLES00449") == 0 ? 5 : 0;
+        if (qosWorkers && frameQos && strcmp(frameQos, "1") == 0) {
+            std::lock_guard<std::mutex> guard(frameQosLock);
+            frameThread = pthread_self();
+            frameWorkersNeeded = qosWorkers;
+        }
         int code = nfs_guest_main(2, argv);
+        endFrameQos();
         nfs_guest_failure([[NSString stringWithFormat:@"%s stopped (status %d).", game->title, code] UTF8String]);
     }
     return nullptr;
 }
 void startGame(const Game *game, void (^stopped)(NSString *)) {
     onGuestStop = [stopped copy];
+    nfs_cpu_log_start();
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 16 * 1024 * 1024);

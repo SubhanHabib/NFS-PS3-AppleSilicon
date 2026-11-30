@@ -1,0 +1,46 @@
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -833,6 +833,9 @@
+     return 1;
+ }
+ /* "the producer has not delivered this block": exact with the sentinel, else the old all-zero heuristic */
++static int s_lead_on = -1;
++static unsigned s_lead_hist[9], s_late_writes;
++static int s_hole_slot[CELL_AUDIO_PORT_MAX] = { [0 ... CELL_AUDIO_PORT_MAX - 1] = -1 };
+ static int audio_block_missing(const float* src, u32 nfloats)
+ {
+     return audio_sent_on() ? audio_block_unwritten(src, nfloats) : audio_block_empty(src, nfloats);
+@@ -922,6 +925,20 @@
+         const int hole = s_port_recent[p] > 0 && audio_block_missing(src, CELL_AUDIO_BLOCK_SAMPLES * nch);
+         active_ports++;
+         if (hole) missing_ports++;
++        /* AUDIO_RATE: how many blocks the producer had written ahead of the
++         * read point (0 = a hole), and whether a hole slot was filled late. */
++        if (s_lead_on < 0) s_lead_on = getenv("AUDIO_RATE") && audio_sent_on();
++        if (s_lead_on && nblock) {
++            const u32 bs = CELL_AUDIO_BLOCK_SAMPLES * nch;
++            if (s_hole_slot[p] >= 0) {
++                if (!audio_block_unwritten(port->buffer + (u32)s_hole_slot[p] * bs, bs)) s_late_writes++;
++                s_hole_slot[p] = -1;
++            }
++            u32 lead = 0;
++            while (lead < nblock && !audio_block_unwritten(port->buffer + ((block_idx + lead) % nblock) * bs, bs)) lead++;
++            s_lead_hist[lead < 8 ? lead : 8]++;
++            if (hole) s_hole_slot[p] = (int)block_idx;
++        }
+         int stall = 0;
+         if (hole && audio_sent_on() && audio_stall_max() > 0) {
+             if (s_stall_run[p] < audio_stall_max()) { stall = 1; s_stall_run[p]++; s_n_stall++; }
+@@ -1562,6 +1579,12 @@
+               fprintf(stderr, "[audio-buffer] %llu missing blocks covered by queued audio\n", s_n_buffered_holes);
+               fprintf(stderr, "[audio-events] guest notifications dropped %u\n", s_notify_dropped);
+               s_notify_dropped = 0;
++              if (s_lead_on > 0) {
++                  fprintf(stderr, "[audio-lead] blocks written ahead 0:%u 1:%u 2:%u 3:%u 4:%u 5:%u 6:%u 7:%u 8+:%u, hole slots filled one period late %u\n",
++                          s_lead_hist[0], s_lead_hist[1], s_lead_hist[2], s_lead_hist[3], s_lead_hist[4],
++                          s_lead_hist[5], s_lead_hist[6], s_lead_hist[7], s_lead_hist[8], s_late_writes);
++                  memset(s_lead_hist, 0, sizeof s_lead_hist); s_late_writes = 0;
++              }
+               s_n_buffered_holes = 0;
+               if (audio_stretch_on())
+                   fprintf(stderr, "[audio-stretch] %llu steps, %llu stretched, +%.0f ms added, avg r %.3f, max r %.2f\n",

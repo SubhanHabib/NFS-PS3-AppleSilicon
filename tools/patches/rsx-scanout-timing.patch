@@ -8,7 +8,46 @@
  
  #include "rsx_fp_decompiler.h"
  #include "rsx_primitives.h"
-@@ -5168,7 +5169,11 @@
+@@ -5132,15 +5133,35 @@
+             if (g.surfaces[i].handle && g.surfaces[i].location == d->location &&
+                 g.surfaces[i].offset == d->offset)
+                 return i;
+-    }
+-    return eng_current_surface();
++        /* The registered buffer has not been rendered yet. The currently bound
++         * target can be a shadow atlas or a partially composed scene. */
++        return ENG_INVALID;
++    }
++    for (u32 i = 0; i < 8; ++i)
++        if (g.display_buffers[i].valid) return ENG_INVALID;
++
++    /* A title without registrations may use the current display-size target. */
++    const u32 current = eng_current_surface();
++    if (current == ENG_INVALID || g.surfaces[current].w != g.width ||
++        g.surfaces[current].h != g.height) return ENG_INVALID;
++    return current;
+ }
+ 
+ static void eng_present(u32 buffer_id)
+ {
+     if (!g.ready) return;
+     const u32 target = eng_present_surface(buffer_id);
+-    if (target == ENG_INVALID) return;
++    if (target == ENG_INVALID) {
++        /* The Metal backend submits a zero handle without acquiring a drawable.
++         * Pending draws and guest fences still progress at this boundary. */
++        static unsigned held;
++        if (held < 4 && getenv("NFS_FRAME_TIMING")) {
++            ++held;
++            fprintf(stderr, "[NFS scanout] holding screen until display buffer %u is available\n", buffer_id);
++        }
++        g.be->present(g.be->user, 0);
++        return;
++    }
+     if (getenv("PS3RECOMP_METAL_FRAME_DUMP") && g.frames % 120 == 0) {
+         u32 current = eng_current_surface();
+         fprintf(stderr, "[rsx capture] frame=%u buffer=%u selected=%u current=%u draws=%u surfaces=%u\n",
+@@ -5168,7 +5189,11 @@
  {
      (void)user; (void)r;
      g.last_flip_buffer = arg & 7u;

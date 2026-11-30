@@ -49,7 +49,16 @@
          uint32_t idx = g->thread_indices[i];
          if (idx >= MAX_SPU_THREADS) continue;
          spu_thread_t* t = &s_spu_threads[idx];
-@@ -1467,7 +1482,7 @@
+@@ -1429,6 +1444,8 @@
+                 id, g->num_threads, instant - nofb, nofb);
+     } else {
++        extern void nfs_frame_workers_started(unsigned count);
++        nfs_frame_workers_started((unsigned)spawned);
+         fprintf(stderr, "[SPU] group_start id=0x%X (%d host threads running, %d instant)\n",
+                 id, spawned, instant);
+     }
+     fflush(stderr);
+@@ -1467,7 +1484,7 @@
       * back results. */
      if (g->state == SPU_GROUP_STATE_RUNNING) {
          int32_t worst = 0;
@@ -58,7 +67,7 @@
              uint32_t idx = g->thread_indices[i];
              if (idx >= MAX_SPU_THREADS) continue;
              spu_thread_t* t = &s_spu_threads[idx];
-@@ -1546,7 +1561,7 @@
+@@ -1546,7 +1563,7 @@
      }
      spu_group_t* g = spu_find_group(id);
      if (g) {

@@ -1,0 +1,34 @@
+--- a/runtime/syscalls/sys_event.c
++++ b/runtime/syscalls/sys_event.c
+@@ -591,7 +591,31 @@
+             if (getenv("AUDIO_RATE"))
+                 fprintf(stderr, "[audio-events] receiver tid=%llu prior_qos=%u current_qos=%u result=%d\n",
+                     (unsigned long long)ctx->thread_id, (unsigned)before, (unsigned)qos_class_self(), rc);
++        }
++    }
++    /* AUDIO_RATE: how steadily the receiver comes back for the next period
++     * event. Gaps far above 5.3 ms mean the producer was held up elsewhere;
++     * a backlog means events were waiting when it came back. */
++    if (audio_receiver && getenv("AUDIO_RATE")) {
++        static _Thread_local uint64_t last, window, max_gap;
++        static _Thread_local unsigned n, slow, very_slow, max_backlog;
++        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        const unsigned backlog = (unsigned)LV2_PEEK(q->count);
++        if (last) {
++            const uint64_t gap = now - last;
++            if (gap > max_gap) max_gap = gap;
++            if (gap > 8000000u) slow++;
++            if (gap > 16000000u) very_slow++;
+         }
++        if (backlog > max_backlog) max_backlog = backlog;
++        n++;
++        last = now;
++        if (!window) window = now;
++        if (now - window >= 5000000000ull) {
++            fprintf(stderr, "[audio-recv] %u events, max gap %.1f ms, gaps over 8 ms %u, over 16 ms %u, max backlog %u\n",
++                    n, max_gap / 1e6, slow, very_slow, max_backlog);
++            window = now; n = slow = very_slow = max_backlog = 0; max_gap = 0;
++        }
+     }
+ #endif
+     /* lv2 sys_event_queue_receive returns the event in REGISTERS r4..r7

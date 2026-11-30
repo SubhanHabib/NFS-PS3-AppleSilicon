@@ -1,0 +1,28 @@
+--- source
++++ source
+@@ -2220,6 +2220,7 @@
+ 
+ #include "rsx_draw_engine.h"
+ #include "FrameTiming.h"
++#include "FramePace.h"
+ 
+ #define ENG_MAX_OBJECTS  4096
+ #define ENG_MAX_PIPES    4096
+@@ -4971,7 +4972,7 @@
+         }
+         if (drawable) {
+             nfs_frame_track_drawable(b->timing, drawable, cb);
+-            [cb presentDrawable:drawable];
++            nfs_frame_pace_present(cb, drawable);
+         }
+         const u32 serial = b->serial;
+         const int pipelined = b->pipelined;
+@@ -5160,7 +5161,7 @@
+         }
+         if (drawable) {
+             nfs_frame_track_drawable(nfs_frame_current(), drawable, cb);
+-            [cb presentDrawable:drawable];
++            nfs_frame_pace_present(cb, drawable);
+         }
+         if (pipelined) {
+             dispatch_semaphore_t sem = s_inflight;

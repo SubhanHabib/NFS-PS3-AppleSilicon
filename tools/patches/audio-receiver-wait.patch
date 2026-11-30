@@ -1,0 +1,277 @@
+--- a/runtime/syscalls/sys_event.c
++++ b/runtime/syscalls/sys_event.c
+@@ -10,6 +10,14 @@
+ #include <string.h>
+ #include <stdlib.h>               /* getenv */
+ 
++#ifdef __APPLE__
++#include <mach/thread_act.h>      /* not mach.h: its vm_protect clashes with memory/vm.h */
++#include <mach/mach_time.h>
++#include <pthread.h>              /* pthread_mach_thread_np */
++/* Set on the thread that receives the audio-period events (see receive). */
++static _Thread_local int nfs_audio_receiver_tls;
++#endif
++
+ /* Recorded by sys_spu_thread_initialize (lv2_register.c): the SPURS kernel
+  * context EA the title's SPU task runtime is dispatched against. */
+ uint32_t g_ydkj_spurs_ctx_ea = 0;
+@@ -583,6 +591,7 @@
+         extern int cellAudio_is_notify_key(uint64_t key);
+         if (cellAudio_is_notify_key(evt.source)) {
+             audio_receiver = 1;
++            nfs_audio_receiver_tls = 1;
+             qos_class_t before;
+             int priority;
+             pthread_get_qos_class_np(pthread_self(), &before, &priority);
+@@ -591,6 +600,24 @@
+             if (getenv("AUDIO_RATE"))
+                 fprintf(stderr, "[audio-events] receiver tid=%llu prior_qos=%u current_qos=%u result=%d\n",
+                     (unsigned long long)ctx->thread_id, (unsigned)before, (unsigned)qos_class_self(), rc);
++            /* AUDIO_RT=1: make the receiver a real-time thread (like Core
++             * Audio's own I/O thread): one 5.33 ms period, up to 2 ms of CPU
++             * in it. The scheduler then runs it ahead of every game thread
++             * as soon as it is ready. */
++            const char *rt = getenv("AUDIO_RT");
++            if (rt && *rt == '1') {
++                mach_timebase_info_data_t tb;
++                mach_timebase_info(&tb);
++                const double per_ns = (double)tb.denom / (double)tb.numer;
++                thread_time_constraint_policy_data_t pol;
++                pol.period = (uint32_t)(5333333.0 * per_ns);
++                pol.computation = (uint32_t)(2000000.0 * per_ns);
++                pol.constraint = (uint32_t)(5333333.0 * per_ns);
++                pol.preemptible = 1;
++                kern_return_t kr = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
++                                                     (thread_policy_t)&pol, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
++                fprintf(stderr, "[audio-events] receiver real-time policy %s (%d)\n", kr == KERN_SUCCESS ? "on" : "failed", (int)kr);
++            }
+         }
+     }
+     /* AUDIO_RATE: how steadily the receiver comes back for the next period
+@@ -802,6 +829,10 @@
+     q->buffer[q->tail] = *evt;
+     q->tail = (q->tail + 1) % q->capacity;
+     LV2_POKE(q->count, q->count + 1);
++#ifdef __APPLE__
++    { extern void nfs_audio_wait_pushed(unsigned qid, int first);   /* AUDIO_WAIT: when this queue got an event while empty, and from which SPU job */
++      nfs_audio_wait_pushed((unsigned)(q - g_sys_event_queues) + 1u, q->count == 1); }
++#endif
+ 
+ #ifdef _WIN32
+     WakeConditionVariable(&q->not_empty);
+@@ -1641,4 +1672,215 @@
+     lv2_syscall_register(tbl, SYS_EVENT_FLAG_SET,      sys_event_flag_set);
+     lv2_syscall_register(tbl, SYS_EVENT_FLAG_CLEAR,    sys_event_flag_clear);
+     lv2_syscall_register(tbl, SYS_EVENT_FLAG_GET,      sys_event_flag_get);
++}
++
++#ifdef __APPLE__
++/* AUDIO_WAIT=1: where the audio receiver's time goes. lv2_syscall
++ * (ppu_loader.cpp) reports every lv2 call the receiver makes. A cycle runs
++ * from one audio event returning to the next. Its "work" part (until it asks
++ * for the next event) is split into time inside lv2 calls and time outside
++ * them (game code and library calls), each as wall time and as the thread's
++ * own CPU time. Wall time without CPU time is waiting: blocked, or ready but
++ * not given a core. A cycle whose work is over one period (5.33 ms) makes the
++ * next block late; those are also summed apart. Printed every 5 s. */
++int nfs_audio_wait_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("AUDIO_WAIT"); on = (e && *e == '1') ? 1 : 0; }
++    return on;
++}
++int nfs_audio_receiver_self(void) { return nfs_audio_receiver_tls; }
++
++enum { AW_SLOTS = 12 };
++/* One slot per (lv2 call, caller address): a wait on a new cond each time is still one place. */
++typedef struct { uint32_t num, obj, lr, n; uint64_t ns, max_ns; } aw_slot;
++typedef struct { uint64_t cycles, work, idle, lv2_wall, lv2_cpu, out_wall, out_cpu, max_work; aw_slot s[AW_SLOTS]; } aw_sum;
++static void aw_add(aw_slot* s, uint32_t num, uint32_t obj, uint32_t lr, uint32_t n, uint64_t ns, uint64_t max_ns)
++{
++    int i = 0;
++    for (; i < AW_SLOTS - 1; i++)
++        if (!s[i].n || (s[i].num == num && s[i].lr == lr)) break;
++    if (!s[i].n) { s[i].num = num; s[i].lr = lr; }
++    else if (s[i].num != num || s[i].lr != lr) { s[i].num = 0xFFFF; s[i].lr = 0; }   /* last slot: the rest */
++    s[i].obj = obj;   /* the last object seen */
++    s[i].n += n; s[i].ns += ns;
++    if (max_ns > s[i].max_ns) s[i].max_ns = max_ns;
++}
++static void aw_fold(aw_sum* d, const aw_sum* c)
++{
++    d->cycles += c->cycles; d->work += c->work; d->idle += c->idle;
++    d->lv2_wall += c->lv2_wall; d->lv2_cpu += c->lv2_cpu; d->out_wall += c->out_wall; d->out_cpu += c->out_cpu;
++    if (c->max_work > d->max_work) d->max_work = c->max_work;
++    for (int i = 0; i < AW_SLOTS && c->s[i].n; i++)
++        aw_add(d->s, c->s[i].num, c->s[i].obj, c->s[i].lr, c->s[i].n, c->s[i].ns, c->s[i].max_ns);
++}
++static void aw_print(const char* what, const aw_sum* a)
++{
++    char line[1400];
++    int o = snprintf(line, sizeof line, "[audio-wait] %s: %llu cycles, work %.0f ms (outside lv2 %.0f ms wall / %.0f ms cpu, in lv2 %.0f ms wall / %.0f ms cpu), idle %.0f ms, max work %.1f ms; lv2:",
++                     what, (unsigned long long)a->cycles, a->work / 1e6, a->out_wall / 1e6, a->out_cpu / 1e6,
++                     a->lv2_wall / 1e6, a->lv2_cpu / 1e6, a->idle / 1e6, a->max_work / 1e6);
++    int used[AW_SLOTS] = {0};
++    for (int k = 0; k < 6; k++) {
++        int b = -1;
++        for (int i = 0; i < AW_SLOTS; i++) if (a->s[i].n && !used[i] && (b < 0 || a->s[i].ns > a->s[b].ns)) b = i;
++        if (b < 0 || o > (int)sizeof line - 96) break;
++        used[b] = 1;
++        o += snprintf(line + o, sizeof line - o, " sc%u(0x%x) %.1f ms/%u max %.1f lr %08X;", a->s[b].num, a->s[b].obj,
++                      a->s[b].ns / 1e6, a->s[b].n, a->s[b].max_ns / 1e6, a->s[b].lr);
++    }
++    fprintf(stderr, "%s\n", line);
++}
++
++/* Who wakes the sound thread. While it waits in sys_cond_wait (107), the cond id is
++ * published; a thread that signals that cond (108/109/110) leaves its name and the time.
++ * Per signalling thread: how long after the wait began it signalled ("until signal":
++ * the thing waited for), and how long from the signal until the sound thread was back
++ * ("wake": its own scheduling + mutex re-lock delay). */
++static volatile uint32_t aw_wait_cond;
++static volatile uint64_t aw_sig_t;
++static char aw_sig_name[32];
++/* The waking thread's own last lv2 call before the signal: which call, and if it was an
++ * event-queue receive that blocked (mutex calls not counted), how long from the event's push until it ran again
++ * ("event to wake": its scheduling delay), and how long from then to the signal. */
++static volatile uint32_t aw_sig_last_num, aw_sig_blocked;
++static volatile uint64_t aw_sig_evt_lat, aw_sig_since;
++static uint64_t aw_qpush_t[SYS_EVENT_QUEUE_MAX + 1];
++/* The lifted SPU job the pushing thread was running (NativeSpu.c job timing; NULL if none). */
++extern const char *nfs_job_self(void);
++static const char *aw_qjob[SYS_EVENT_QUEUE_MAX + 1];
++static volatile const char *aw_sig_job;
++void nfs_audio_wait_pushed(unsigned qid, int first)
++{
++    if (qid <= SYS_EVENT_QUEUE_MAX && nfs_audio_wait_on()) {
++        if (first) __atomic_store_n(&aw_qpush_t[qid], clock_gettime_nsec_np(CLOCK_UPTIME_RAW), __ATOMIC_RELEASE);
++        __atomic_store_n(&aw_qjob[qid], nfs_job_self(), __ATOMIC_RELEASE);
++    }
++}
++static _Thread_local int aw_waker;
++static _Thread_local uint32_t aw_wk_num, aw_wk_blocked;
++static _Thread_local uint64_t aw_wk_end, aw_wk_lat;
++static _Thread_local const char *aw_wk_job;
++int nfs_audio_waker_self(void) { return aw_waker; }
++void nfs_audio_waker_note(uint32_t num, uint32_t obj, uint64_t t0, uint64_t t1)
++{
++    if (num - 102u <= 2u || num - 108u <= 2u) return;   /* mutex lock/unlock around the signal, and the signal itself */
++    aw_wk_num = num; aw_wk_end = t1; aw_wk_blocked = 0; aw_wk_lat = 0; aw_wk_job = NULL;
++    if (num == 130 && obj && obj <= SYS_EVENT_QUEUE_MAX) {
++        aw_wk_job = __atomic_load_n(&aw_qjob[obj], __ATOMIC_ACQUIRE);
++        const uint64_t p = __atomic_load_n(&aw_qpush_t[obj], __ATOMIC_ACQUIRE);
++        if (p > t0 && p <= t1) { aw_wk_blocked = 1; aw_wk_lat = t1 - p; }
++    }
+ }
++void nfs_audio_wait_enter(uint32_t num, uint32_t obj)
++{
++    if (num == 107) { aw_sig_t = 0; aw_wait_cond = obj; extern void nfs_snd_wait_begin(void); nfs_snd_wait_begin(); }   /* NativeSpu.c NFS_SND_LOG */
++}
++void nfs_audio_wait_other(uint32_t num, uint32_t obj)
++{
++    if ((num == 108 || num == 109 || num == 110) && obj && obj == aw_wait_cond) {
++        char nm[32] = {0};
++        pthread_getname_np(pthread_self(), nm, sizeof nm);
++        memcpy(aw_sig_name, nm, sizeof nm);
++        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        aw_waker = 1;
++        aw_sig_last_num = aw_wk_num; aw_sig_blocked = aw_wk_blocked; aw_sig_evt_lat = aw_wk_lat;
++        aw_sig_since = aw_wk_end && now > aw_wk_end ? now - aw_wk_end : 0;
++        aw_sig_job = aw_wk_job;
++        __atomic_store_n(&aw_sig_t, now, __ATOMIC_RELEASE);
++    }
++}
++enum { AW_SIGS = 6 };
++typedef struct { char name[32]; uint32_t n, last_num, blocked; uint64_t until_ns, until_max, wake_ns, wake_max, evt_ns, evt_max, since_ns, since_max; } aw_sig;
++enum { AW_JOBS = 6 };
++static void aw_job_print(const char **jn, uint32_t *jc)
++{
++    char line[600];
++    int o = snprintf(line, sizeof line, "[audio-wait] 5 s, SPU job that sent the waker's event:");
++    for (int i = 0; i < AW_JOBS && jc[i] && o < (int)sizeof line - 64; i++)
++        o += snprintf(line + o, sizeof line - o, " %s %u;", jn[i] ? jn[i] : "(none)", jc[i]);
++    fprintf(stderr, "%s\n", line);
++    memset(jc, 0, sizeof(uint32_t) * AW_JOBS);
++}
++static void aw_sig_print(aw_sig* g, uint32_t unknown, uint64_t unknown_ns, uint64_t unknown_max)
++{
++    char line[1400];
++    int o = snprintf(line, sizeof line, "[audio-wait] 5 s, who woke the cond waits:");
++    for (int i = 0; i < AW_SIGS && g[i].n && o < (int)sizeof line - 260; i++)
++        o += snprintf(line + o, sizeof line - o, " '%s' %u, until signal avg %.2f max %.1f ms, wake avg %.2f max %.1f ms"
++                      " (its last call sc%u, blocked %u: event to wake avg %.2f max %.1f ms; then to signal avg %.2f max %.1f ms);",
++                      g[i].name, g[i].n, g[i].until_ns / 1e6 / g[i].n, g[i].until_max / 1e6, g[i].wake_ns / 1e6 / g[i].n, g[i].wake_max / 1e6,
++                      g[i].last_num, g[i].blocked, g[i].blocked ? g[i].evt_ns / 1e6 / g[i].blocked : 0.0, g[i].evt_max / 1e6,
++                      g[i].since_ns / 1e6 / g[i].n, g[i].since_max / 1e6);
++    if (unknown) snprintf(line + o, sizeof line - o, " no signal seen %u, wait avg %.2f max %.1f ms;", unknown, unknown_ns / 1e6 / unknown, unknown_max / 1e6);
++    fprintf(stderr, "%s\n", line);
++    memset(g, 0, sizeof(aw_sig) * AW_SIGS);
++}
++void nfs_audio_wait_note(uint32_t num, uint32_t obj, uint32_t lr, int64_t rc,
++                         uint64_t t0, uint64_t t1, uint64_t c0, uint64_t c1)
++{
++    static _Thread_local uint32_t audio_q;
++    static _Thread_local uint64_t start, start_cpu, window;
++    static _Thread_local aw_sum cyc, all, slow;
++    static _Thread_local aw_sig sigs[AW_SIGS];
++    static _Thread_local uint32_t nosig_n;
++    static _Thread_local uint64_t nosig_ns, nosig_max;
++    static _Thread_local const char *jobs_n[AW_JOBS];
++    static _Thread_local uint32_t jobs_c[AW_JOBS];
++    if (!t0) {   /* the receive that marked this thread: the first cycle starts */
++        audio_q = obj; start = t1; start_cpu = c1; window = t1;
++        return;
++    }
++    const uint64_t dt = t1 - t0, dc = c1 > c0 ? c1 - c0 : 0;
++    if (num == 107) {
++        aw_wait_cond = 0;
++        const uint64_t st = __atomic_load_n(&aw_sig_t, __ATOMIC_ACQUIRE);
++        if (st >= t0 && st <= t1) {
++            char nm[32]; memcpy(nm, aw_sig_name, sizeof nm); nm[31] = 0;
++            int i = 0;
++            for (; i < AW_SIGS - 1; i++) if (!sigs[i].n || !strcmp(sigs[i].name, nm)) break;
++            if (!sigs[i].n) snprintf(sigs[i].name, sizeof sigs[i].name, "%s", nm);
++            else if (strcmp(sigs[i].name, nm)) snprintf(sigs[i].name, sizeof sigs[i].name, "(others)");   /* last slot */
++            sigs[i].n++;
++            sigs[i].until_ns += st - t0; if (st - t0 > sigs[i].until_max) sigs[i].until_max = st - t0;
++            sigs[i].wake_ns += t1 - st; if (t1 - st > sigs[i].wake_max) sigs[i].wake_max = t1 - st;
++            sigs[i].last_num = aw_sig_last_num;
++            if (aw_sig_blocked) { sigs[i].blocked++; sigs[i].evt_ns += aw_sig_evt_lat; if (aw_sig_evt_lat > sigs[i].evt_max) sigs[i].evt_max = aw_sig_evt_lat; }
++            sigs[i].since_ns += aw_sig_since; if (aw_sig_since > sigs[i].since_max) sigs[i].since_max = aw_sig_since;
++            const char *jb = (const char *)aw_sig_job;
++            int k = 0;
++            for (; k < AW_JOBS - 1; k++) if (!jobs_c[k] || jobs_n[k] == jb) break;
++            if (!jobs_c[k]) jobs_n[k] = jb;
++            else if (jobs_n[k] != jb) jobs_n[k] = "(others)";
++            jobs_c[k]++;
++        } else {
++            nosig_n++; nosig_ns += dt; if (dt > nosig_max) nosig_max = dt;
++        }
++    }
++    if (num == 130 && obj == audio_q && rc == 0) {
++        cyc.cycles = 1;
++        cyc.work = t0 > start ? t0 - start : 0;
++        cyc.idle = dt;
++        cyc.max_work = cyc.work;
++        cyc.out_wall = cyc.work > cyc.lv2_wall ? cyc.work - cyc.lv2_wall : 0;
++        const uint64_t cpu = c0 > start_cpu ? c0 - start_cpu : 0;
++        cyc.out_cpu = cpu > cyc.lv2_cpu ? cpu - cyc.lv2_cpu : 0;
++        aw_fold(&all, &cyc);
++        if (cyc.work > 5333333u) aw_fold(&slow, &cyc);
++        memset(&cyc, 0, sizeof cyc);
++        start = t1; start_cpu = c1;
++        if (t1 - window >= 5000000000ull) {
++            aw_print("5 s, all cycles", &all);
++            if (slow.cycles) aw_print("5 s, cycles with work over 5.33 ms", &slow);
++            if (sigs[0].n || nosig_n) aw_sig_print(sigs, nosig_n, nosig_ns, nosig_max);
++            if (jobs_c[0]) aw_job_print(jobs_n, jobs_c);
++            nosig_n = 0; nosig_ns = nosig_max = 0;
++            memset(&all, 0, sizeof all); memset(&slow, 0, sizeof slow);
++            window = t1;
++        }
++        return;
++    }
++    cyc.lv2_wall += dt; cyc.lv2_cpu += dc;
++    aw_add(cyc.s, num, obj, lr, 1, dt, dt);
++}
++#endif

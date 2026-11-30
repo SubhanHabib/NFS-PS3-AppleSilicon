@@ -1,0 +1,29 @@
+--- a/runtime/syscalls/sys_event.c
++++ b/runtime/syscalls/sys_event.c
+@@ -574,6 +574,26 @@
+     pthread_mutex_unlock(&q->lock);
+ #endif
+ 
++#ifdef __APPLE__
++    /* The thread receiving audio-period notifications produces the next PCM
++     * block for the mixer. Give that worker the same scheduling class as the
++     * mixer once it receives its first registered audio notification. */
++    static _Thread_local int audio_receiver;
++    if (!audio_receiver && evt.source && !evt.data1 && !evt.data2 && !evt.data3) {
++        extern int cellAudio_is_notify_key(uint64_t key);
++        if (cellAudio_is_notify_key(evt.source)) {
++            audio_receiver = 1;
++            qos_class_t before;
++            int priority;
++            pthread_get_qos_class_np(pthread_self(), &before, &priority);
++            const char *boost = getenv("AUDIO_BOOST");
++            int rc = boost && *boost == '0' ? 0 : pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++            if (getenv("AUDIO_RATE"))
++                fprintf(stderr, "[audio-events] receiver tid=%llu prior_qos=%u current_qos=%u result=%d\n",
++                    (unsigned long long)ctx->thread_id, (unsigned)before, (unsigned)qos_class_self(), rc);
++        }
++    }
++#endif
+     /* lv2 sys_event_queue_receive returns the event in REGISTERS r4..r7
+      * (r3=rc, r4=source, r5=data1, r6=data2, r7=data3) -- this is the ABI the
+      * caller reads (e.g. the SPURS service func_00C5DAB0 checks r4==source key,

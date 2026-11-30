@@ -1,0 +1,104 @@
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -776,13 +776,35 @@
+  * keeps writing relative to the published index, so every block gets LAG more periods (5.33 ms each) before it
+  * is played. play137: in heavy scenes the producer delivered ~187 blocks/s (= real time) but often a few ms late
+  * at the moment of consumption -> up to 268 "late holes" per 5 s. Costs LAG x 5.33 ms of latency. */
++/* NFS: the guest-visible read index follows the notify events the game has
++ * received (AUDIO_SYNC_INDEX, default on; 0 = off). ProStreet's sound thread
++ * writes a fixed distance ahead of the index it reads. When it wakes late and
++ * finds several events queued, the live index has already moved on, so it
++ * skipped the slots it should have filled; those played as holes and were
++ * never written. Now it sees the index step once per event, and a consumption
++ * lag (default 4 blocks, 21 ms) gives the late writes room to land. */
++static int audio_sync_index_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("AUDIO_SYNC_INDEX"); on = (e && *e == '0') ? 0 : 1; }
++    return on;
++}
++/* The synced index needs exactly one notify queue to follow. */
++static int audio_sync_index_active(void)
++{
++    if (!audio_sync_index_on()) return 0;
++    int queues = 0;
++    for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++) queues += s_notify_queues[i].in_use != 0;
++    return queues == 1;
++}
+ static u32 audio_lag_blocks(void)
+ {
+     extern volatile int g_abx;
+     static int lag = -1;
+-    if (lag < 0) { const char* e = getenv("AUDIO_LAG_BLOCKS"); lag = e ? atoi(e) : 2; if (lag < 0) lag = 0; if (lag > 4) lag = 4; }
++    if (lag < 0) { const char* e = getenv("AUDIO_LAG_BLOCKS"); lag = e ? atoi(e) : 4; if (lag < 0) lag = 0; if (lag > 4) lag = 4; }
+     (void)g_abx;
+-    { static int on = -1; if (on < 0) { const char* e = getenv("AUDIO_LAG_ON"); on = (e && *e == '1') ? 1 : 0; }
++    { static int on = -1; if (on < 0) { const char* e = getenv("AUDIO_LAG_ON"); on = e ? (*e == '1') : 2; }
++      if (on == 2) return audio_sync_index_active() ? (u32)lag : 0u;   /* NFS: lag while the synced index is in use */
+       return on ? (u32)lag : 0u; }   /* v139: off by default (play138: no gain); ABX 0x20 is the eager mode now */
+ }
+ static inline u32 audio_cons_block(const AudioPortSlot* port, u32 nblock)
+@@ -881,6 +903,28 @@
+     return have;
+ }
+ 
++/* How many blocks the published read index stays behind the real one: the
++ * notify events still queued for the game (plus the one the mixer is about to
++ * push). Kept below the consumption lag + 2, so the game's writes always land
++ * ahead of the block being played. s_audio_mutex is held. */
++extern int sys_event_queue_count_by_id(uint32_t queue_id);
++static u64 audio_index_behind(const AudioPortSlot* port, int pushing)
++{
++    if (!audio_sync_index_on()) return 0;
++    uint64_t key = 0; int queues = 0;
++    for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++)
++        if (s_notify_queues[i].in_use) { key = s_notify_queues[i].key; queues++; }
++    if (queues != 1) return 0;
++    const uint32_t qid = sys_event_find_queue_by_key(key);
++    const int queued = qid ? sys_event_queue_count_by_id(qid) : -1;
++    if (queued < 0) return 0;
++    u64 behind = (u64)queued + (pushing ? 1u : 0u);
++    const u64 cap = audio_lag_blocks() + 1;
++    if (behind > cap) behind = cap;
++    if (behind > port->read_index) behind = port->read_index;
++    return behind;
++}
++
+ /* Mix one block from all active ports into s_mix_buffer (stereo float) */
+ static int audio_mix_one_block(void)
+ {
+@@ -1156,7 +1200,7 @@
+          * size directly; an unbounded counter walks beyond the audio buffer. */
+         port->read_index++;
+         if (port->read_idx_addr)
+-            vm_write64((u32)port->read_idx_addr, port->read_index % nblock);
++            vm_write64((u32)port->read_idx_addr, (port->read_index - audio_index_behind(port, 1)) % nblock);
+     }
+ 
+     mutex_unlock(&s_audio_mutex);
+@@ -1173,6 +1217,25 @@
+  * Mixing thread
+  * -----------------------------------------------------------------------*/
+ 
++/* Called by sys_event_queue_receive after it took an audio notify event off
++ * the queue: publish the read index that belongs to that event. */
++void cellAudio_notify_received(uint64_t key)
++{
++    if (!key || !s_audio_initialized || !audio_sync_index_on()) return;
++    mutex_lock(&s_audio_mutex);
++    int found = 0;
++    for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++)
++        if (s_notify_queues[i].in_use && s_notify_queues[i].key == key) { found = 1; break; }
++    if (found) {
++        for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) {
++            AudioPortSlot* port = &s_ports[p];
++            if (!port->in_use || !port->read_idx_addr) continue;
++            const u64 nblock = port->param.nBlock ? port->param.nBlock : 1;
++            vm_write64((u32)port->read_idx_addr, (port->read_index - audio_index_behind(port, 0)) % nblock);
++        }
++    }
++    mutex_unlock(&s_audio_mutex);
++}
+ int cellAudio_is_notify_key(uint64_t key)
+ {
+     if (!key || !s_audio_initialized) return 0;

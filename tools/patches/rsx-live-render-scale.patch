@@ -1,0 +1,74 @@
+--- a/rsx_draw_engine.c
++++ b/rsx_draw_engine.c
+@@ -621,9 +621,37 @@
+ static int s_rs_phase = -1;
+ static float s_rs = 1.0f;
+ static u32 s_rs_w, s_rs_h;
++/* RENDER_SCALE_LIVE=1 (NFS): the host may change the scale while the game
++ * runs (rsx_engine_set_render_scale). Every fragment program then carries the
++ * WPOS rewrite (fp_alpha.w is 1 at full size), and display-size targets are
++ * remade at the new size the next time they are bound, as with
++ * RENDER_SCALE_PHASE. A request is taken at the next present. */
++static int s_rs_live;
++static volatile int s_rs_live_req = -1, s_rs_live_k = 80;
++void rsx_engine_set_render_scale(double pc)
++{
++    if (!(pc >= 25.0)) pc = 25.0;
++    if (pc > 100.0) pc = 100.0;
++    int k = (int)(pc * 0.8 + 0.5);
++    if (k < 20) k = 20;
++    if (k > 80) k = 80;
++    __atomic_store_n(&s_rs_live_req, k, __ATOMIC_RELEASE);
++}
++/* Called once per presented frame on the render thread. */
++static void eng_rscale_take_request(void)
++{
++    if (!s_rs_live) return;
++    const int k = __atomic_exchange_n(&s_rs_live_req, -1, __ATOMIC_ACQUIRE);
++    if (k < 0 || k == s_rs_live_k) return;
++    s_rs_live_k = k;
++    fprintf(stderr, "[rsx engine] RENDER_SCALE now %.1f%%: %ux%u targets drawn at %ux%u\n",
++            k * 1.25, g.width, g.height, (g.width * (u32)k + 40u) / 80u, (g.height * (u32)k + 40u) / 80u);
++}
+ static void eng_rscale_init(void)
+ {
+     if (__builtin_expect(s_rs_k >= 0, 1)) return;
++    const char* lv = getenv("RENDER_SCALE_LIVE");
++    s_rs_live = lv && *lv == '1';
+     const char* ph = getenv("RENDER_SCALE_PHASE");
+     if (ph && (*ph == '0' || *ph == '1')) s_rs_phase = *ph - '0';
+     const char* e = getenv("RENDER_SCALE");
+@@ -640,12 +668,15 @@
+         fprintf(stderr, "[rsx engine] RENDER_SCALE %.1f%%: %ux%u targets drawn at %ux%u%s\n",
+                 (double)s_rs * 100.0, g.width, g.height, s_rs_w, s_rs_h,
+                 s_rs_phase < 0 ? "" : s_rs_phase ? " (odd A/B phases)" : " (even A/B phases)");
++    s_rs_live_k = s_rs_k;
++    if (s_rs_live) fprintf(stderr, "[rsx engine] RENDER_SCALE_LIVE: scale may change in game\n");
+ }
+-int rsx_engine_render_scaled(void) { eng_rscale_init(); return s_rs_k != 80; }
++int rsx_engine_render_scaled(void) { eng_rscale_init(); return s_rs_k != 80 || s_rs_live; }
+ /* The scale (in 80ths) a display-size target made now gets. */
+ static inline int eng_rs_k_now(void)
+ {
+     eng_rscale_init();
++    if (s_rs_live) return s_rs_live_k;
+     if (s_rs_phase < 0) return s_rs_k;
+     return (g_ab_phase & 1) == s_rs_phase ? s_rs_k : 80;
+ }
+@@ -688,7 +719,7 @@
+                 g.surfaces[i].fmt == want_fmt) {
+ #if defined(__APPLE__)
+                 /* RENDER_SCALE_PHASE: remade at the size of the current phase. */
+-                if (s_rs_phase >= 0 && want_w == g.width && want_h == g.height &&
++                if ((s_rs_phase >= 0 || s_rs_live) && want_w == g.width && want_h == g.height &&
+                     g.surfaces[i].aw != (g.width * (u32)eng_rs_k_now() + 40u) / 80u) {
+                     slot = i;
+                     break;
+@@ -5196,6 +5227,7 @@
+ #if defined(__APPLE__)
+     eng_tcs_frame();
+     eng_gcs_frame();
++    eng_rscale_take_request();
+ #endif
+     g.frames++;
+     g.last_guest_draws = g.guest_draws;

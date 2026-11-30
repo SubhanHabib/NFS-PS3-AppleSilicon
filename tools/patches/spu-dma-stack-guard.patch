@@ -1,0 +1,165 @@
+--- a/spu_dma.h
++++ b/spu_dma.h
+@@ -22,6 +22,8 @@
+ #include <stdio.h>
+ #include <stdio.h>
+ #include "../platform/win32_compat.h"
++#include <pthread.h>
++#include "StackGuard.h"   /* NFS_DMA_GUARD (apple/StackGuard.c) */
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -47,6 +49,15 @@
+     if (size == 0) return 0;
+     if ((uint64_t)e + (uint64_t)size > 0x100000000ull) return 0;   /* past 4 GB */
+     if (!vm_base) return 0;
++    /* NFS_DMA_GUARD (apple/StackGuard.h): inside the PPU stack area the page bits decide, for every 4 KB page of
++     * the range. That area is read-write from boot, so there is no page query and no demand commit there: the
++     * 64 KB check below missed guards inside a 64 KB page, and its demand commit made a guard at the start of
++     * a 64 KB page read-write. A range that also covers memory outside the area gets the old check for that part. */
++    if (__builtin_expect((uint32_t)(e + size - 1) >= NFS_SG_LO && e < NFS_SG_HI, 0) && g_nfs_sg_on > 0) {
++        const uint32_t last = e + size - 1;
++        if (e >= NFS_SG_LO && last < NFS_SG_HI) return nfs_sg_range_ok(e, last);
++        if (!nfs_sg_range_ok(e < NFS_SG_LO ? NFS_SG_LO : e, last < NFS_SG_HI ? last : NFS_SG_HI - 1)) return 0;
++    }
+     /* Committed-page bitmap as a self-healing CACHE of VirtualQuery. The
+      * demand-commit fault handler seeds it, but regions the host commits
+      * directly (the D3D12 backend's VRAM window never faults) start unseeded
+@@ -359,9 +370,28 @@
+     if (dmastat && __builtin_expect((++st->n_ops & 0x3FFFu) == 0, 0)) spu_dmastat_flush();
+     return 0;
+ }
++static void* nfs_sg_selftest(void* unused);
++/* NFS_DMA_GUARD_TEST=<s>: start the synthetic test (below) on its own thread, once, <s> seconds after start. */
++static inline void nfs_sg_test_tick(void)
++{
++    static unsigned s_k;
++    static int s_claim;
++    if ((++s_k & 0xFFFu) != 0 || nfs_sg_uptime() < (double)g_nfs_sg_test) return;
++    if (__atomic_exchange_n(&s_claim, 1, __ATOMIC_ACQ_REL)) return;
++    g_nfs_sg_test = 0;
++    pthread_t th;
++    if (pthread_create(&th, NULL, nfs_sg_selftest, NULL) == 0) pthread_detach(th);
++}
+ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+                                    uint32_t size, uint32_t cmd)
+ {
++    if (__builtin_expect(g_nfs_sg_test != 0, 0)) nfs_sg_test_tick();
++    if (g_nfs_sg_on > 0) {   /* NFS_DMA_GUARD (c): this SPU thread's recent GETs, and every DMA into the stack area */
++        const uint32_t e32 = (uint32_t)ea;
++        if (mfc_is_get(cmd)) nfs_sg_note_get(lsa, e32, size);
++        if (__builtin_expect(e32 + size > NFS_SG_LO && e32 < NFS_SG_HI && size, 0))
++            nfs_sg_dma(spu, lsa, e32, size, cmd, mfc_is_get(cmd));
++    }
+     { extern volatile uint32_t g_ftl_line; extern void ps3_ftl(int, uint32_t, uint32_t);   /* v115 */
+       if (g_ftl_line + 1u > 1u && mfc_is_put(cmd) && (uint32_t)ea < g_ftl_line + 128u && (uint32_t)ea + size > g_ftl_line)
+           ps3_ftl(3, (uint32_t)ea, size); }
+@@ -958,6 +988,108 @@
+  * The list resides in the SPU's local store at `lsa`.
+  * Each list element describes a (size, EA) pair for a sub-transfer.
+  */
++/* NFS_DMA_GUARD_TEST=<s> (Mac test): DMAs from a made-up SPU context (image -7, spu 0x7E57) at two stacks made
++ * for the test, then a quiet GET at the bottom of each live game thread stack and in its guard (image -8).
++ * Stack A is sized so that B's guard starts inside a 64 KB page, where the old check does not look.
++ * With NFS_DMA_GUARD=0 only T3 runs: the old check passes it and the copy is expected to crash, as on the iPhone. */
++static void* nfs_sg_selftest(void* unused)
++{
++    (void)unused;
++    extern uint8_t g_vm_page_bitmap[65536 / 8];
++    spu_context* c = (spu_context*)calloc(1, sizeof(spu_context));
++    if (!c) return NULL;
++    spu_context_init(c, 0x7E57u);
++    c->image_id = NFS_SG_TEST_IMAGE;
++    c->pc = 0x1D04u;
++    const uint32_t pg = nfs_sg_page();
++    uint32_t sa = 0x10000u;
++    if (((nfs_sg_test_next() + pg + sa) & 0xFFFFu) == 0) sa += pg;
++    const uint32_t A = nfs_sg_test_stack(sa, "nfs-sg test A"), B = nfs_sg_test_stack(0x4000u, "nfs-sg test B");
++    if (!A || !B) { fprintf(stderr, "[nfs-sg-test] FAIL: no test stacks\n"); free(c); return NULL; }
++    const uint32_t span = (sa + pg - 1) & ~(pg - 1), At = A + span, Bg = B - pg;
++#define NFS_SG_BIT(a) ((g_vm_page_bitmap[(a) >> 19] >> (((a) >> 16) & 7)) & 1)
++    fprintf(stderr, "[nfs-sg-test] at %.1f s, guard %s, %s DMA path, host page 0x%x: stack A 0x%08x-0x%08x, "
++                    "B's guard 0x%08x-0x%08x (%s a 64 KB page), B 0x%08x; old commit cache bits: A %d, B's guard %d\n",
++            nfs_sg_uptime(), g_nfs_sg_on > 0 ? "on" : "OFF", spu_dma_fast_now() ? "fast" : "old", pg, A, At, Bg, B,
++            (Bg & 0xFFFFu) ? "inside" : "at the start of", B, NFS_SG_BIT(A), NFS_SG_BIT(Bg));
++    int n = 0, fails = 0;
++#define NFS_SG_T(name, expect, expr) do { const int rc_ = (expr); n++; fails += rc_ != (expect); \
++        fprintf(stderr, "[nfs-sg-test] %s: rc %d (expect %d) %s\n", name, rc_, (expect), rc_ == (expect) ? "PASS" : "FAIL"); } while (0)
++    if (g_nfs_sg_on <= 0) {
++        fprintf(stderr, "[nfs-sg-test] guard off: T3 next, a PUT from A across 0x%08x into B's guard. The old check passes it, "
++                        "so the copy is expected to crash here (SIGBUS), as on the iPhone.\n", At);
++        fflush(stderr);
++        NFS_SG_T("T3 PUT from A into B's guard", -1, mfc_do_transfer(c, 0x10000u, At - 0x1000u, 0x2000u, MFC_PUT_CMD));
++        fprintf(stderr, "[nfs-sg-test] guard off: no crash\n");
++        free(c);
++        return NULL;
++    }
++    NFS_SG_T("T1 PUT inside live stack A (made late, never touched)", 0, mfc_do_transfer(c, 0x10000u, A + 0x2000u, 0x1000u, MFC_PUT_CMD));
++    NFS_SG_T("T2 GET inside live stack A", 0, mfc_do_transfer(c, 0x20000u, A + 0x3000u, 0x1000u, MFC_GET_CMD));
++    NFS_SG_T("T3 PUT from A across its top into B's guard", -1, mfc_do_transfer(c, 0x10000u, At - 0x1000u, 0x2000u, MFC_PUT_CMD));
++    NFS_SG_T("T4 GET from A across its top into B's guard", -1, mfc_do_transfer(c, 0x20000u, At - 0x1000u, 0x2000u, MFC_GET_CMD));
++    NFS_SG_T("T5 PUT inside B's guard", -1, mfc_do_transfer(c, 0x10000u, Bg + 0x100u, 0x80u, MFC_PUT_CMD));
++    NFS_SG_T("T6 lock line check in B's guard", 0, mfc_ea_range_committed(Bg + 0x80u, 128u));
++    NFS_SG_T("T6b lock line check inside B", 1, mfc_ea_range_committed(B + 0x80u, 128u));
++    NFS_SG_T("T6c PUT inside live stack B", 0, mfc_do_transfer(c, 0x10000u, B + 0x100u, 0x80u, MFC_PUT_CMD));
++    nfs_sg_end(A);
++    NFS_SG_T("T7 PUT inside A after its thread ended", -1, mfc_do_transfer(c, 0x10000u, A + 0x2000u, 0x1000u, MFC_PUT_CMD));
++    nfs_sg_create(A, sa, span, pg, 0, "nfs-sg test A again", NULL, NULL);
++    NFS_SG_T("T8 PUT inside A made again (reused)", 0, mfc_do_transfer(c, 0x10000u, A + 0x2000u, 0x1000u, MFC_PUT_CMD));
++    /* T10 / T11: the full (c) log line, as the phone would print it (image -9 = not the brief test form).
++     * Planted: a job descriptor at D (word 3 = a stack EA), a word at X holding a stack EA, a queue lock line at Q,
++     * a job manager pick (r104 / r102 / r103 / r120, r3..r7, resv = Q) and a PPU stwcx. on Q by tid 2 after the pick.
++     * The word at X is changed after its GET (the log must say CHANGED). Check the two [nfs-sdma] lines by eye. */
++    {
++        const uint32_t X = A + 0x4000u, D = A + 0x5000u, Q = A + 0x6000u, E = A + 0x2000u;
++        uint32_t* hx = (uint32_t*)(vm_base + X);
++        uint32_t* hd = (uint32_t*)(vm_base + D);
++        for (uint32_t k = 0; k < 32; k++) hd[k] = __builtin_bswap32(k == 3 ? E : 0xDE5C0000u + k);
++        *hx = __builtin_bswap32(E + 0x40u);
++        c->image_id = -9;
++        c->pc = 0x1D00u;
++        mfc_do_transfer(c, 0x3EE80u, D, 0x80u, MFC_GET_CMD);
++        mfc_do_transfer(c, 0x30000u, X, 0x10u, MFC_GET_CMD);
++        *hx = __builtin_bswap32(0x12345678u);
++        c->ls[0x3E000] = 0x00; c->ls[0x3E001] = 0x00; c->ls[0x3E002] = 0x1D; c->ls[0x3E003] = 0x04;
++        c->gpr[104]._u32[0] = 0x3E000u; c->gpr[102]._u32[0] = 0x3E000u; c->gpr[103]._u32[0] = 0x3E400u;
++        c->gpr[120]._u32[0] = 7u;
++        for (int k = 0; k < 5; k++) c->gpr[3 + k]._u32[0] = k == 0 ? E : 0x100u * (uint32_t)k;
++        c->resv_ea = Q;
++        nfs_sg_pick(c, (void*)nfs_sg_selftest);
++        nfs_sg_cas_note(Q + 4u, 0x00ABCDE0u, 2u);
++        c->pc = 0x1D04u;
++        NFS_SG_T("T10 PUT inside A with a planted job pick (full log line)", 0, mfc_do_transfer(c, 0x10000u, E, 0x1000u, MFC_PUT_CMD));
++        c->pc = 0x1D08u;
++        NFS_SG_T("T11 PUT from A into B's guard (full log line)", -1, mfc_do_transfer(c, 0x10000u, At - 0x1000u, 0x2000u, MFC_PUT_CMD));
++        c->resv_ea = 0;
++    }
++    c->image_id = NFS_SG_QUIET_IMAGE;
++    int live = 0, late = 0, ok_lo = 0, ok_guard = 0, ended = 0;
++    for (int i = 0; ; i++) {
++        uint32_t lo, hi, tid; const char* nm; double made; int done;
++        if (!nfs_sg_stack_info(i, &lo, &hi, &tid, &nm, &made, &done)) break;
++        if (!tid) continue;
++        if (done) { ended++; continue; }
++        live++;
++        late += made > 10.0;
++        const int r1 = mfc_do_transfer(c, 0x30000u, lo, 16u, MFC_GET_CMD);
++        const int r2 = mfc_do_transfer(c, 0x30010u, lo - 16u, 16u, MFC_GET_CMD);
++        ok_lo += r1 == 0; ok_guard += r2 == -1;
++        if (r1 != 0 || r2 != -1)
++            fprintf(stderr, "[nfs-sg-test] T9 tid %u \"%s\" 0x%08x-0x%08x: bottom rc %d, guard rc %d -- FAIL\n", tid, nm, lo, hi, r1, r2);
++    }
++    n++; fails += !(live && ok_lo == live && ok_guard == live);
++    fprintf(stderr, "[nfs-sg-test] T9 live game thread stacks %d (%d made after the first 10 s; %d threads ended): "
++                    "GET at the stack bottom ok %d/%d, GET in the guard refused %d/%d %s\n",
++            live, late, ended, ok_lo, live, ok_guard, live, (live && ok_lo == live && ok_guard == live) ? "PASS" : "FAIL");
++    fprintf(stderr, "[nfs-sg-test] done: %d of %d PASS%s\n", n - fails, n, fails ? " -- FAIL" : "");
++#undef NFS_SG_T
++#undef NFS_SG_BIT
++    free(c);
++    return NULL;
++}
++
+ /* Core list runner used by both the initial submit and the stall-ack resume.
+  * Transfers elements starting at elem_lsa; on a stall-and-notify element
+  * (bit 15 of the size halfword) it PARKS the remainder in the context, raises

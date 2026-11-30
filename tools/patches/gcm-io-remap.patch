@@ -1,0 +1,47 @@
+--- source
++++ source
+@@ -38,6 +38,12 @@
+ #else
+ #include <time.h>
+ #endif
++
++/* NFS (Build 19): 64 IO mapping slots instead of the header's 16. Undercover maps 11 different main
++ * memory ranges, some of them many times, and the Cars menu took it past 16: "no free IO mapping slots",
++ * a failed map, then a crash (iPhone ph18-u100q0, 28 Nov). Only this file uses the constant. */
++#undef CELL_GCM_MAX_IO_MAPPINGS
++#define CELL_GCM_MAX_IO_MAPPINGS 64
+ 
+ static inline u32 gcm_read_be32_direct(const u8* p)
+ {
+@@ -4027,15 +4033,29 @@
+         return CELL_GCM_ERROR_INVALID_ALIGNMENT;
+     }
+ 
+-    /* Allocate a fresh IO region past the Init command-buffer window. */
+-    u32 io_offset = gcm_io_alloc(size);
++    /* NFS (Build 19): the same range mapped again keeps the slot and IO offset it already has. Undercover
++     * maps the same ea and size again and again (0x4E900000 seven times by the Cars menu) and never unmaps;
++     * each repeat used to take a new slot and a new piece of the IO window until the slots ran out. */
++    for (int i = 0; i < CELL_GCM_MAX_IO_MAPPINGS; i++) {
++        IoMapping* m = &s_io_mappings[i];
++        if (m->active && m->ea == ea && m->size == size) {
++            populate_offset_table(ea, m->io, size);
++            printf("[cellGcmSys] MapMainMemory: ea 0x%08X already mapped at io 0x%08X, reused\n", ea, m->io);
++            vm_write32((uint32_t)(uintptr_t)offset, m->io);   /* guest out-param */
++            return CELL_OK;
++        }
++    }
+ 
++    /* NFS (Build 19): take the slot first, so a refused map no longer uses up IO space. */
+     IoMapping* mapping = find_free_mapping();
+     if (!mapping) {
+         printf("[cellGcmSys] WARNING: no free IO mapping slots\n");
+         return CELL_GCM_ERROR_FAILURE;
+     }
+ 
++    /* Allocate a fresh IO region past the Init command-buffer window. */
++    u32 io_offset = gcm_io_alloc(size);
++
+     mapping->ea     = ea;
+     mapping->io     = io_offset;
+     mapping->size   = size;

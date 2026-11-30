@@ -1,0 +1,80 @@
+--- a/rsx_metal_backend.m
++++ b/rsx_metal_backend.m
+@@ -2561,6 +2561,43 @@
+ static u64 s_last_temporal_ns;
+ static u32 s_scene_score, s_temporal_frames, s_spatial_frames, s_linear_frames, s_temporal_resets;
+ static int s_temporal_on, s_scene_reversed, s_previous_reversed, s_temporal_stats, s_jitter_phase;
++
++static int eng_temporal_load(void)
++{
++    if (s_motion_lib) return 1;
++    if (@available(iOS 17.4, macOS 14.4, *)) {
++        if ([MTLFXTemporalScalerDescriptor supportsDevice:s_dev]) {
++            NSURL *url = [NSBundle.mainBundle URLForResource:@"TemporalMotion" withExtension:@"msl"];
++            NSError *error = nil;
++            NSString *source = url ? [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:&error] : nil;
++            s_motion_lib = source ? [s_dev newLibraryWithSource:source options:nil error:&error] : nil;
++            if (!s_motion_lib) NSLog(@"[NFS MetalFX] motion kernels unavailable %@", error);
++        }
++    }
++    return s_motion_lib != nil;
++}
++
++/* The player's Upscaling setting while the game runs (apple/Mobile.mm):
++ * 0 linear, 1 MetalFX spatial, 2 MetalFX temporal. Taken by the encode
++ * thread at the next present, which owns the scalers and their history. */
++static volatile int s_upscaler_req = -1;
++void nfs_metal_set_upscaler(int mode)
++{
++    __atomic_store_n(&s_upscaler_req, mode, __ATOMIC_RELEASE);
++}
++static void eng_upscaler_take_request(void)
++{
++    const int mode = __atomic_exchange_n(&s_upscaler_req, -1, __ATOMIC_ACQUIRE);
++    if (mode < 0) return;
++    const int spatial = [MTLFXSpatialScalerDescriptor supportsDevice:s_dev];
++    s_mfx_on = mode >= 1 && spatial;
++    s_temporal_on = mode == 2 && eng_temporal_load();
++    if (!s_mfx_on) { s_mfx = nil; s_mfx_out = nil; }
++    if (!s_temporal_on) s_temporal = nil;
++    s_failed_iw = s_failed_ih = s_failed_ow = s_failed_oh = 0;
++    fprintf(stderr, "[NFS MetalFX] setting: %s\n",
++            s_temporal_on ? "temporal" : s_mfx_on ? "spatial" : "linear");
++}
+ 
+ static void eng_temporal_init(void)
+ {
+@@ -2569,16 +2606,7 @@
+     if (mode && strcmp(mode, "linear") == 0) s_mfx_on = 0;
+     else if (mode && (!strcmp(mode, "spatial") || !strcmp(mode, "temporal"))) {
+         s_mfx_on = [MTLFXSpatialScalerDescriptor supportsDevice:s_dev];
+-        if (@available(iOS 17.4, macOS 14.4, *)) {
+-            if (!strcmp(mode, "temporal") && [MTLFXTemporalScalerDescriptor supportsDevice:s_dev]) {
+-                NSURL *url = [NSBundle.mainBundle URLForResource:@"TemporalMotion" withExtension:@"msl"];
+-                NSError *error = nil;
+-                NSString *source = url ? [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:&error] : nil;
+-                s_motion_lib = source ? [s_dev newLibraryWithSource:source options:nil error:&error] : nil;
+-                s_temporal_on = s_motion_lib != nil;
+-                if (!s_temporal_on) NSLog(@"[NFS MetalFX] motion kernels unavailable %@", error);
+-            }
+-        }
++        if (!strcmp(mode, "temporal")) s_temporal_on = eng_temporal_load();
+     }
+     s_temporal_stats = getenv("NFS_FRAME_TIMING") || getenv("NFS_METALFX_STATS");
+     fprintf(stderr, "[NFS MetalFX] requested=%s temporal_available=%d\n", mode ? mode : "default", s_temporal_on);
+@@ -4692,6 +4720,7 @@
+ }
+ #else
+ void rsx_metal_set_metalfx(int on) { (void)on; }
++void nfs_metal_set_upscaler(int mode) { (void)mode; }
+ #endif
+ 
+ static void eng_blit_to_display(id<MTLCommandBuffer> cb, id<MTLTexture> src,
+@@ -4728,6 +4757,7 @@
+     id<MTLTexture> img = src;
+ #if PS3RECOMP_HAVE_METALFX
+     if (present) {
++        eng_upscaler_take_request();
+         id<MTLTexture> up = nil;
+         const char *mode = "linear";
+         if (vp.width > sw && vp.height > sh && eng_metalfx_phase_ok()) {

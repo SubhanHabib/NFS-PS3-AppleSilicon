@@ -1,0 +1,17 @@
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -438,6 +438,14 @@
+     uint8_t m = (uint8_t)(0x80u >> (t & 7));
+     if (r) { if (on) r[t / 8] |= m; else r[t / 8] &= (uint8_t)~m; }
+     ts_unlock();
++}
++
++/* NFS: cellSpursCreateTask claims the slot before it enables the task, so
++ * spu_taskset_task_exited never starts a task that CreateTask is about to
++ * dispatch itself. */
++void nfs_spu_taskset_claim(uint32_t taskset_ea, uint32_t task, int on)
++{
++    spu_taskset_mark(taskset_ea, task, on);
+ }
+ 
+ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)

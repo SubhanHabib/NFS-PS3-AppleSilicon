@@ -1,0 +1,41 @@
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -15,6 +15,7 @@
+ #include "../../runtime/ps3_log.h"
+ #include "spu_workload.h"   /* SPU image -> lifted-entry dispatch (runtime/spu) */
+ #include "spurs_taskset.h"  /* REAL BE CellSpursTaskset layout builders (fork Option-B) */
++void nfs_spu_taskset_claim(uint32_t taskset_ea, uint32_t task, int on);   /* NFS: spu_workload.c */
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_base (guest mem) */
+ #include "ps3emu/hz_stats.h"   /* v225A hitch attribution (FIOS_HLE inflate time) */
+ #include <stdio.h>
+@@ -1380,6 +1381,14 @@
+             (void)taskId_h;
+             taskset->taskCount++;
+ 
++            /* NFS: mark the slot as running BEFORE its enabled+ready bits go up.
++             * This call dispatches the task itself (below). Without the mark, a
++             * task of the same taskset that exits in between sees an enabled,
++             * ready, not-running slot and starts it a second time. In Carbon the
++             * extra run sets the visibility event flag once more than the PPU
++             * waits for, the next wait returns early, and the world-box gather
++             * task is overwritten before it runs (streets vanish). */
++            if (elf) nfs_spu_taskset_claim(taskset_ea, i, 1);
+             /* Register the task in the REAL BE taskset: writes task_info[slot]
+              * (args/elf/context/ls_pattern) + sets enabled+ready bits so the PM's
+              * SELECT_TASK picks it. Slot index i = the SPURS taskId (bitset bit). */
+@@ -1461,11 +1470,12 @@
+                  * as the guest EA (the SPU job's DMA uses guest EAs / r3). */
+                 const uint8_t* host_elf = GUEST_PTR(elf, const uint8_t*);
+                 size_t sz = spu_elf_image_size(host_elf, 2u * 1024 * 1024);
+-                if (sz)
++                if (!sz ||
+                     /* Async: SPURS tasks are persistent workers — running them
+                      * inline would block this PPU thread forever (deadlock). */
+-                    spu_workload_dispatch_async(host_elf, (uint32_t)sz,
+-                                                (uint32_t)(uintptr_t)context);
++                    !spu_workload_dispatch_async(host_elf, (uint32_t)sz,
++                                                 (uint32_t)(uintptr_t)context))
++                    nfs_spu_taskset_claim(taskset_ea, i, 0);   /* not started here */
+             }
+             return CELL_OK;
+         }

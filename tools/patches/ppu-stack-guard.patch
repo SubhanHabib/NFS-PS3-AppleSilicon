@@ -1,0 +1,92 @@
+--- a/runtime/syscalls/sys_ppu_thread.c
++++ b/runtime/syscalls/sys_ppu_thread.c
+@@ -23,6 +23,9 @@
+ #include <string.h>
+ #include <stdio.h>
+ #include <stdlib.h>   /* getenv (else return value truncated to int on x64) */
++#if defined(__APPLE__)
++#include "StackGuard.h"   /* NFS_DMA_GUARD: SPU DMAs into guard pages and ended threads' stacks are refused */
++#endif
+ #ifndef _WIN32
+ #include <errno.h>
+ #endif
+@@ -104,6 +107,9 @@
+ #endif
+ {
+     ppu_thread_info* info = (ppu_thread_info*)param;
++#if defined(__APPLE__)
++    const uint32_t sg_stack_lo = info->stack_addr;   /* NFS_DMA_GUARD: this thread's stack (the slot may be reused before the end) */
++#endif
+ 
+ #ifdef _WIN32
+     /* Reserve stack for the STACK_OVERFLOW handler, same as main() does for the
+@@ -205,6 +211,9 @@
+                 (unsigned long long)info->ctx.thread_id);
+     }
+ 
++#if defined(__APPLE__)
++    nfs_sg_end(sg_stack_lo);   /* NFS_DMA_GUARD: the thread is done; SPU DMAs into its stack are refused from now */
++#endif
+     /* Mark as finished */
+     table_lock();
+     info->exit_status = (int64_t)info->ctx.gpr[3];
+@@ -420,6 +429,11 @@
+         strncpy(t->name, name, sizeof(t->name) - 1);
+         t->name[sizeof(t->name) - 1] = '\0';
+     }
++#if defined(__APPLE__)
++    /* NFS_DMA_GUARD: the stack is live (SPU DMAs allowed), its guard page is refused. */
++    nfs_sg_create(stack_addr, stack_size, VM_ALIGN_UP(stack_size, vm_host_page_size()), vm_host_page_size(),
++                  (uint32_t)thread_id, t->name, t->ctx.gpr, &t->ctx.lr);
++#endif
+ 
+     /* Create synchronization for join */
+ #ifdef _WIN32
+@@ -544,6 +558,9 @@
+         }
+     }
+     if (rc != 0) {
++#if defined(__APPLE__)
++        nfs_sg_end(stack_addr);   /* NFS_DMA_GUARD: no thread will run on this stack */
++#endif
+         t->state = PPU_THREAD_STATE_FREE;
+         pthread_mutex_destroy(&t->finish_mutex);
+         pthread_cond_destroy(&t->finish_cond);
+@@ -561,6 +578,9 @@
+ {
+     if (slot < 0 || slot >= PPU_THREAD_MAX) return 0;
+     ppu_thread_info* t = &g_ppu_threads[slot];
++    /* NFS_DMA_GUARD: a thread from a save state runs on its saved stack again. */
++    nfs_sg_create(t->stack_addr, t->stack_size, VM_ALIGN_UP(t->stack_size, vm_host_page_size()), vm_host_page_size(),
++                  (uint32_t)slot + 1u, t->name, t->ctx.gpr, &t->ctx.lr);
+     pthread_mutex_init(&t->finish_mutex, NULL);
+     pthread_cond_init(&t->finish_cond, NULL);
+     t->finished = 0;
+@@ -570,7 +590,27 @@
+     const int rc = pthread_create(&t->host_thread, &attr, ppu_host_thread_proc, t);
+     pthread_attr_destroy(&attr);
+     return rc == 0;
++}
++#endif
++
++#if defined(__APPLE__)
++/* NFS_DMA_GUARD_TEST (apple/StackGuard.h): stacks for the synthetic test, from the same allocator. */
++uint32_t nfs_sg_test_stack(uint32_t size, const char* name)
++{
++    table_lock();
++    const uint32_t lo = vm_stack_allocate(&g_vm_stack_alloc, size);
++    table_unlock();
++    if (lo) nfs_sg_create(lo, size, VM_ALIGN_UP(size, vm_host_page_size()), vm_host_page_size(), 0, name, NULL, NULL);
++    return lo;
+ }
++uint32_t nfs_sg_test_next(void)
++{
++    table_lock();
++    const uint32_t n = g_vm_stack_alloc.next_addr;
++    table_unlock();
++    return n;
++}
++uint32_t nfs_sg_page(void) { return vm_host_page_size(); }
+ #endif
+ 
+ /* ---------------------------------------------------------------------------

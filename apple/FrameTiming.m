@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 
 typedef enum { NFS_REACHED, NFS_PRESENTED, NFS_SKIPPED, NFS_GPU_DONE, NFS_GPU_CALLBACK,
@@ -45,6 +46,29 @@ static void write_clock_anchor(void)
             (unsigned long long)(before + (after - before) / 2));
 }
 
+static void report_device_state(void)
+{
+    static uint64_t last_ns, last_cpu_us;
+    static NSInteger previous_thermal = -1, previous_power = -1;
+    NSProcessInfo *process = NSProcessInfo.processInfo;
+    NSInteger thermal = process.thermalState;
+    BOOL low_power = process.lowPowerModeEnabled;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    if (thermal == previous_thermal && low_power == previous_power && now - last_ns < 5000000000ull)
+        return;
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage)) return;
+    uint64_t cpu_us = ((uint64_t)usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000
+        + usage.ru_utime.tv_usec + usage.ru_stime.tv_usec;
+    double cores = last_ns && now > last_ns ? 1000.0 * (cpu_us - last_cpu_us) / (now - last_ns) : 0;
+    fprintf(stderr, "[NFS device] monotonic_ns=%llu thermal=%ld low_power=%d process_cpu_cores=%.2f\n",
+            (unsigned long long)now, (long)thermal, (int)low_power, cores);
+    last_ns = now;
+    last_cpu_us = cpu_us;
+    previous_thermal = thermal;
+    previous_power = low_power;
+}
+
 static void flush_events(void)
 {
     static NfsFrameEvent batch[NFS_EVENT_CAPACITY]; /* accessed only on writer */
@@ -65,6 +89,7 @@ static void flush_events(void)
     }
     if (dropped) fprintf(csv, "0,overflow,0,lost,%llu\n", (unsigned long long)dropped);
     write_clock_anchor();
+    report_device_state();
     fflush(csv);
 }
 

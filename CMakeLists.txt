@@ -19,11 +19,14 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/too
     "${PS3RECOMP_DIR}" "${port_runtime}" COMMAND_ERROR_IS_FATAL ANY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/prepare_runtime.py tools/patches/hdd-game-data.patch tools/patches/memory-containers.patch tools/patches/spu-group-members.patch tools/patches/ppu-process-args.patch tools/patches/vdec-native-mpeg.patch tools/patches/gcm-flip-ring.patch tools/patches/gcm-explicit-address.patch tools/patches/gcm-default-fragments.patch tools/patches/gcm-memory-transfer.patch tools/patches/gcm-reserve-callback.patch tools/patches/rsx-multisample-surface.patch
     tools/patches/rsx-sampled-textures.patch tools/patches/metal-stencil-view.patch tools/patches/metal-temporal.patch tools/patches/metal-shader-cache.patch
-    tools/patches/audio-port-clock.patch tools/patches/rsx-volume-engine.patch tools/patches/rsx-scanout-timing.patch
-    tools/patches/gcm-live-offset-tables.patch tools/patches/gcm-deferred-scanout.patch tools/patches/netctl-log-level.patch tools/patches/runner-fifo-wakeup.patch tools/patches/gcm-ordered-scanout.patch tools/patches/metal-ordered-scanout.patch tools/patches/metal-surface-views.patch tools/patches/rsx-volume-interface.patch
-    tools/patches/rsx-volume-metal.patch tools/patches/rsx-volume-shader.patch tools/patches/savedata-stat-end.patch tools/patches/spu-dma-poll.patch)
-foreach(rel IN ITEMS templates/project/main.cpp libs/audio/cellAudio.c libs/network/cellNetCtl.c libs/system/cellGame.c libs/input/cellPad.c libs/system/cellSaveData.c libs/video/cellGcmSys.c libs/video/rsx_dispatch.c
-    libs/video/rsx_draw_engine.c libs/video/rsx_fp_decompiler.c libs/video/rsx_metal_backend.m runtime/syscalls/sys_memory.c libs/codec/cellVdec.c runtime/syscalls/lv2_register.c runtime/spu/spu_channels.c runtime/syscalls/sys_fs.c libs/filesystem/cellFs.c runtime/ppu/ppu_sysprx.cpp runtime/ppu/ppu_fs.cpp runtime/ppu/ppu_loader.cpp)
+    tools/patches/audio-port-clock.patch tools/patches/audio-receiver-qos.patch tools/patches/rsx-volume-engine.patch tools/patches/rsx-scanout-timing.patch
+    tools/patches/gcm-live-offset-tables.patch tools/patches/gcm-deferred-scanout.patch tools/patches/netctl-log-level.patch tools/patches/runner-fifo-wakeup.patch tools/patches/runner-background-park.patch tools/patches/gcm-ordered-scanout.patch tools/patches/metal-ordered-scanout.patch tools/patches/metal-surface-views.patch tools/patches/rsx-volume-interface.patch
+    tools/patches/rsx-volume-metal.patch tools/patches/rsx-volume-shader.patch tools/patches/savedata-stat-end.patch tools/patches/spu-dma-poll.patch
+    tools/patches/rsx-live-render-scale.patch tools/patches/metal-live-upscaler.patch tools/patches/gcm-flip-pace.patch tools/patches/metal-frame-pace.patch tools/patches/audio-producer-stats.patch tools/patches/audio-receiver-stats.patch tools/patches/audio-event-index.patch tools/patches/audio-event-index-receive.patch tools/patches/spurs-task-claim.patch tools/patches/spu-task-claim.patch
+    tools/patches/audio-receiver-wait.patch tools/patches/spu-thread-qos.patch tools/patches/ppu-thread-qos.patch
+    tools/patches/spu-dma-stack-guard.patch tools/patches/ppu-stack-guard.patch tools/patches/gcm-io-remap.patch)
+foreach(rel IN ITEMS templates/project/main.cpp libs/audio/cellAudio.c runtime/syscalls/sys_event.c libs/network/cellNetCtl.c libs/system/cellGame.c libs/input/cellPad.c libs/system/cellSaveData.c libs/video/cellGcmSys.c libs/video/rsx_dispatch.c
+    libs/video/rsx_draw_engine.c libs/video/rsx_fp_decompiler.c libs/video/rsx_metal_backend.m runtime/syscalls/sys_memory.c libs/codec/cellVdec.c runtime/syscalls/lv2_register.c runtime/syscalls/sys_ppu_thread.c runtime/spu/spu_channels.c runtime/syscalls/sys_fs.c libs/filesystem/cellFs.c runtime/ppu/ppu_sysprx.cpp runtime/ppu/ppu_fs.cpp runtime/ppu/ppu_loader.cpp libs/spurs/cellSpurs.c runtime/spu/spu_workload.c runtime/spu/spu_drain.c)
     get_filename_component(name "${rel}" NAME)
     get_filename_component(subdir "${rel}" DIRECTORY)
     if(subdir STREQUAL "runtime/ppu" OR subdir STREQUAL "templates/project")
@@ -46,22 +49,30 @@ set_property(TARGET ps3recomp_runtime PROPERTY SOURCES "${runtime_sources}")
 if(NOT EXISTS "${NFS_VIDEO_PREFIX}/lib/libavcodec.a")
     message(FATAL_ERROR "Supply -DNFS_VIDEO_PREFIX pointing to the target library build from tools/build_video_deps.py.")
 endif()
-target_sources(ps3recomp_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apple/GameData.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/NativeSpu.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/MpegVideo.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/apple/RsxVolume.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/FrameTiming.m" "${CMAKE_CURRENT_SOURCE_DIR}/apple/TemporalUpscaler.m")
-set_source_files_properties(apple/FrameTiming.m apple/TemporalUpscaler.m TARGET_DIRECTORY ps3recomp_runtime PROPERTIES COMPILE_OPTIONS "-fobjc-arc" LANGUAGE OBJC)
+target_sources(ps3recomp_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apple/GameData.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/NativeSpu.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/StackGuard.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/MpegVideo.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/apple/RsxVolume.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/FrameTiming.m" "${CMAKE_CURRENT_SOURCE_DIR}/apple/FramePace.m" "${CMAKE_CURRENT_SOURCE_DIR}/apple/TemporalUpscaler.m")
+set_source_files_properties(apple/FrameTiming.m apple/FramePace.m apple/TemporalUpscaler.m TARGET_DIRECTORY ps3recomp_runtime PROPERTIES COMPILE_OPTIONS "-fobjc-arc" LANGUAGE OBJC)
 set_source_files_properties(apple/RsxVolume.c TARGET_DIRECTORY ps3recomp_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/video")
 set_source_files_properties(apple/MpegVideo.c TARGET_DIRECTORY ps3recomp_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${NFS_VIDEO_PREFIX}/include")
 target_link_libraries(MyGameRecomp PRIVATE "${NFS_VIDEO_PREFIX}/lib/libavcodec.a"
     "${NFS_VIDEO_PREFIX}/lib/libswscale.a" "${NFS_VIDEO_PREFIX}/lib/libavutil.a")
-set_source_files_properties(apple/NativeSpu.c TARGET_DIRECTORY ps3recomp_runtime PROPERTIES
+set_source_files_properties(apple/NativeSpu.c apple/StackGuard.c TARGET_DIRECTORY ps3recomp_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu")
+# Build 18: the SPU hot block in TSD slots (tools/prepare_runtime.py writes this spu_context.h; NFS_HOT_TSD=0 turns it off).
+set_property(SOURCE apple/NativeSpu.c TARGET_DIRECTORY ps3recomp_runtime APPEND PROPERTY
+    COMPILE_OPTIONS "-include" "${port_runtime}/spu_context.h")
 set_source_files_properties("${port_runtime}/main.cpp" TARGET_DIRECTORY MyGameRecomp PROPERTIES COMPILE_DEFINITIONS "main=nfs_guest_main")
 # Use the template's single runtime with independently named native tables.
 get_target_property(base_sources MyGameRecomp SOURCES)
 list(FILTER base_sources EXCLUDE REGEX "/ppu_recomp_[0-9]+[.]cpp$|/spu_recomp[.]c$|/spu_workloads[.]c$")
 set_property(TARGET MyGameRecomp PROPERTY SOURCES "${base_sources}")
+option(NFS_FD_TLV "Keep the SPU job offset as a Darwin thread-local (before Build 13)" OFF)
+if(NFS_FD_TLV)
+    set_property(SOURCE apple/NativeSpu.c TARGET_DIRECTORY ps3recomp_runtime APPEND PROPERTY
+        COMPILE_DEFINITIONS NFS_FD_TLV)
+endif()
 set(title_slugs "")
 foreach(work IN LISTS PRIVATE_BUILD OTHER_BUILDS)
     file(STRINGS "${work}/title.txt" slug LIMIT_COUNT 1)
@@ -75,7 +86,25 @@ foreach(work IN LISTS PRIVATE_BUILD OTHER_BUILDS)
     if(NOT ppu)
         message(FATAL_ERROR "No translated functions in ${work}.")
     endif()
-    list(APPEND spu "${work}/title-spu/spu_workloads.c")
+    # Guest busy-wait hint blocks ("or 31,31,31") become a host backoff call (tools/spin_hints.py, apple/PpuSpin.c).
+    execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/spin_hints.py"
+        "${CMAKE_CURRENT_BINARY_DIR}/title-ppu-${slug}" ${ppu}
+        OUTPUT_VARIABLE ppu_hinted OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    foreach(f IN LISTS ppu_hinted)
+        if(NOT f IN_LIST ppu)
+            get_filename_component(name "${f}" NAME)
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${work}/title-ppu/${name}")
+        endif()
+    endforeach()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/spin_hints.py")
+    set(ppu ${ppu_hinted})
+    # The same file, with its SPU job lookups also passed as a table (tools/hint_lookups.py, apple/NativeSpu.c).
+    set(workloads "${CMAKE_CURRENT_BINARY_DIR}/title-spu-${slug}/spu_workloads.c")
+    execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/hint_lookups.py"
+        "${work}/title-spu/spu_workloads.c" "${workloads}" COMMAND_ERROR_IS_FATAL ANY)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${work}/title-spu/spu_workloads.c" "${CMAKE_CURRENT_SOURCE_DIR}/tools/hint_lookups.py")
+    list(APPEND spu "${workloads}")
     set(importer "${work}/port-import/disc_import.c")
     set(public_api di_probe di_import di_installed di_have_eboot_key di_self_to_elf di_self_meta_key di_sha256_file di_status_name)
     set(renames "")
@@ -88,18 +117,51 @@ foreach(work IN LISTS PRIVATE_BUILD OTHER_BUILDS)
         COMPILE_OPTIONS "-include" "${work}/title-ppu/ppu_recomp.h" "-include" "${CMAKE_CURRENT_SOURCE_DIR}/apple/PpuMemory.h")
     set_source_files_properties(${spu} ${spu_cached} TARGET_DIRECTORY MyGameRecomp PROPERTIES
         COMPILE_DEFINITIONS SPU_USE_DISPATCH_MT COMPILE_OPTIONS "-O2" INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu")
+    if(NOT NFS_FD_TLV)
+        # Build 13: the job offset g_spu_frag_delta without the Darwin thread-local call (apple/SpuFragDelta.h).
+        set_property(SOURCE ${spu} ${spu_cached} TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
+            COMPILE_DEFINITIONS NFS_FD_LIFTED)
+        set_property(SOURCE ${spu} ${spu_cached} TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
+            COMPILE_OPTIONS "-include" "${CMAKE_CURRENT_SOURCE_DIR}/apple/SpuFragDelta.h")
+    endif()
+    # Build 18: the SPU hot block in TSD slots, as in the runtime (port-runtime/spu_context.h).
+    set_property(SOURCE ${spu} ${spu_cached} TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
+        COMPILE_OPTIONS "-include" "${port_runtime}/spu_context.h")
     if(spu_cached)
         # The SDK's V130 comparison redirects always clamp extended floats on arm64.
         # Use the original comparisons to preserve the runtime SPU_XFLOAT setting.
         set_property(SOURCE ${spu_cached} TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
             COMPILE_DEFINITIONS SPU_U128_VECARGS SPU_HELPERS_V130_NO_REDIRECT)
         if(slug STREQUAL "prostreet")
-            # This profiled workload spends much of its time in float comparisons.
-            set_property(SOURCE "${work}/title-spu/prostreet_job28/spu_recomp_rc.c"
+            # These profiled workloads spend much of their time in float comparisons.
+            set_property(SOURCE "${work}/title-spu/prostreet_job26/spu_recomp_rc.c"
+                "${work}/title-spu/prostreet_job28/spu_recomp_rc.c"
                 TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
                 COMPILE_OPTIONS "-include" "${CMAKE_CURRENT_SOURCE_DIR}/apple/SpuFloatCompare.h")
         endif()
+        # Build 15: the sound jobs (their lookup calls nfs_snd_rc_select, tools/lift_overlays.py), plain code and
+        # rc twins alike, compare floats with operands hidden from the compiler, so flush-to-zero holds
+        # (apple/SpuOpaqueCompare.h). Both paths, so the exact check compares like with like.
+        foreach(rc IN LISTS spu_cached)
+            get_filename_component(rc_dir "${rc}" DIRECTORY)
+            file(STRINGS "${rc_dir}/spu_recomp.c" snd_rc REGEX "nfs_snd_rc_select" LIMIT_COUNT 1)
+            if(snd_rc)
+                set_property(SOURCE "${rc}" "${rc_dir}/spu_recomp.c" TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
+                    COMPILE_OPTIONS "-include" "${CMAKE_CURRENT_SOURCE_DIR}/apple/SpuOpaqueCompare.h")
+            endif()
+        endforeach()
     endif()
+    # Build 15: the other jobs where clang folds a float equal-compare against 0 into a bit test (found with
+    # tools/fp_fold_scan.py, 25 Nov: 42 places in all 3 games, 0 with the header). Plain code and rc twin alike.
+    # Run the scan again after any re-lift; a job it lists goes here.
+    foreach(f IN LISTS spu spu_cached)
+        get_filename_component(f_dir "${f}" DIRECTORY)
+        get_filename_component(f_job "${f_dir}" NAME)
+        if(f_job MATCHES "^(undercover_job2|undercover_job15|prostreet_job1|prostreet_job3|prostreet_job5|prostreet_job15|carbon_job11)$")
+            set_property(SOURCE "${f}" TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
+                COMPILE_OPTIONS "-include" "${CMAKE_CURRENT_SOURCE_DIR}/apple/SpuOpaqueCompare.h")
+        endif()
+    endforeach()
     target_sources(MyGameRecomp PRIVATE ${ppu} ${spu} ${spu_cached} "${importer}")
 endforeach()
 set(catalog "${CMAKE_CURRENT_BINARY_DIR}/title_catalog.cpp")
@@ -108,15 +170,30 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/too
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/generate_catalog.py tools/titles.py)
 target_sources(MyGameRecomp PRIVATE "${catalog}")
 target_compile_options(MyGameRecomp PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
-target_sources(MyGameRecomp PRIVATE apple/HostHooks.cpp apple/GameHost.mm)
+target_sources(MyGameRecomp PRIVATE apple/HostHooks.cpp apple/GameHost.mm apple/CpuLog.c apple/PpuSpin.c)
 set_source_files_properties(apple/GameHost.mm TARGET_DIRECTORY MyGameRecomp PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/system")
 target_include_directories(MyGameRecomp PRIVATE "${PRIVATE_BUILD}/port-import" "${CMAKE_CURRENT_SOURCE_DIR}/apple")
 target_link_libraries(MyGameRecomp PRIVATE "-framework Foundation" "-framework CoreFoundation" "-framework QuartzCore" "-framework UniformTypeIdentifiers" z)
+add_subdirectory("../RecompGamepad" RecompGamepad)
+set_property(SOURCE apple/Mobile.mm apple/Desktop.mm TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../RecompGamepad/include")
+add_dependencies(MyGameRecomp RecompLauncherArchive)
+target_link_libraries(MyGameRecomp PRIVATE "$<TARGET_LINKER_FILE:RecompLauncherUI>" "-framework WebKit" "-framework SwiftUI" "-framework GameController")
+execute_process(COMMAND xcrun --find swiftc OUTPUT_VARIABLE swiftc OUTPUT_STRIP_TRAILING_WHITESPACE)
+get_filename_component(swift_bin "${swiftc}" DIRECTORY)
+get_filename_component(sdk_name "${CMAKE_OSX_SYSROOT}" NAME)
+string(TOLOWER "${sdk_name}" sdk_name)
+string(REGEX REPLACE "[0-9.].*$" "" sdk_name "${sdk_name}")
+target_link_directories(MyGameRecomp PRIVATE "${swift_bin}/../lib/swift/${sdk_name}" "/usr/lib/swift")
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-    add_subdirectory("../RecompGamepad" RecompGamepad)
     target_sources(MyGameRecomp PRIVATE apple/Mobile.mm)
-    target_link_libraries(MyGameRecomp PRIVATE RecompGamepadCore)
+    # Only the mobile launcher includes this UI header. Keep UI usage requirements
+    # out of the compilation commands for all three titles' generated game code.
+    set_property(SOURCE apple/Mobile.mm TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
+        INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:RecompGamepadCore,INTERFACE_INCLUDE_DIRECTORIES>")
+    add_dependencies(MyGameRecomp RecompGamepadCore)
+    target_link_libraries(MyGameRecomp PRIVATE "$<TARGET_LINKER_FILE:RecompGamepadCore>")
     target_link_libraries(MyGameRecomp PRIVATE "-framework UIKit" "-framework GameController")
     set(plist Mobile)
     if(CMAKE_OSX_SYSROOT MATCHES "simulator|Simulator")
@@ -133,6 +210,16 @@ configure_file("apple/${plist}.plist.in" "${CMAKE_CURRENT_BINARY_DIR}/Info.in" @
 set_target_properties(MyGameRecomp PROPERTIES OUTPUT_NAME NFSPS3 MACOSX_BUNDLE YES
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_BINARY_DIR}/Info.in"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/app")
+
+set(xmb_resources "${CMAKE_CURRENT_SOURCE_DIR}/../RecompGamepad/Sources/RecompLauncherUI/Resources/PS3Dashboard")
+file(GLOB_RECURSE xmb_files CONFIGURE_DEPENDS "${xmb_resources}/*")
+foreach(resource IN LISTS xmb_files)
+    file(RELATIVE_PATH rel "${xmb_resources}" "${resource}")
+    get_filename_component(folder "${rel}" DIRECTORY)
+    set_source_files_properties("${resource}" TARGET_DIRECTORY MyGameRecomp PROPERTIES
+        MACOSX_PACKAGE_LOCATION "Resources/PS3Dashboard/${folder}")
+endforeach()
+target_sources(MyGameRecomp PRIVATE ${xmb_files})
 
 set(assets "${CMAKE_CURRENT_SOURCE_DIR}/apple/Assets.xcassets")
 set(iconset "${assets}/AppIcon.appiconset")

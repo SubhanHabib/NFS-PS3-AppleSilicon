@@ -1,0 +1,63 @@
+--- source
++++ source
+@@ -174,8 +174,41 @@
+     InterlockedIncrement(&g_frames_presented);
+ }
+ 
++#if defined(__APPLE__)
++/* NFS Apple host: the app pauses this clock on the way to the background.
++ * iOS stops an app that submits GPU work in the background, and this thread is
++ * the only one that encodes Metal work. While parked no vblank ticks, so the
++ * guest waits too. "parked" starts at 1: before the clock runs there is no work. */
++#include <atomic>
++#include <pthread.h>
++#include <unistd.h>
++#include <TargetConditionals.h>
++static std::atomic<int> s_nfs_paused{0};
++static std::atomic<int> s_nfs_parked{1};
++extern "C" void nfs_frame_clock_set_paused(int paused) { s_nfs_paused.store(paused ? 1 : 0, std::memory_order_release); }
++extern "C" int  nfs_frame_clock_parked(void) { return s_nfs_parked.load(std::memory_order_acquire); }
++extern "C" void rsx_metal_backend_bg_trim(void);
++extern "C" void rsx_metal_backend_bg_restore(void);
++#endif
+ static DWORD WINAPI frame_clock(LPVOID)
+ {
++#if defined(__APPLE__)
++    s_nfs_parked.store(0, std::memory_order_release);
++    pthread_setname_np("rsx fifo");
++    /* This thread releases the fences every guest frame waits on. On Apple
++     * chips QoS also picks the core type. Default: user-interactive on
++     * iPhone and iPad, unchanged on the Mac. RSX_QOS=1 forces it, RSX_QOS=0 stops it. */
++    { const char* e = getenv("RSX_QOS");
++  #if TARGET_OS_IPHONE
++      const int on = !(e && *e == '0');
++  #else
++      const int on = (e && *e == '1');
++  #endif
++      if (on) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++      fprintf(stderr, "[rsx] FIFO thread QoS %s (RSX_QOS)\n", on ? "user-interactive" : "inherited"); }
++    const char* trim_env = getenv("BG_TRIM");
++    const int bg_trim = !(trim_env && *trim_env == '0');
++#endif
+     const char* title = getenv("PS3_TITLE");
+     if (!title || !*title) title = "ps3recomp";
+ 
+@@ -187,6 +220,18 @@
+     ULONGLONG next_tick = GetTickCount64();
+ 
+     for (;;) {
++#if defined(__APPLE__)
++        if (s_nfs_paused.load(std::memory_order_acquire)) {
++            fprintf(stderr, "[nfs] frame clock parked (app in background)\n");
++            if (rsx_ok && bg_trim) rsx_metal_backend_bg_trim();
++            s_nfs_parked.store(1, std::memory_order_release);
++            while (s_nfs_paused.load(std::memory_order_acquire)) usleep(10000);
++            if (rsx_ok && bg_trim) rsx_metal_backend_bg_restore();
++            s_nfs_parked.store(0, std::memory_order_release);
++            next_tick = GetTickCount64();   /* resume on time: no burst of missed vblanks */
++            fprintf(stderr, "[nfs] frame clock resumed\n");
++        }
++#endif
+         cellGcm_fifo_kick_wait(4);
+         ULONGLONG now = GetTickCount64();
+ 
