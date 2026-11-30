@@ -22,10 +22,12 @@ def package_ios(bundle, work, adhoc=False):
     out = work / f"NFS-PS3-Recomps-development-{suffix}.ipa"
     with tempfile.TemporaryDirectory(dir=work) as temporary:
         app = Path(temporary) / "Payload/NFSPS3.app"
-        app.mkdir(parents=True)
-        for name in ("Info.plist", "NFSPS3", "TemporalMotion.msl", "THIRD_PARTY_NOTICES.txt", "Assets.car",
-                     "AppIcon60x60@2x.png", "AppIcon76x76@2x~ipad.png"):
-            shutil.copy2(bundle / name, app / name)
+        # The whole bundle, so resource folders such as the launcher's
+        # PS3Dashboard come along. The old signature is not carried over.
+        shutil.copytree(bundle, app, ignore=shutil.ignore_patterns("_CodeSignature", "embedded.mobileprovision"))
+        for name in ("Info.plist", "NFSPS3", "PS3Dashboard/index.html"):
+            if not (app / name).is_file():
+                raise ValueError(f"The app bundle has no {name}.")
         run("strip", "-x", app / "NFSPS3")
         if subprocess.run(["codesign", "-d", app / "NFSPS3"], capture_output=True).returncode == 0:
             run("codesign", "--remove-signature", app / "NFSPS3")
