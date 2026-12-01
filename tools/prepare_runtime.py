@@ -207,6 +207,29 @@ extern "C" void ppu_icall_state_set(uint64_t state) { s_icall_depth = (int)(stat
                 # Disc names dumped with a stray trailing dot (apple/WritableMounts.h).
                 anchor = "    ps3_vfs_ps3game_fallback(out, cap);\n}"
                 text = replace_one(text, anchor, anchor.replace("\n}", "\n    nfs_stray_dot(out, cap);\n}"))
+            if relative.endswith("cellFs.c"):
+                # cellFsGetFreeSize reported a fixed 1 GB off Windows. Shift's first-boot HDD install
+                # wants about 1044 MB, so it said "20 MB more free space is needed" and never installed.
+                # Report the host volume's real free space (statvfs on the folder, or its nearest parent).
+                text = replace_one(text, "#include <sys/stat.h>\n", "#include <sys/stat.h>\n#ifndef _WIN32\n#include <sys/statvfs.h>\n#endif\n")
+                anchor = "                free_blocks = (u64)(free_bytes.QuadPart / 4096);\n            }\n        }\n    }\n#endif\n"
+                text = replace_one(text, anchor, anchor.replace("#endif\n", """#else
+    {
+        char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
+        struct statvfs vfs;
+        if (translate_path(gpath(path), host_path, sizeof(host_path)) == 0) {
+            int ok = statvfs(host_path, &vfs) == 0;
+            char *slash;
+            while (!ok && (slash = strrchr(host_path, '/')) && slash != host_path) {
+                *slash = 0;
+                ok = statvfs(host_path, &vfs) == 0;
+            }
+            if (ok) free_blocks = (u64)vfs.f_bavail * vfs.f_frsize / 4096;
+        }
+        printf("[cellFs] GetFreeSize: %llu MB free\\n", (unsigned long long)(free_blocks / 256));
+    }
+#endif
+"""))
         else:
             text = replace_one(text, '#include "spu_dma.h"', '#include "nfs_spu_dma.h"')
             # NFS_DMA_GUARD (apple/StackGuard.c): note the PPU stwcx./stdcx. that write a job queue line,

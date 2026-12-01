@@ -124,6 +124,18 @@ static void *runGame(void *raw) {
             nfs_guest_failure(error.localizedDescription.UTF8String);
             return nullptr;
         }
+        // Test hook: NFS_DELETE_INSTALL=1 (set at launch) deletes this game's HDD install folder,
+        // UserData/<ID>/game/<ID>_INSTALL, before boot, so the game runs its one-time install again.
+        // Nothing else is touched; save data stays.
+        const char *deleteInstall = getenv("NFS_DELETE_INSTALL");
+        if (deleteInstall && strcmp(deleteInstall, "1") == 0) {
+            NSURL *install = [hdd URLByAppendingPathComponent:[NSString stringWithFormat:@"game/%s_INSTALL", game->id] isDirectory:YES];
+            NSError *deleteError = nil;
+            BOOL deleted = [NSFileManager.defaultManager removeItemAtURL:install error:&deleteError];
+            printf("[nfs] NFS_DELETE_INSTALL: game/%s_INSTALL %s\n", game->id,
+                   deleted ? "deleted" : deleteError.localizedDescription.UTF8String);
+            fflush(stdout);
+        }
         NSURL *cache = [[NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:[@"NFS PS3 Recomps" stringByAppendingPathComponent:@(game->id)]];
         if (![NSFileManager.defaultManager createDirectoryAtURL:cache withIntermediateDirectories:YES attributes:nil error:&error]) {
             nfs_guest_failure(error.localizedDescription.UTF8String);
