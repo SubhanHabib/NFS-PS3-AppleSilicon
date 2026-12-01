@@ -164,6 +164,11 @@ static void *runGame(void *raw) {
             setenv("GCM_CALL_GUARD", "1", 0);
             setenv("GCM_WAIT_FOR_JUMP_PATCH", "1", 0);
             setenv("SPURS_JC_RESUME", "1", 0);
+            // Build 52: Shift stays black after "Loading Trophies" until it gets the sysutil
+            // DRAWING_BEGIN/END events (0x121/0x122) that the firmware sends around a system
+            // dialog. Send them when a message dialog opens and closes
+            // (tools/patches/msgdialog-drawing-events.patch). NFS_DRAWING_EVENTS=0 turns it off.
+            setenv("NFS_DRAWING_EVENTS", "1", 0);
         }
         if (strcmp(game->id, "BLES00449") == 0) {
             setenv("GCM_WAIT_FOR_JUMP_PATCH", "1", 0);

@@ -1,0 +1,77 @@
+--- cellMsgDialog.c
++++ cellMsgDialog.c
+@@ -38,6 +38,21 @@
+ {
+     return cellSysutilQueueGuestCallback((u32)(uintptr_t)cb,
+         (u64)(int64_t)result, (u64)(uintptr_t)userdata);
++}
++
++/* NFS_DRAWING_EVENTS=1: a dialog going up and going away sends
++ * CELL_SYSUTIL_DRAWING_BEGIN (0x121) and CELL_SYSUTIL_DRAWING_END (0x122) to
++ * every registered sysutil callback, as the firmware does. Need for Speed:
++ * Shift turns both into game events. */
++static void nfs_drawing(int on)
++{
++    static int s_on = -1, s_drawing;
++    if (s_on < 0) { const char* e = getenv("NFS_DRAWING_EVENTS"); s_on = e && *e == '1'; }
++    if (!s_on || s_drawing == on) return;
++    s_drawing = on;
++    printf("[cellMsgDialog] sysutil DRAWING_%s\n", on ? "BEGIN" : "END");
++    for (int slot = 0; slot < CELL_SYSUTIL_MAX_CALLBACKS; slot++)
++        cellSysutilQueueEvent(slot, on ? 0x0121u : 0x0122u, 0);
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -197,6 +212,7 @@
+     if (s_overlay) { uiov_dialog_close(); s_overlay = 0; }
+ 
+     s_dialog_open = 1;
++    nfs_drawing(1);
+     s_callback    = callback;
+     s_userdata    = userdata;
+     s_type        = type;
+@@ -332,7 +348,7 @@
+         }
+ 
+         /* Close and queue the callback; never enter guest code here. */
+-        s_dialog_open = 0;
++        s_dialog_open = 0; nfs_drawing(0);
+         if (s_callback) {
+             CellMsgDialogCallback cb = s_callback;
+             s_callback = NULL;
+@@ -368,7 +384,7 @@
+         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
+     }
+ 
+-    s_dialog_open = 0;
++    s_dialog_open = 0; nfs_drawing(0);
+     s_nobutton_deadline = 0;
+     if (s_overlay) { uiov_dialog_close(); s_overlay = 0; }
+ 
+@@ -389,7 +405,7 @@
+         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
+     }
+ 
+-    s_dialog_open = 0;
++    s_dialog_open = 0; nfs_drawing(0);
+     s_nobutton_deadline = 0;
+     if (s_overlay) { uiov_dialog_close(); s_overlay = 0; }
+ 
+@@ -470,7 +486,7 @@
+         }
+         if (!r) return;
+         uiov_dialog_close();
+-        s_overlay = 0; s_dialog_open = 0;
++        s_overlay = 0; s_dialog_open = 0; nfs_drawing(0);
+         s32 result = (bt == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO)
+                    ? (r == 2 ? CELL_MSGDIALOG_BUTTON_NO : CELL_MSGDIALOG_BUTTON_YES)
+                    : CELL_MSGDIALOG_BUTTON_OK;
+@@ -486,7 +502,7 @@
+     if (!s_dialog_open || !s_nobutton_deadline) return;
+     if (GetTickCount64() < s_nobutton_deadline) return;
+     s_nobutton_deadline = 0;
+-    s_dialog_open = 0;
++    s_dialog_open = 0; nfs_drawing(0);
+     printf("[cellMsgDialog] no-button dialog auto-dismissed after %u ms\n",
+            nobutton_grace_ms());
+     if (s_callback) {

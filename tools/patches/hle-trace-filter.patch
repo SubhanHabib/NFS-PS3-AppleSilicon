@@ -1,0 +1,36 @@
+--- ppu_hle.cpp
++++ ppu_hle.cpp
+@@ -395,7 +395,32 @@
+     if (s_trace_at == -2) { const char* e = getenv("PS3_HLE_TRACE_AT"); s_trace_at = e ? atoll(e) : 0;
+                             e = getenv("PS3_HLE_TRACE_TID"); s_trace_tid = e ? atoll(e) : -1;
+                             s_trace_t0 = time(NULL); }
+-    if (s_trace > 0 && (!s_trace_at || time(NULL) - s_trace_t0 >= s_trace_at) &&
++    /* PS3_HLE_TRACE_FROM=<nid hex>: start the trace at the first call of that
++     * import, from any thread (cellMsgDialogClose = 20543730: what does the
++     * title do once a dialog goes away?). PS3_HLE_TRACE_SKIP=<nid>,<nid>,...:
++     * leave those imports out, so a hot wait loop does not use up the count. */
++    static int s_from_state = -1; static uint32_t s_from_nid, s_skip[16]; static int s_nskip;
++    if (s_from_state < 0) {
++        const char* e = getenv("PS3_HLE_TRACE_FROM");
++        s_from_nid = e ? (uint32_t)strtoul(e, 0, 16) : 0;
++        e = getenv("PS3_HLE_TRACE_SKIP");
++        while (e && *e && s_nskip < 16) {
++            char* end; unsigned long v = strtoul(e, &end, 16);
++            if (end == e) break;
++            s_skip[s_nskip++] = (uint32_t)v;
++            e = *end ? end + 1 : end;
++        }
++        s_from_state = s_from_nid ? 0 : 1;
++    }
++    if (s_from_state == 0 && nid == s_from_nid) {
++        s_from_state = 1;
++        fprintf(stderr, "[HLETRACE] start: tid=%llu called 0x%08X lr=0x%08X\n",
++                (unsigned long long)ctx->thread_id, nid, (uint32_t)ctx->lr);
++    }
++    int s_skipped = 0;
++    for (int i = 0; i < s_nskip; i++) if (s_skip[i] == nid) { s_skipped = 1; break; }
++    if (s_trace > 0 && s_from_state == 1 && !s_skipped &&
++        (!s_trace_at || time(NULL) - s_trace_t0 >= s_trace_at) &&
+         (s_trace_tid < 0 || (long long)ctx->thread_id == s_trace_tid)) {
+         s_trace--;
+         fprintf(stderr, "[HLETRACE] tid=%llu nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X lr=0x%08X\n",
