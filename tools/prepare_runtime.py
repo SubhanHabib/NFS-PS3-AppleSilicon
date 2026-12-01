@@ -164,7 +164,7 @@ extern "C" void ppu_icall_state_set(uint64_t state) { s_icall_depth = (int)(stat
         ("cellSpurs.c", "libs/spurs/cellSpurs.c", "spurs-task-claim.patch", "spurs-jobchain-resume.patch"),
         ("spu_workload.c", "runtime/spu/spu_workload.c", "spu-task-claim.patch"),
         ("cellMsgDialog.c", "libs/system/cellMsgDialog.c", "msgdialog-drawing-events.patch"),
-        ("ppu_hle.cpp", "runtime/ppu/ppu_hle.cpp", "hle-trace-filter.patch"),
+        ("ppu_hle.cpp", "runtime/ppu/ppu_hle.cpp", "hle-trace-filter.patch", "hle-bt-nid.patch"),
         # Unchanged; built from here so it finds the spu_context.h below (Build 18).
         ("spu_drain.c", "runtime/spu/spu_drain.c"),
     ]:
@@ -189,6 +189,21 @@ extern "C" void ppu_icall_state_set(uint64_t state) { s_icall_depth = (int)(stat
         dest = out / name
         if not dest.exists() or dest.read_text() != text:
             dest.write_text(text)
+    # The firmware's message-dialog button codes are NONE = -1 and INVALID = 0; the SDK has them
+    # the other way round. cellMsgDialogClose answers BUTTON_NONE, and a title's callback reads 0
+    # as an answer it did not get (Shift's dialog callback ignores -1 and records 0 as "not OK").
+    # cellMsgDialog.c includes "cellMsgDialog.h" with quotes, so this copy beside it wins.
+    text = replace_one((sdk / "libs/system/cellMsgDialog.h").read_text(),
+                       "#define CELL_MSGDIALOG_BUTTON_NONE     0\n#define CELL_MSGDIALOG_BUTTON_INVALID  (-1)\n",
+                       "#define CELL_MSGDIALOG_BUTTON_NONE     (-1)\n#define CELL_MSGDIALOG_BUTTON_INVALID  0\n")
+    dest = out / "cellMsgDialog.h"
+    if not dest.exists() or dest.read_text() != text:
+        dest.write_text(text)
+    # A build made before this header existed has a depfile that names only the SDK's copy, so
+    # CMake would keep the old object. Keep the .c at least as new as the header so it rebuilds.
+    source = out / "cellMsgDialog.c"
+    if source.stat().st_mtime < dest.stat().st_mtime:
+        source.touch()
     for relative, signature, change in [
         ("runtime/ppu/ppu_fs.cpp", "static void host_path(char* out, size_t cap, const char* guest)",
          "if (nfs_writable_path(guest, out, cap)) return;"),

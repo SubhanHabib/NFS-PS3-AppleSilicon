@@ -1,0 +1,28 @@
+--- ppu_hle.cpp
++++ ppu_hle.cpp
+@@ -428,6 +428,25 @@
+                 (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4],
+                 (uint32_t)ctx->gpr[5], (uint32_t)ctx->lr);
+     }
++    /* HLE_BT_NID=<nid hex>[:<lr hex>]: dump the guest stack the first HLE_BT_MAX
++     * (default 2) times this import is called once the trace has started
++     * (PS3_HLE_TRACE_FROM), optionally only from one return address. One stack
++     * for "who called LoadModule(SAVEDATA)?" instead of HLE_BT_EVERY's stack on
++     * every nth call of every thread. */
++    { static int64_t s_bn = -2, s_blr = -1; static int s_bmax;
++      if (s_bn == -2) { const char* e = getenv("HLE_BT_NID"); const char* c = e ? strchr(e, ':') : NULL;
++                        s_blr = c ? (int64_t)strtoul(c + 1, 0, 16) : -1;
++                        const char* m = getenv("HLE_BT_MAX"); s_bmax = m ? atoi(m) : 2;
++                        s_bn = e ? (int64_t)strtoul(e, 0, 16) : -1; }
++      if (s_bn >= 0 && nid == (uint32_t)s_bn && s_from_state == 1 &&
++          (s_blr < 0 || (uint32_t)ctx->lr == (uint32_t)s_blr) &&
++          __atomic_fetch_sub(&s_bmax, 1, __ATOMIC_RELAXED) > 0) {
++          extern void ppu_dump_guest_stack(ppu_context*, const char*);
++          char tag[80];
++          snprintf(tag, sizeof tag, "btnid tid=%llu nid=0x%08X lr=0x%08X",
++                   (unsigned long long)ctx->thread_id, nid, (uint32_t)ctx->lr);
++          ppu_dump_guest_stack(ctx, tag);
++      } }
+     /* PS3_HLE_ARGS=<nid-hex>: dump the full PPC64 argument register set (r3-r10)
+      * for one import. PS3_HLE_TRACE only shows r3-r5, which is not enough to tell
+      * a MISDECLARED HLE prototype from a guest passing bad values -- the two look
