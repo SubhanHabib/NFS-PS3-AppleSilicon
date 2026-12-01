@@ -1,0 +1,26 @@
+--- source
++++ source
+@@ -4517,12 +4517,18 @@
+     if (!address || !size)
+         return CELL_GCM_ERROR_INVALID_VALUE;
+ 
+-    /* Guest out-params, like every other pointer parameter in this file. */
+-    vm_write32((uint32_t)(uintptr_t)address, s_config.localAddress);
+-    vm_write32((uint32_t)(uintptr_t)size,    s_config.localSize);
++    /* NFS (Build 25): Hot Pursuit asks before cellGcmInit, when s_config is still zero. It got local memory
++     * at 0, so its tiles and display buffers pointed into main memory and it hung on a black screen (iPhone,
++     * 1 Dec). Answer with the base and size cellGcmInit sets up, as the firmware (and RPCS3) do. */
++    const u32 local_address = s_config.localAddress ? s_config.localAddress : 0xC0000000u;
++    const u32 local_size    = s_config.localSize ? s_config.localSize : 256u * 1024 * 1024;
++
++    /* Guest out-params, like every other pointer parameter in this file. */
++    vm_write32((uint32_t)(uintptr_t)address, local_address);
++    vm_write32((uint32_t)(uintptr_t)size,    local_size);
+ 
+-    printf("[cellGcmSys] MapLocalMemory(address=0x%08X, size=0x%X)\n",
+-           s_config.localAddress, s_config.localSize);
++    printf("[cellGcmSys] MapLocalMemory(address=0x%08X, size=0x%X)%s\n",
++           local_address, local_size, s_config.localAddress ? "" : " before Init");
+     return CELL_OK;
+ }
+ 

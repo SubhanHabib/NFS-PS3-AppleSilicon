@@ -22,3 +22,15 @@ static inline int nfs_writable_path(const char *guest, char *out, size_t size) {
     }
     return 1;
 }
+
+#include <unistd.h>
+// Some disc dumps keep an ISO 9660 name's empty extension as a trailing dot
+// ("initfs_Ps3.", Shift's UI/SUBTITLES). The game asks for the name without
+// it, so a lookup that misses falls back to the dotted name when that exists.
+static inline void nfs_stray_dot(char *out, size_t size) {
+    size_t n = strlen(out);
+    if (!n || n + 2 > size || out[n - 1] == '.' || out[n - 1] == '/') return;
+    if (access(out, F_OK) == 0) return;
+    out[n] = '.'; out[n + 1] = 0;
+    if (access(out, F_OK) != 0) out[n] = 0;
+}

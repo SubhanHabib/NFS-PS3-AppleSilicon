@@ -53,10 +53,11 @@ class FindTests(unittest.TestCase):
         elf = elf_with(loose + first + ea + second + spu_image())
         self.assertEqual(find_job_binaries(elf), [(0x100, 0x30, 0x10100), (0x280, 0x40, 0x10280)])
 
-    def test_fingerprint_is_fnv1a64(self):
-        self.assertEqual(fingerprint(b""), 0xCBF29CE484222325)
-        self.assertEqual(fingerprint(b"a"), 0xAF63DC4C8601EC8C)
-        self.assertEqual(fingerprint(b"foobar"), 0x85944171F73967E8)
+    def test_fingerprint_uses_the_runtime_basis(self):
+        # The runtime's basis, not FNV's (lift_job_binaries.RUNTIME_FNV_BASIS).
+        self.assertEqual(fingerprint(b""), 1469598103934665603)
+        self.assertEqual(fingerprint(b"a"), 0x44BD8AD473CD9906)
+        self.assertEqual(fingerprint(b"foobar"), 0x88FAD7C0A8FF07F2)
 
 
 class RegistrationTests(unittest.TestCase):

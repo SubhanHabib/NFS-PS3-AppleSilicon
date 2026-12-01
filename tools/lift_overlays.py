@@ -47,11 +47,37 @@ def sized_jobs(elf, fixed_offset):
     return found
 
 
+NEWER_JOB_MAGIC = 0x55011055
+
+
+def newer_jobs(elf):
+    """Most Wanted (2012) and Rivals also ship jobs with a 48-byte header: the
+    signatures, entry offset, code size (before a build-path trailer), then
+    0x80000000 and a tag word. Their code starts at 0x30."""
+    found = []
+    for offset in range(0, len(elf) - 128, 128):
+        header = struct.unpack_from(">12I", elf, offset)
+        entry, size = header[4:6]
+        if not all((word & 0xfe00007f) == 0x42000002 for word in header[:4]):
+            continue
+        if (header[7] == 0x80000000 and header[11] == NEWER_JOB_MAGIC and 0x30 <= entry < size <= 0x40000
+                and entry % 4 == 0 and size % 4 == 0 and offset + size <= len(elf)):
+            found.append((offset, None, size, entry))
+    return found
+
+
+def code_start(elf, offset):
+    """Where a job's code begins: after the 32-byte header, or the newer 48-byte one."""
+    header = struct.unpack_from(">12I", elf, offset)
+    return 0x30 if header[7] == 0x80000000 and header[11] == NEWER_JOB_MAGIC else 0x20
+
+
 def jobs_for(slug, elf):
     if slug not in JOBS:
         return []
     if not JOBS[slug]:
-        return sized_jobs(elf, None)
+        # Newer jobs go last so the older jobs keep their target names.
+        return sized_jobs(elf, None) + newer_jobs(elf)
     fixed = JOBS[slug][0]
     sized = sized_jobs(elf, fixed[0])
     if slug == "undercover":
@@ -171,14 +197,15 @@ def overlay_candidates(offsets):
     return ends, indices
 
 
-def job_lookup_source(name, va, base, size, origin, entry_fn, rc_decl, bucket_ends, function_indices, hint=True):
+def job_lookup_source(name, va, base, size, origin, entry_fn, rc_decl, bucket_ends, function_indices, hint=True, code=0x20):
     """The host-side lookup appended to a lifted job (tools/job_lookup_hint.py rewrites built work trees).
 
     The scan tries each function of the pc's bucket in address order (each try checks the job header
     in local store) and takes the first match. Build 16 (hint=True): first try the load address of
     the last match on this SPU (ctx->spu_id & 7), with the same checks; a hit skips the scan.
     nfs_job_hint (apple/NativeSpu.c, NFS_JOB_HINT): 1 on (default), 0 off, 2 check (also scan, count differences).
-    hint=False gives the lookup before Build 16, word for word."""
+    hint=False gives the lookup before Build 16, word for word.
+    code: where the job's code starts (0x30 for newer_jobs); the 128-byte check starts there."""
     # A fixed image may have an unaligned origin. Relocatable images load at multiples of 128.
     load_residue = (origin or 0) % 128
     base_check = f"if (load != {base}) continue;" if origin is not None else ""
@@ -205,7 +232,7 @@ extern unsigned char *vm_base;
         if (end <= off || end > 0x{size:x}) continue;
         if (memcmp(ctx->ls + load + 0x10, original + 0x10, 0x10) ||
             memcmp(ctx->ls + pc, original + off, end - off)) continue;
-        if (memcmp(ctx->ls + load + 0x20, original + 0x20, 128)) continue;
+        if (memcmp(ctx->ls + load + 0x{code:x}, original + 0x{code:x}, 128)) continue;
         g_spu_frag_delta = load - 0x{base:x};
         return {entry_fn};
     }}
@@ -238,7 +265,7 @@ extern void nfs_job_hint_check(const char *, uint32_t, spu_lifted_fn, uint32_t, 
             if (load + 0x{size:x} <= SPU_LS_SIZE && end > off && end <= 0x{size:x} &&
                 !memcmp(ctx->ls + load + 0x10, original + 0x10, 0x10) &&
                 !memcmp(ctx->ls + pc, original + off, end - off) &&
-                !memcmp(ctx->ls + load + 0x20, original + 0x20, 128)) {{
+                !memcmp(ctx->ls + load + 0x{code:x}, original + 0x{code:x}, 128)) {{
                 if (mode == 1) {{
                     g_spu_frag_delta = load - 0x{base:x};
                     return {entry_fn};
@@ -259,7 +286,7 @@ extern void nfs_job_hint_check(const char *, uint32_t, spu_lifted_fn, uint32_t, 
         if (end <= off || end > 0x{size:x}) continue;
         if (memcmp(ctx->ls + load + 0x10, original + 0x10, 0x10) ||
             memcmp(ctx->ls + pc, original + off, end - off)) continue;
-        if (memcmp(ctx->ls + load + 0x20, original + 0x20, 128)) continue;
+        if (memcmp(ctx->ls + load + 0x{code:x}, original + 0x{code:x}, 128)) continue;
         if (mode) __atomic_store_n(hint, load + 1u, __ATOMIC_RELAXED);
         if (mode == 2) nfs_job_hint_check("{name}", pc, hit, hit_delta, entry->func, load - 0x{base:x});
         g_spu_frag_delta = load - 0x{base:x};
@@ -306,10 +333,11 @@ def lift_job_manager(work, sdk, slug):
         dest.mkdir(exist_ok=True)
         code = elf[offset:offset+size]
         base = origin or 0
+        first = base + code_start(elf, offset)
         va = guest_address(elf, offset, size)
         detected, _ = detect_functions(code, base_override=base, raw=True, verbose=False)
         insns = disassemble_spu(code,base)
-        starts = sorted({base+0x20,base+entry,*(a for a,_ in detected if base+0x20 <= a < base+size)})
+        starts = sorted({first,base+entry,*(a for a,_ in detected if first <= a < base+size)})
         candidates = set(starts) | switch_targets(code, base, insns) | absolute_switch_targets(code, base, insns)
         # Indirect returns from a different overlay resolve through the native
         # registry. Include call continuations and code following tail branches.
@@ -317,10 +345,10 @@ def lift_job_manager(work, sdk, slug):
             if ins.mnemonic in {"brsl","brasl","bisl","bisled","bi","bra","br"}:
                 j = index+1
                 while j+1 < len(insns) and insns[j].mnemonic in {"nop","lnop"}:
-                    if insns[j].addr >= base+0x20:
+                    if insns[j].addr >= first:
                         candidates.add(insns[j].addr)
                     j += 1
-                if base+0x20 <= insns[j].addr < base+size:
+                if first <= insns[j].addr < base+size:
                     candidates.add(insns[j].addr)
         starts = sorted(candidates)
         bounds = list(zip(starts,starts[1:]+[base+size]))
@@ -341,7 +369,8 @@ def lift_job_manager(work, sdk, slug):
         entry_fn = f"{sel}(entry->func)" if selected else "entry->func"
         rc_decl = f"extern spu_lifted_fn {sel}(spu_lifted_fn);\n" if selected else ""
         bucket_ends, function_indices = overlay_candidates([fn.start_addr - base for fn in lifter.functions])
-        src += job_lookup_source(name, va, base, size, origin, entry_fn, rc_decl, bucket_ends, function_indices)
+        src += job_lookup_source(name, va, base, size, origin, entry_fn, rc_decl, bucket_ends, function_indices,
+                                 code=first - base)
         (dest/"spu_recomp.c").write_text(src)
         for path in (dest/"spu_recomp.c",dest/"spu_recomp.h"):
             debase_includes(str(path))

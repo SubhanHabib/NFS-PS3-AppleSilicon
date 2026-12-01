@@ -1,0 +1,55 @@
+--- cellGame.c
++++ cellGame.c
+@@ -85,9 +85,9 @@
+     }
+     return s_content_path;
+ }
+-static char s_content_info_path[CELL_GAME_PATH_MAX] = "";
+-static char s_usrdir_path[CELL_GAME_PATH_MAX] = "";
+-static char s_tmp_path[CELL_GAME_PATH_MAX] = "";
++static char s_content_info_path[PATH_MAX] = "";
++static char s_usrdir_path[PATH_MAX] = "";
++static char s_tmp_path[PATH_MAX] = "";
+ static char s_exit_param[256] = "";
+ 
+ static int  s_boot_checked = 0;
+@@ -384,9 +384,11 @@
+         ensure_dirs(s_content_info_path);
+         ensure_dirs(s_usrdir_path);
+         {
+-            extern const char* ppu_vfs_root;
+-            char vpath[CELL_GAME_PATH_MAX];
+-            snprintf(vpath, sizeof vpath, "%s/game/%s/USRDIR", ppu_vfs_root, s_check_dir);
++            /* content_root(), the /dev_hdd0/game that cellFs resolves: on iOS
++             * ppu_vfs_root is the disc folder, and the app container's path does
++             * not fit CELL_GAME_PATH_MAX (Shift's install dir was cut short). */
++            char vpath[PATH_MAX];
++            snprintf(vpath, sizeof vpath, "%s/%s/USRDIR", content_root(), s_check_dir);
+             ensure_dirs(vpath);
+         }
+     }
+@@ -429,7 +431,7 @@
+     strncpy(s_check_dir, check_dir, sizeof(s_check_dir) - 1);
+     s_check_dir[sizeof(s_check_dir) - 1] = '\0';
+ 
+-    char path[CELL_GAME_PATH_MAX];
++    char path[PATH_MAX];
+     snprintf(path, sizeof(path), "%s/%s", content_root(), check_dir);
+ 
+     uint32_t size_ea = (uint32_t)(uintptr_t)size;
+@@ -750,13 +752,13 @@
+      * precedes this call, which is exactly what firmware creates. */
+     const char* create_dir = s_check_dir[0] ? s_check_dir : s_title_id;
+ 
+-    char path[CELL_GAME_PATH_MAX];
++    char path[PATH_MAX];
+     snprintf(path, sizeof(path), "%s/%s", content_root(), create_dir);
+ 
+     ensure_dirs(path);
+ 
+     /* Also create USRDIR */
+-    char usrdir[CELL_GAME_PATH_MAX];
++    char usrdir[PATH_MAX];
+     snprintf(usrdir, sizeof(usrdir), "%s/USRDIR", path);
+     ensure_dirs(usrdir);
+ 

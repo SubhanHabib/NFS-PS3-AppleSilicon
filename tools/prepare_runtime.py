@@ -59,6 +59,64 @@ struct NfsAudioWait {
 #if defined(__APPLE__)
     NfsAudioWait _nfs_aw{ ctx };
 #endif""")
+    # sys_mmapper_allocate_address bumped from 0x11000000 with nothing in its way. Rivals
+    # reserves 1 GB at 256 MB alignment and got 0x20000000-0x60000000, over the HLE inject
+    # window, sys_memory, the HLE heap and the audio ports, so its pool shared pages with them.
+    # The old bump stays wherever it lands clear; otherwise the first clear gap is used.
+    anchor = "static uint32_t s_sc337_map_next = 0;\n"
+    loader = replace_one(loader, anchor, anchor + """static uint32_t s_sc330_used[32][2];
+static int s_sc330_nused = 0;
+static bool sc330_clear(uint64_t a, uint64_t e)
+{
+    const uint64_t inj = ppu_hle_inject_base;
+    const uint64_t fixed[][2] = {
+        { inj, inj + 0x100000u },          /* HLE inject window (GCM labels, stubs) */
+        { 0x40000000u, 0x5A000000u },      /* sys_memory, HLE heap, audio ports */
+        { 0x60000000u, 0x70000000u } };    /* sys_vm */
+    if (a < 0x11000000u || e > 0xC0000000u) return false;
+    for (const auto& r : fixed) if (a < r[1] && r[0] < e) return false;
+    for (int i = 0; i < s_sc330_nused; i++)
+        if (a < s_sc330_used[i][1] && s_sc330_used[i][0] < e) return false;
+    return true;
+}
+static uint32_t sc330_reserve(uint32_t size, uint32_t align)
+{
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&m);
+    const uint64_t len = ((uint64_t)size + 0xFFFFFu) & ~0xFFFFFull;
+    const uint64_t a0 = ((uint64_t)s_sc330_next_va + align - 1) & ~(uint64_t)(align - 1);
+    uint64_t va = 0;
+    for (uint64_t a = a0; !va && a + len <= 0xC0000000u; a += align) if (sc330_clear(a, a + len)) va = a;
+    for (uint64_t a = 0x11000000u; !va && a < a0; a += align) {
+        a = (a + align - 1) & ~(uint64_t)(align - 1);
+        if (sc330_clear(a, a + len)) va = a;
+    }
+    if (va && s_sc330_nused < 32) {
+        s_sc330_used[s_sc330_nused][0] = (uint32_t)va;
+        s_sc330_used[s_sc330_nused][1] = (uint32_t)(va + len);
+        s_sc330_nused++;
+        if (va + len > s_sc330_next_va) s_sc330_next_va = (uint32_t)(va + len);
+    }
+    pthread_mutex_unlock(&m);
+    fprintf(stderr, "[mmapper] allocate_address(size=0x%X align=0x%X) -> 0x%08X\\n", size, align, (uint32_t)va);
+    return (uint32_t)va;
+}
+""")
+    anchor = """        if (align < 0x100000u) align = 0x100000u;   /* 1 MB min */
+        s_sc330_next_va = (s_sc330_next_va + align - 1) & ~(align - 1);
+        uint32_t va = s_sc330_next_va;
+        s_sc330_next_va += (size + 0xFFFFFu) & ~0xFFFFFu;
+        if (out) vm_write32(out, va);
+"""
+    loader = replace_one(loader, anchor, """        if (align < 0x100000u) align = 0x100000u;   /* 1 MB min */
+        uint32_t va = sc330_reserve(size, align);
+        if (!va) { ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010004u; return; }   /* ENOMEM */
+        if (out) vm_write32(out, va);
+""")
+    anchor = '    add("loader.sc330_va", &s_sc330_next_va, sizeof s_sc330_next_va);\n'
+    loader = replace_one(loader, anchor, anchor
+                         + '    add("loader.sc330_used", s_sc330_used, sizeof s_sc330_used);\n'
+                         + '    add("loader.sc330_n", &s_sc330_nused, sizeof s_sc330_nused);\n')
     loader_path = out / "ppu_loader.cpp"
     if not loader_path.exists() or loader_path.read_text() != loader:
         loader_path.write_text(loader)
@@ -68,7 +126,7 @@ struct NfsAudioWait {
          "audio-receiver-wait.patch"),
         ("cellSaveData.c", "libs/system/cellSaveData.c", "savedata-stat-end.patch"),
         ("nfs_spu_dma.h", "runtime/spu/spu_dma.h", "spu-dma-poll.patch", "spu-dma-stack-guard.patch"),
-        ("cellGame.c", "libs/system/cellGame.c", "hdd-game-data.patch"),
+        ("cellGame.c", "libs/system/cellGame.c", "hdd-game-data.patch", "game-long-paths.patch"),
         ("cellNetCtl.c", "libs/network/cellNetCtl.c", "netctl-log-level.patch"),
         ("main.cpp", "templates/project/main.cpp", "runner-fifo-wakeup.patch", "runner-background-park.patch"),
         ("sys_memory.c", "runtime/syscalls/sys_memory.c", "memory-containers.patch"),
@@ -81,7 +139,7 @@ struct NfsAudioWait {
         ("rsx_dispatch.c", "libs/video/rsx_dispatch.c", "rsx-multisample-surface.patch"),
         ("cellGcmSys.c", "libs/video/cellGcmSys.c", "gcm-flip-ring.patch", "gcm-explicit-address.patch",
          "gcm-default-fragments.patch", "gcm-memory-transfer.patch", "gcm-ordered-scanout.patch", "gcm-live-offset-tables.patch", "gcm-deferred-scanout.patch", "gcm-flip-pace.patch",
-         "gcm-fence-backlog.patch", "gcm-io-remap.patch"),
+         "gcm-fence-backlog.patch", "gcm-io-remap.patch", "gcm-local-before-init.patch"),
         ("ppu_sysprx.cpp", "runtime/ppu/ppu_sysprx.cpp", "gcm-reserve-callback.patch"),
         ("cellVdec.c", "libs/codec/cellVdec.c", "vdec-native-mpeg.patch"),
         ("cellSpurs.c", "libs/spurs/cellSpurs.c", "spurs-task-claim.patch"),
@@ -124,6 +182,10 @@ struct NfsAudioWait {
         if change:
             anchor = signature + "\n{"
             text = replace_one(text, anchor, '#include "WritableMounts.h"\n' + anchor + "\n    " + change)
+            if relative.endswith("ppu_fs.cpp"):
+                # Disc names dumped with a stray trailing dot (apple/WritableMounts.h).
+                anchor = "    ps3_vfs_ps3game_fallback(out, cap);\n}"
+                text = replace_one(text, anchor, anchor.replace("\n}", "\n    nfs_stray_dot(out, cap);\n}"))
         else:
             text = replace_one(text, '#include "spu_dma.h"', '#include "nfs_spu_dma.h"')
             # NFS_DMA_GUARD (apple/StackGuard.c): note the PPU stwcx./stdcx. that write a job queue line,

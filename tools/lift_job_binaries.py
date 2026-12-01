@@ -83,9 +83,15 @@ def find_job_binaries(elf):
     return found
 
 
+# The runtime's offset basis (spu_workload_fingerprint, and the SDK's build_spu_workloads.py)
+# is 1469598103934665603, one digit short of FNV's 14695981039346656037. Jobs only
+# match with the runtime's value: Build 24 registered Shift's with FNV's and every push missed.
+RUNTIME_FNV_BASIS = 1469598103934665603
+
+
 def fingerprint(data):
-    """FNV-1a-64, as spu_workload_fingerprint in the runtime."""
-    h = 0xCBF29CE484222325
+    """FNV-1a-64 with the runtime's offset basis, as spu_workload_fingerprint."""
+    h = RUNTIME_FNV_BASIS
     for byte in data:
         h = ((h ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
     return h
