@@ -39,6 +39,9 @@ class NewerJobTests(unittest.TestCase):
         self.assertIn("ctx->ls + load + 0x30, original + 0x30, 128", job_lookup_source(**args, code=0x30))
         self.assertNotIn("0x30", job_lookup_source(**args).replace("0x30,", ""))
         self.assertIn("ctx->ls + load + 0x20, original + 0x20, 128", job_lookup_source(**args))
+        self.assertEqual(job_lookup_source(**args).count("& 127u) / 4"), 1)
+        self.assertEqual(job_lookup_source(**args, align=16).count("& 15u) / 4"), 1)
+        self.assertEqual(job_lookup_source(**args, align=16, hint=False).count("& 15u) / 4"), 1)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,58 @@ CACHED_JOB_OFFSETS = {
 # These twins go through nfs_snd_rc_select (apple/NativeSpu.c): default on (Build 15, exact check passed with apple/SpuOpaqueCompare.h), NFS_SND_RC=0 off.
 SND_RC_OFFSETS = {"undercover": SND_RC}
 
+# Titles whose FMOD mixer (an SPU thread) copies codec and DSP plugins into its own local store at run time
+# and calls them there. Shift's mixer puts PS3_codec_mpeg_init at LS 0x21C00, not at its link address 0x80.
+FMOD_PLUGIN_TITLES = {"shift"}
+SPU_MACHINE = 23
+
+
+def fmod_plugins(elf):
+    """The FMOD codec and DSP plugin ELFs embedded in a PPU ELF, as relocatable jobs.
+
+    Each is (offset, None, size, entry, first, check, align): its first executable load segment, the
+    entry offset in it, where its code starts (after the 16-byte .SpuGUID), where the lookup's 128-byte
+    check starts (0: the GUID, which differs for every plugin, while the CRT code after it may not) and
+    the load alignment: the mixer DMAs a plugin to any 16-byte boundary (Shift: 0x30FB0)."""
+    found = []
+    at = elf.find(b"\x7fELF\x01\x02\x01")
+    while at >= 0:
+        try:
+            plugin = fmod_plugin(elf, at)
+        except (struct.error, ValueError):
+            plugin = None
+        if plugin:
+            found.append(plugin)
+        at = elf.find(b"\x7fELF\x01\x02\x01", at + 1)
+    return found
+
+
+def fmod_plugin(elf, at):
+    if struct.unpack_from(">H", elf, at + 18)[0] != SPU_MACHINE:
+        return None
+    entry, phoff, shoff = struct.unpack_from(">III", elf, at + 24)
+    phsize, phnum, shsize, shnum, shstr = struct.unpack_from(">HHHHH", elf, at + 42)
+    if not shoff or shstr >= shnum:
+        return None
+    names = struct.unpack_from(">10I", elf, at + shoff + shstr * shsize)[4]
+    spu_name = b""
+    for i in range(shnum):
+        name, _, _, _, off, size = struct.unpack_from(">6I", elf, at + shoff + i * shsize)
+        end = elf.index(b"\0", at + names + name)
+        if elf[at + names + name:end] == b".note.spu_name":
+            namesz, descsz = struct.unpack_from(">II", elf, at + off)
+            desc = at + off + 12 + ((namesz + 3) & ~3)
+            spu_name = elf[desc:desc + descsz].split(b"\0")[0]
+    if not (spu_name.startswith(b"PS3_codec_") or spu_name.startswith(b"PS3_dsp_")):
+        return None
+    for i in range(phnum):
+        kind, off, vaddr, _, filesz, _, flags, _ = struct.unpack_from(">8I", elf, at + phoff + i * phsize)
+        if kind == 1 and flags & 1 and filesz:
+            if not (vaddr + 0x10 <= entry < vaddr + filesz) or filesz % 4 or filesz < 0x80:
+                raise ValueError(f"Unexpected FMOD plugin layout at 0x{at:x}.")
+            return (at + off, None, filesz, entry - vaddr, 0x10, 0, 16)
+    return None
+
 
 def sized_jobs(elf, fixed_offset):
     """Find aligned EA descriptors carrying signatures, entry offset and byte length."""
@@ -135,7 +187,9 @@ def absolute_switch_targets(code, base, insns):
     if len(code) < 32:
         return set()
     descriptor = struct.unpack_from(">8I", code)
-    if descriptor[7] != 0x80000080 or descriptor[4] != 0x30:
+    # Word 4 differs between jobs (0x30 in most Most Wanted jobs, 0x100 in Rivals job 58), so only
+    # the linked origin is checked. The table itself is validated below.
+    if descriptor[7] != 0x80000080:
         return set()
     preferred_origin = descriptor[7] & 0x3ffff
     branches_into_table = {}
@@ -180,13 +234,74 @@ def absolute_switch_targets(code, base, insns):
     return targets
 
 
-def overlay_candidates(offsets):
-    """Group function indices by the low bits retained by a 128-byte aligned load."""
-    buckets = [[] for _ in range(32)]
+INDIRECT_BRANCHES = {"bi", "biz", "binz", "bihz", "bihnz", "bisl", "bisled"}
+
+
+def linked_branch_targets(code, base, insns):
+    """Targets of indirect branches through a register loaded with ila (a linked address).
+
+    EA jobs branch with "ila $2, ADDR; bi $2" or the conditional "ila $2, ADDR; bihz $80, $2",
+    often to the next instruction. ADDR is linked at the job's preferred origin."""
+    if len(code) < 32:
+        return set()
+    preferred_origin = struct.unpack_from(">I", code, 28)[0] & 0x3ffff
+    targets = set()
+    for index, ins in enumerate(insns):
+        if ins.mnemonic not in INDIRECT_BRANCHES:
+            continue
+        reg = ins.operands.split(",")[-1].strip()
+        for prev in reversed(insns[max(0, index - 8):index]):
+            parts = [p.strip() for p in prev.operands.split(",")]
+            if parts[0] != reg or prev.mnemonic.startswith(("st", "h", "wrch", "br", "bi", "nop", "lnop")):
+                continue
+            if prev.mnemonic == "ila":
+                target = base + int(parts[1], 0) - preferred_origin
+                if target % 4 == 0 and base + 0x20 <= target < base + len(code):
+                    targets.add(target)
+            break
+    return targets
+
+
+def unrolled_store_targets(code, base, insns):
+    """Entries of computed jumps into an unrolled store run (Duff's device).
+
+    EA's job start-up clears its BSS with "ila rN, END; sf rN, rCount, rN; bi rN" (binz with a
+    count guard): END is the linked address just after a run of stqd, and the jump lands on any
+    store of the run. Every one of those stores needs a native entry."""
+    if len(code) < 32:
+        return set()
+    preferred_origin = struct.unpack_from(">I", code, 28)[0] & 0x3ffff
+    by_addr = {ins.addr: ins for ins in insns}
+    targets = set()
+    for index, ins in enumerate(insns):
+        if ins.mnemonic not in {"bi", "biz", "binz"}:
+            continue
+        reg = ins.operands.split(",")[-1].strip()
+        for prev in reversed(insns[max(0, index - 8):index]):
+            parts = [p.strip() for p in prev.operands.split(",")]
+            if parts[0] != reg:
+                continue
+            if prev.mnemonic == "sf" and parts[2] == reg:
+                continue  # rN = rN - rCount: the jump goes back from END
+            if prev.mnemonic == "ila":
+                end = base + int(parts[1], 0) - preferred_origin
+                run = []
+                while (end - 4 * (len(run) + 1)) in by_addr and by_addr[end - 4 * (len(run) + 1)].mnemonic == "stqd":
+                    run.append(end - 4 * (len(run) + 1))
+                if end % 4 == 0 and base + 0x20 <= end <= base + len(code) and len(run) >= 2:
+                    targets.add(end)
+                    targets.update(run)
+            break
+    return targets
+
+
+def overlay_candidates(offsets, align=128):
+    """Group function indices by the low bits retained by an aligned load (128 bytes unless given)."""
+    buckets = [[] for _ in range(align // 4)]
     for i, offset in enumerate(offsets):
         if offset < 0 or offset % 4 or (i and offset <= offsets[i - 1]):
             raise ValueError("Expected strictly increasing, word-aligned SPU function offsets.")
-        buckets[(offset % 128) // 4].append(i)
+        buckets[(offset % align) // 4].append(i)
     if not offsets or len(offsets) > 65535:
         raise ValueError("Invalid SPU overlay function count.")
     ends = [0]
@@ -197,7 +312,8 @@ def overlay_candidates(offsets):
     return ends, indices
 
 
-def job_lookup_source(name, va, base, size, origin, entry_fn, rc_decl, bucket_ends, function_indices, hint=True, code=0x20):
+def job_lookup_source(name, va, base, size, origin, entry_fn, rc_decl, bucket_ends, function_indices, hint=True, code=0x20,
+                      align=128):
     """The host-side lookup appended to a lifted job (tools/job_lookup_hint.py rewrites built work trees).
 
     The scan tries each function of the pc's bucket in address order (each try checks the job header
@@ -205,9 +321,10 @@ def job_lookup_source(name, va, base, size, origin, entry_fn, rc_decl, bucket_en
     the last match on this SPU (ctx->spu_id & 7), with the same checks; a hit skips the scan.
     nfs_job_hint (apple/NativeSpu.c, NFS_JOB_HINT): 1 on (default), 0 off, 2 check (also scan, count differences).
     hint=False gives the lookup before Build 16, word for word.
-    code: where the job's code starts (0x30 for newer_jobs); the 128-byte check starts there."""
+    code: where the job's code starts (0x30 for newer_jobs); the 128-byte check starts there.
+    align: the load alignment the buckets assume (overlay_candidates); 16 for FMOD plugins."""
     # A fixed image may have an unaligned origin. Relocatable images load at multiples of 128.
-    load_residue = (origin or 0) % 128
+    load_residue = (origin or 0) % align
     base_check = f"if (load != {base}) continue;" if origin is not None else ""
     tables = f"""    static const uint16_t bucket_ends[] = {{{", ".join(map(str, bucket_ends))}}};
     static const uint16_t function_indices[] = {{{", ".join(map(str, function_indices))}}};
@@ -220,7 +337,7 @@ extern unsigned char *vm_base;
         return head + f"""{rc_decl}spu_lifted_fn {name}_lookup(spu_context *ctx, uint32_t pc) {{
 {tables}    if (!vm_base || (pc & 3u) || pc >= SPU_LS_SIZE) return NULL;
     const uint8_t *original = vm_base + 0x{va:x};
-    unsigned bucket = ((pc - {load_residue}u) & 127u) / 4;
+    unsigned bucket = ((pc - {load_residue}u) & {align - 1}u) / 4;
     for (unsigned i = bucket_ends[bucket]; i < bucket_ends[bucket + 1]; ++i) {{
         const spu_func_entry *entry = &spu_function_table[function_indices[i]];
         uint32_t off = entry->addr - 0x{base:x};
@@ -245,7 +362,7 @@ extern void nfs_job_hint_check(const char *, uint32_t, spu_lifted_fn, uint32_t, 
 {tables}    static uint32_t last_load[8];   /* Build 16: the last match's load address + 1, per SPU (spu_id & 7) */
     if (!vm_base || (pc & 3u) || pc >= SPU_LS_SIZE) return NULL;
     const uint8_t *original = vm_base + 0x{va:x};
-    unsigned bucket = ((pc - {load_residue}u) & 127u) / 4;
+    unsigned bucket = ((pc - {load_residue}u) & {align - 1}u) / 4;
     uint32_t *hint = &last_load[ctx->spu_id & 7u];
     const int mode = nfs_job_hint;
     spu_lifted_fn hit = NULL;   /* the hint's function (entry->func) */
@@ -326,19 +443,26 @@ def lift_job_manager(work, sdk, slug):
     elf = (work/"EBOOT.elf").read_bytes()
     lookups = []
     cached_sources = {}
-    for i, (offset, origin, size, entry) in enumerate(jobs_for(slug, elf)):
+    jobs = jobs_for(slug, elf)
+    plugins = fmod_plugins(elf) if slug in FMOD_PLUGIN_TITLES else []
+    for i, job in enumerate(jobs + plugins):
+        offset, origin, size, entry = job[:4]
         # Retain the name of the initial target across incremental builds.
-        name = slug+"_job" + (str(i) if i else "")
+        name = slug+"_job" + (str(i) if i else "") if i < len(jobs) else f"{slug}_fmod{i - len(jobs)}"
         dest = work/"title-spu"/name
         dest.mkdir(exist_ok=True)
         code = elf[offset:offset+size]
         base = origin or 0
-        first = base + code_start(elf, offset)
+        first = base + (job[4] if len(job) > 4 else code_start(elf, offset))
+        check = job[5] if len(job) > 5 else first - base
+        align = job[6] if len(job) > 6 else 128
         va = guest_address(elf, offset, size)
         detected, _ = detect_functions(code, base_override=base, raw=True, verbose=False)
         insns = disassemble_spu(code,base)
         starts = sorted({first,base+entry,*(a for a,_ in detected if first <= a < base+size)})
-        candidates = set(starts) | switch_targets(code, base, insns) | absolute_switch_targets(code, base, insns)
+        candidates = (set(starts) | switch_targets(code, base, insns) | absolute_switch_targets(code, base, insns)
+                      | {a for a in unrolled_store_targets(code, base, insns) | linked_branch_targets(code, base, insns)
+                         if first <= a < base + size})
         # Indirect returns from a different overlay resolve through the native
         # registry. Include call continuations and code following tail branches.
         for index, ins in enumerate(insns[:-1]):
@@ -368,9 +492,9 @@ def lift_job_manager(work, sdk, slug):
         sel = "nfs_snd_rc_select" if offset in SND_RC_OFFSETS.get(slug, ()) else "spu_rc_select"
         entry_fn = f"{sel}(entry->func)" if selected else "entry->func"
         rc_decl = f"extern spu_lifted_fn {sel}(spu_lifted_fn);\n" if selected else ""
-        bucket_ends, function_indices = overlay_candidates([fn.start_addr - base for fn in lifter.functions])
+        bucket_ends, function_indices = overlay_candidates([fn.start_addr - base for fn in lifter.functions], align)
         src += job_lookup_source(name, va, base, size, origin, entry_fn, rc_decl, bucket_ends, function_indices,
-                                 code=first - base)
+                                 code=check, align=align)
         (dest/"spu_recomp.c").write_text(src)
         for path in (dest/"spu_recomp.c",dest/"spu_recomp.h"):
             debase_includes(str(path))

@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from lift_ppu import executable_end, lr_inline_switch, saved_toc_slot
-from lift_overlays import absolute_switch_targets, overlay_candidates, switch_targets
+from lift_overlays import absolute_switch_targets, fmod_plugins, overlay_candidates, switch_targets, unrolled_store_targets, linked_branch_targets
 
 
 class PpuELFTests(unittest.TestCase):
@@ -47,6 +47,11 @@ class PpuELFTests(unittest.TestCase):
 
 
 class SpuSwitchTests(unittest.TestCase):
+    def test_sixteen_byte_buckets_for_plugins(self):
+        ends, indices = overlay_candidates([0x0, 0x10, 0x14, 0x24, 0x3c], 16)
+        self.assertEqual(ends, [0, 2, 4, 4, 5])
+        self.assertEqual(indices, [0, 1, 2, 3, 4])
+
     def test_indexed_overlay_candidates_preserve_linear_match_order(self):
         offsets = [0x20, 0x24, 0xa0, 0x108, 0x120, 0x124, 0x184]
         ends, indices = overlay_candidates(offsets)
@@ -85,6 +90,46 @@ class SpuSwitchTests(unittest.TestCase):
         self.assertEqual(absolute_switch_targets(image, base, distant(origin + table, "$3")), expected)
         self.assertEqual(absolute_switch_targets(image, base, distant(origin + table + 4, "$3")), set())
         self.assertEqual(absolute_switch_targets(image, base, distant(origin + table, "$4")), set())
+        # Rivals job 58: another value in descriptor word 4, same linked origin.
+        struct.pack_into(">I", image, 16, 0x100)
+        self.assertEqual(absolute_switch_targets(image, base, distant(origin + table, "$3")), expected)
+
+    def test_computed_jump_into_unrolled_stores(self):
+        # EA job start-up (Most Wanted job 11): the BSS clear jumps into a run of stqd.
+        base = 0x400
+        image = bytearray(0x100)
+        struct.pack_into(">I", image, 28, 0x80000080)
+
+        def op(offset, mnemonic, operands=""):
+            return SimpleNamespace(addr=base + offset, mnemonic=mnemonic, operands=operands)
+
+        def job(end, sub="sf $13, $14, $13", stores=16):
+            head = [op(0x78, "andi", "$12, $11, 255"), op(0x7c, "ila", f"$13, {end}"),
+                    op(0x80, "roti", "$14, $12, -2"), op(0x84, *sub.split(" ", 1)), op(0x88, "binz", "$12, $13")]
+            run = [op(0xd4 - 4 * k, "stqd", f"$2, {16 * k}($8)") for k in range(stores, 0, -1)]
+            return head + run + [op(0xd4, "a", "$8, $8, $12"), op(0xd8, "bi", "$0")]
+
+        expected = {base + off for off in range(0x94, 0xd8, 4)}
+        self.assertEqual(unrolled_store_targets(image, base, job(0x80 + 0xd4)), expected)
+        self.assertEqual(unrolled_store_targets(image, base, job(0x80 + 0xd6)), set())  # not a word
+        self.assertEqual(unrolled_store_targets(image, base, job(0x80 + 0xd4, stores=1)), set())
+        self.assertEqual(unrolled_store_targets(image, base, job(0x80 + 0xd4, sub="ai $13, $13, 4")), set())
+
+    def test_branch_through_linked_address(self):
+        # Rivals job 37: "ila $2, ADDR; bihz $80, $2" and "ila $2, ADDR; bi $2", linked at 0x80.
+        base = 0
+        image = bytearray(0x4000)
+        struct.pack_into(">I", image, 28, 0x80000080)
+
+        def op(offset, mnemonic, operands=""):
+            return SimpleNamespace(addr=base + offset, mnemonic=mnemonic, operands=operands)
+
+        insns = [op(0x3228, "ila", "$2, 0x32B0"), op(0x322c, "bi", "$2"),
+                 op(0x3248, "xsbh", "$80, $30, $0"), op(0x324c, "lnop"), op(0x3250, "ila", "$2, 0x32D8"),
+                 op(0x3254, "bihz", "$80, $2"),
+                 op(0x3260, "ila", "$2, 0x3300"), op(0x3264, "ai", "$2, $2, 4"), op(0x3268, "bi", "$2"),
+                 op(0x3270, "ila", "$2, 0x32FA"), op(0x3274, "bi", "$2")]
+        self.assertEqual(linked_branch_targets(image, base, insns), {0x3230, 0x3258})
 
     def test_indirect_targets_after_inline_relative_table(self):
         code = bytearray(128)
@@ -93,6 +138,39 @@ class SpuSwitchTests(unittest.TestCase):
         self.assertEqual(switch_targets(code, 0, insns), {76, 96, 32})
         struct.pack_into(">i", code, 68, 4)  # Destination inside the table.
         self.assertEqual(switch_targets(code, 0, insns), set())
+
+
+def spu_plugin_elf(spu_name, entry=0x98, machine=23):
+    """A minimal SPU ELF like Shift's FMOD plugins: one code segment at vaddr 0x80 (file 0x100),
+    a .note.spu_name and a .shstrtab."""
+    elf = bytearray(0x380)
+    elf[:7] = b"\x7fELF\x01\x02\x01"
+    struct.pack_into(">HHIIII", elf, 16, 2, machine, 1, entry, 52, 0x300)
+    struct.pack_into(">HHHHHH", elf, 40, 52, 32, 1, 40, 3, 2)
+    struct.pack_into(">8I", elf, 52, 1, 0x100, 0x80, 0x80, 0x80, 0x80, 5, 0x80)
+    struct.pack_into(">III", elf, 0x200, 8, 32, 1)
+    elf[0x20c:0x214] = b"SPUNAME\0"
+    elf[0x214:0x214 + len(spu_name)] = spu_name
+    names = b"\0.note.spu_name\0.shstrtab\0"
+    elf[0x280:0x280 + len(names)] = names
+    struct.pack_into(">10I", elf, 0x328, 1, 7, 0, 0, 0x200, 0x34, 0, 0, 4, 0)
+    struct.pack_into(">10I", elf, 0x350, 16, 3, 0, 0, 0x280, len(names), 0, 0, 1, 0)
+    return bytes(elf)
+
+
+class FmodPluginTests(unittest.TestCase):
+    def test_codec_and_dsp_plugins_become_relocatable_jobs(self):
+        ppu = bytearray(0x100)
+        ppu[:7] = b"\x7fELF\x01\x02\x01"
+        struct.pack_into(">H", ppu, 18, 21)  # PPU ELF: skipped
+        blob = (bytes(ppu) + spu_plugin_elf(b"PS3_codec_mpeg_init") + spu_plugin_elf(b"fmodex_spu") +
+                spu_plugin_elf(b"PS3_dsp_echo", entry=0x150) + spu_plugin_elf(b"PS3_dsp_lowpass", entry=0x88) +
+                b"\x7fELF\x01\x02\x01\0\0")  # truncated: skipped
+        codec, dsp = 0x100, 0x100 + 2 * 0x380
+        self.assertEqual(fmod_plugins(blob), [(codec + 0x100, None, 0x80, 0x18, 0x10, 0, 16)])
+        blob = blob.replace(spu_plugin_elf(b"PS3_dsp_echo", entry=0x150), spu_plugin_elf(b"PS3_dsp_echo", entry=0xB0))
+        self.assertEqual(fmod_plugins(blob), [(codec + 0x100, None, 0x80, 0x18, 0x10, 0, 16),
+                                              (dsp + 0x100, None, 0x80, 0x30, 0x10, 0, 16)])
 
 
 if __name__ == "__main__":
