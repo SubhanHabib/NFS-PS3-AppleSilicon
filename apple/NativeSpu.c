@@ -19,13 +19,27 @@ void spu_interp_clear_pending_event(void) {}
 extern void nfs_guest_failure(const char *reason);
 
 #include <TargetConditionals.h>
-#if TARGET_OS_SIMULATOR
 #include <fcntl.h>
 #include <limits.h>
+#include <string.h>
 #include <unistd.h>
+/* NFS_SPU_DIAGNOSTICS=<dir> (or 1: the app's tmp folder): save the local store of an SPU that
+   reaches code with no native function, and log where it went with the words around the address. */
 static void capture_missing_job(spu_context *ctx, uint32_t pc) {
     const char *dir = getenv("NFS_SPU_DIAGNOSTICS");
     if (!dir || !*dir || pc > SPU_LS_SIZE-32) return;
+    if (!strcmp(dir, "1")) dir = getenv("TMPDIR");
+    if (!dir || !*dir) return;
+    {
+        const uint32_t from = (pc & ~0x7Fu) >= 0x80 ? (pc & ~0x7Fu) - 0x80 : 0;
+        fprintf(stderr, "[nfs-spu-miss] image %d pc 0x%05x lr 0x%05x, words from 0x%05x:", ctx->image_id, pc,
+                ctx->gpr[0]._u32[0], from);
+        for (uint32_t a = from; a < from + 0x140 && a + 4 <= SPU_LS_SIZE; a += 4) {
+            if (!((a - from) & 31)) fprintf(stderr, "\n  %05x:", a);
+            fprintf(stderr, " %02x%02x%02x%02x", ctx->ls[a], ctx->ls[a+1], ctx->ls[a+2], ctx->ls[a+3]);
+        }
+        fprintf(stderr, "\n");
+    }
     uint32_t hash = 2166136261u;
     for (unsigned i=0; i<32; ++i) hash = (hash ^ ctx->ls[pc+i])*16777619u;
     char path[PATH_MAX];
@@ -40,14 +54,12 @@ static void capture_missing_job(spu_context *ctx, uint32_t pc) {
     }
     close(fd);
     if (offset != SPU_LS_SIZE) unlink(path);
+    else fprintf(stderr, "[nfs-spu-miss] local store saved: %s\n", path);
 }
-#endif
 
 uint32_t spu_interp_run_until(spu_context *ctx, uint32_t pc, uint32_t stop) {
     if (stop && pc == stop) return pc;
-#if TARGET_OS_SIMULATOR
     capture_missing_job(ctx, pc);
-#endif
     ctx->pc = pc;
     ctx->status = SPU_STATUS_STOPPED_BY_HALT;
     char message[144];

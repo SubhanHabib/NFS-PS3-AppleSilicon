@@ -1,0 +1,45 @@
+--- source
++++ source
+@@ -1200,6 +1200,26 @@
+         return 1;
+     }
+     return 0;
++}
++
++/* NFS (tools/patches/spu-thread-image-match.patch): run a lifted SPU thread in the image its ELF is.
++ * spu_lifted_thread_setup picks the image that registered a block at the entry address, and several images
++ * can have one there: Shift's FMOD mixer (entry 0xF0) got a small job image with a block at 0xF0, which
++ * branched to LS 0 at once and the mixer never ran. The content fingerprint names the right image, as it
++ * already does for the fallback path below. Only when the fingerprint is a registered lifted image. */
++static void nfs_spu_thread_image_by_content(spu_context* sctx, uint32_t tid, uint32_t img_ea, uint32_t entry)
++{
++    extern uint32_t ps3_spu_image_source_ea(uint32_t img_ea);
++    if (!sctx || !img_ea || !vm_base) return;
++    const uint32_t src = ps3_spu_image_source_ea(img_ea);
++    const size_t size = src ? spu_elf_image_size(vm_base + src, 1u << 20) : 0;
++    if (!size) return;
++    int image = 0;
++    if (!spu_workload_find_img(spu_workload_fingerprint(vm_base + src, size), &image) || image <= 0 ||
++        image == sctx->image_id) return;
++    fprintf(stderr, "[SPU] tid=0x%X entry 0x%05X: image %d by content (the address alone gave image %d)\n",
++            tid, entry, image, sctx->image_id);
++    sctx->image_id = image;
+ }
+ 
+ /* sys_spu_thread_group_start(id) */
+@@ -1288,6 +1308,7 @@
+                 d.img_ea   = t->img_ea;
+                 for (int a = 0; a < 4; a++) d.args[a] = t->args[a];
+                 spu_lifted_thread_setup(t->sctx, &d);
++                nfs_spu_thread_image_by_content(t->sctx, t->tid, t->img_ea, t->entry_point);
+                 t->running = 1;
+                 /* SPU_LIFTED_RECV: this thread serves its own receive_event
+                  * (spu_lifted_recv_hook) -- keep the interpreted per-request
+@@ -3003,6 +3024,7 @@
+         d.img_ea   = t->img_ea;
+         for (int a = 0; a < 4; a++) d.args[a] = t->args[a];
+         spu_lifted_thread_setup(t->sctx, &d);
++        nfs_spu_thread_image_by_content(t->sctx, t->tid, t->img_ea, t->entry_point);
+         t->lifted_recv = spu_lifted_recv_enabled();
+         t->running = 1;
+         t->finish_event.done = 0;

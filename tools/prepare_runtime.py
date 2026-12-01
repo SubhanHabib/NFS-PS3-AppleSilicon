@@ -55,10 +55,22 @@ struct NfsAudioWait {
     }
 };
 #endif
+/* GCM_PUMP_USLEEP=1: deliver pending vblank/flip handlers when a guest thread polls with
+ * sys_timer_usleep. They are otherwise delivered only at HLE import calls. Most Wanted (2012)
+ * waits for a frame in a raw usleep loop while the RSX waits for a label its vblank handler
+ * writes, so nothing ever ran the handler. Callbacks run on their own context and stack. */
+extern "C" __attribute__((weak)) void ppu_gcm_pump(void);
+static inline void nfs_usleep_gcm_pump(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("GCM_PUMP_USLEEP"); on = e && *e == '1'; }
+    if (on && ppu_gcm_pump) ppu_gcm_pump();
+}
 """ + anchor + """
 #if defined(__APPLE__)
     NfsAudioWait _nfs_aw{ ctx };
-#endif""")
+#endif
+    if ((uint32_t)ctx->gpr[11] == 141) nfs_usleep_gcm_pump();""")
     # sys_mmapper_allocate_address bumped from 0x11000000 with nothing in its way. Rivals
     # reserves 1 GB at 256 MB alignment and got 0x20000000-0x60000000, over the HLE inject
     # window, sys_memory, the HLE heap and the audio ports, so its pool shared pages with them.
@@ -117,6 +129,11 @@ static uint32_t sc330_reserve(uint32_t size, uint32_t align)
     loader = replace_one(loader, anchor, anchor
                          + '    add("loader.sc330_used", s_sc330_used, sizeof s_sc330_used);\n'
                          + '    add("loader.sc330_n", &s_sc330_nused, sizeof s_sc330_nused);\n')
+    # Guest longjmp (apple/GuestSjlj.cpp) skips host frames, so it puts back their indirect-call depth.
+    anchor = 'extern "C" void ppu_ss_icall_reset(void) { s_icall_depth = 0; g_vcall_sp = 0; }\n'
+    loader = replace_one(loader, anchor, anchor + """extern "C" uint64_t ppu_icall_state_get(void) { return ((uint64_t)(uint32_t)s_icall_depth << 32) | (uint32_t)g_vcall_sp; }
+extern "C" void ppu_icall_state_set(uint64_t state) { s_icall_depth = (int)(state >> 32); g_vcall_sp = (int)(uint32_t)state; }
+""")
     loader_path = out / "ppu_loader.cpp"
     if not loader_path.exists() or loader_path.read_text() != loader:
         loader_path.write_text(loader)
@@ -130,19 +147,21 @@ static uint32_t sc330_reserve(uint32_t size, uint32_t align)
         ("cellNetCtl.c", "libs/network/cellNetCtl.c", "netctl-log-level.patch"),
         ("main.cpp", "templates/project/main.cpp", "runner-fifo-wakeup.patch", "runner-background-park.patch"),
         ("sys_memory.c", "runtime/syscalls/sys_memory.c", "memory-containers.patch"),
-        ("lv2_register.c", "runtime/syscalls/lv2_register.c", "spu-group-members.patch", "spu-thread-qos.patch"),
+        ("lv2_register.c", "runtime/syscalls/lv2_register.c", "spu-group-members.patch", "spu-thread-qos.patch",
+         "spu-thread-image-match.patch"),
         ("sys_ppu_thread.c", "runtime/syscalls/sys_ppu_thread.c", "ppu-thread-qos.patch", "ppu-stack-guard.patch"),
         ("rsx_draw_engine.h", "libs/video/rsx_draw_engine.h", "rsx-volume-interface.patch"),
         ("rsx_draw_engine.c", "libs/video/rsx_draw_engine.c", "rsx-volume-engine.patch", "rsx-scanout-timing.patch", "rsx-sampled-textures.patch", "rsx-live-render-scale.patch", "rsx-rscale-zfix.patch", "rsx-fp-gamma.patch"),
         ("rsx_fp_decompiler.c", "libs/video/rsx_fp_decompiler.c", "rsx-volume-shader.patch"),
-        ("rsx_metal_backend.m", "libs/video/rsx_metal_backend.m", "rsx-volume-metal.patch", "metal-ordered-scanout.patch", "metal-surface-views.patch", "metal-stencil-view.patch", "metal-temporal.patch", "metal-shader-cache.patch", "metal-live-upscaler.patch", "metal-frame-pace.patch", "metal-present-diag.patch"),
+        ("rsx_metal_backend.m", "libs/video/rsx_metal_backend.m", "rsx-volume-metal.patch", "metal-ordered-scanout.patch", "metal-surface-views.patch", "metal-stencil-view.patch", "metal-temporal.patch", "metal-shader-cache.patch", "metal-live-upscaler.patch", "metal-frame-pace.patch", "metal-present-diag.patch", "metal-gpu-errors.patch"),
         ("rsx_dispatch.c", "libs/video/rsx_dispatch.c", "rsx-multisample-surface.patch"),
         ("cellGcmSys.c", "libs/video/cellGcmSys.c", "gcm-flip-ring.patch", "gcm-explicit-address.patch",
          "gcm-default-fragments.patch", "gcm-memory-transfer.patch", "gcm-ordered-scanout.patch", "gcm-live-offset-tables.patch", "gcm-deferred-scanout.patch", "gcm-flip-pace.patch",
-         "gcm-fence-backlog.patch", "gcm-io-remap.patch", "gcm-local-before-init.patch"),
-        ("ppu_sysprx.cpp", "runtime/ppu/ppu_sysprx.cpp", "gcm-reserve-callback.patch"),
+         "gcm-fence-backlog.patch", "gcm-io-remap.patch", "gcm-local-before-init.patch", "gcm-flip-watch.patch",
+         "gcm-stall-backtrace.patch", "gcm-call-guard.patch", "gcm-inline-width.patch"),
+        ("ppu_sysprx.cpp", "runtime/ppu/ppu_sysprx.cpp", "gcm-reserve-callback.patch", "mmapper-map-memory.patch"),
         ("cellVdec.c", "libs/codec/cellVdec.c", "vdec-native-mpeg.patch"),
-        ("cellSpurs.c", "libs/spurs/cellSpurs.c", "spurs-task-claim.patch"),
+        ("cellSpurs.c", "libs/spurs/cellSpurs.c", "spurs-task-claim.patch", "spurs-jobchain-resume.patch"),
         ("spu_workload.c", "runtime/spu/spu_workload.c", "spu-task-claim.patch"),
         # Unchanged; built from here so it finds the spu_context.h below (Build 18).
         ("spu_drain.c", "runtime/spu/spu_drain.c"),

@@ -1,0 +1,17 @@
+--- source
++++ source
+@@ -1507,6 +1507,14 @@
+              * transfers use format Y32 (4 bytes/px, one row per point.y).
+              * DMA 0xFEED0000 = local memory, 0xFEED0001 = main memory. */
+             u32 idx = (method - 0x0400) >> 2;
++            /* Write only SIZE_OUT's width. libgcm pads the COLOR words to an
++             * even count, and real hardware drops the padding word. Shift
++             * keeps two "buffer half done" flags side by side; the padding
++             * after one flag cleared the other, and the game then waited on
++             * it forever. R5G6B5 packs two pixels per word. */
++            u32 width = s_gcm2d.size_out & 0xFFFF;
++            if (s_gcm2d.color_fmt == 4) width = (width + 1) / 2;
++            if (width && idx >= width) return;
+             u32 px  = (s_gcm2d.point & 0xFFFF) + idx;
+             u32 py  = s_gcm2d.point >> 16;
+             u32 dst_pitch = s_gcm2d.pitch >> 16;

@@ -1,0 +1,170 @@
+--- source
++++ source
+@@ -1746,6 +1746,89 @@
+  *
+  * Dropping DRAWS on a resync is survivable: a frame is lost. Dropping a FENCE
+  * is not, it deadlocks the title. Sweep the skipped range first. */
++/* NFS GCM_CALL_GUARD=1: a CALL into a list that is not written yet.
++ * Shift's SPU job builds each per-draw list while the PPU has already put the
++ * CALL in the ring. The real RSX gets there later; our walker can get there
++ * first and decode the empty list (zeros, then stale words), wander off and
++ * skip the ring words that tell the game a half is done. Rewind to the CALL
++ * and wait for the list; after a limit, skip just that list, like a RET.
++ * Also: the RSX has one return register, so a stale one must not survive a
++ * resync, and a RET with no CALL is a lost walker, not a jump to IO 0. */
++unsigned long long ps3_qpc_us(void);
++static int gcm_call_guard_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("GCM_CALL_GUARD"); on = e && atoi(e); }
++    return on;
++}
++static u32 s_cg_tgt = 0xFFFFFFFFu;
++u32 g_cg_put;   /* put of the current drain pass, for the call-guard log */
++static unsigned long long s_cg_t0 = 0;
++static unsigned s_cg_waits = 0, s_cg_skips = 0, s_cg_ready = 0;
++static int s_cg_log = 0;
++/* 1 = rewound to the CALL, stop this pass; 0 = list skipped, keep walking */
++static int gcm_call_guard(const char* what)
++{
++    u32 call_io = s_fifo_calloff - 4;
++    u32 ea = gcm_io2ea(call_io);
++    u32 tgt = ea ? (vm_read32(ea) & 0x1FFFFFFCu) : 0;
++    unsigned long long now = ps3_qpc_us();
++    if (tgt != s_cg_tgt) {
++        s_cg_tgt = tgt; s_cg_t0 = now; s_cg_waits++;
++        if (s_cg_log < 32) { s_cg_log++;
++            fprintf(stderr, "[callguard] %s inside list %08X (CALL at %08X) -- waiting for the list%c",
++                    what, tgt, call_io, 10); }
++    }
++    if (now - s_cg_t0 < 250000ull) {
++        s_fifo_getoff = call_io; s_fifo_calloff = 0;
++        return 1;
++    }
++    s_cg_skips++;
++    if (s_cg_log < 32) { s_cg_log++;
++        fprintf(stderr, "[callguard] list %08X still bad after %llu ms -- skipping it "
++                "(%u waits, %u ready, %u skipped)%c", tgt, (now - s_cg_t0) / 1000,
++                s_cg_waits, s_cg_ready, s_cg_skips, 10); }
++    if (s_cg_skips <= 3 && getenv("GCM_FLIP_WATCH")) {   /* the ring around the CALL: each CALL's target and its first word */
++        extern u32 g_cg_put;
++        fprintf(stderr, "[callguard] ring around CALL %08X (put %08X, last ring off %08X):%c", call_io, g_cg_put, s_last_ring_off, 10);
++        for (u32 io = call_io - 0xD8; io <= call_io + 0x48; io += 4) {
++            u32 a = gcm_io2ea(io); if (!a) continue;
++            u32 w = vm_read32(a);
++            if ((w & 3) == 2 && (w >> 29) == 0 && w > 0x10000u) {
++                u32 la = gcm_io2ea(w & 0x1FFFFFFCu);
++                fprintf(stderr, "[callguard]   %08X: CALL %08X -> first words %08X %08X%s%c", io, w & 0x1FFFFFFCu,
++                        la ? vm_read32(la) : 0xDEADDEADu, la ? vm_read32(la + 4) : 0xDEADDEADu, io == call_io ? "   <-- this one" : "", 10);
++            } else if ((w >> 29) == 1)
++                fprintf(stderr, "[callguard]   %08X: JUMP %08X%s%c", io, w & 0x1FFFFFFCu, (w & 0x1FFFFFFCu) == io ? " (park)" : "", 10);
++        }
++    }
++    if (s_cg_skips <= 3 && getenv("GCM_FLIP_WATCH")) {   /* what is at the list instead */
++        for (int k = -16; k < 112; k += 8) {
++            char line[160]; int o = 0;
++            for (int j = 0; j < 8; j++) {
++                u32 a = gcm_io2ea(tgt + (u32)((k + j) * 4));
++                o += snprintf(line + o, sizeof line - (size_t)o, " %08X", a ? vm_read32(a) : 0xDEADDEADu);
++            }
++            fprintf(stderr, "[callguard] %08X:%s%c", tgt + (u32)(k * 4), line, 10);
++        }
++    }
++    s_cg_tgt = 0xFFFFFFFFu;
++    s_fifo_getoff = s_fifo_calloff; s_fifo_calloff = 0;
++    return 0;
++}
++/* A RET closed the CALL we were waiting on: the list arrived. */
++static void gcm_call_guard_ret(u32 ret_io)
++{
++    if (s_cg_tgt == 0xFFFFFFFFu) return;
++    u32 ea = gcm_io2ea(ret_io - 4);
++    if (!ea || (vm_read32(ea) & 0x1FFFFFFCu) != s_cg_tgt) return;
++    s_cg_ready++;
++    if (s_cg_log < 32 || (s_cg_ready % 500u) == 0) { s_cg_log++;
++        fprintf(stderr, "[callguard] list %08X ready after %llu us (%u waits, %u ready, %u skipped)%c",
++                s_cg_tgt, ps3_qpc_us() - s_cg_t0, s_cg_waits, s_cg_ready, s_cg_skips, 10); }
++    s_cg_tgt = 0xFFFFFFFFu;
++}
++
+ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
+ {
+     static int n = 0, lim = -1;
+@@ -1753,6 +1836,7 @@
+     if ((n < lim && n++ < lim))
+         fprintf(stderr, "[cellGcmSys] FIFO resync (%s) 0x%08X -> put 0x%08X\n",
+                 why, *getoff, put);
++    if (gcm_call_guard_on()) s_fifo_calloff = 0;   /* NFS: no stale return register */
+     /* If an SPU DMA'd a pushbuffer that ends just short of `put`, that is the
+      * stream the RSX is being pointed at -- land at its START and walk it,
+      * instead of landing on `put` and skipping it. Resyncing to `put` keeps the
+@@ -2632,6 +2716,7 @@
+      * short of `put` every tick is the signature of a FIFO that can never
+      * catch up, and the reason is the whole diagnosis. */
+     const char* why = "caught-up";
++    g_cg_put = put;
+     for (;;) {
+         gcm_retire_scanouts(s_fifo_getoff);  /* includes an exactly drained PUT */
+         if (s_fifo_getoff == put || budget-- <= 0) break;
+@@ -2731,6 +2816,9 @@
+               if (_rd) fprintf(stderr, "[JMP] %08X -> %08X (put=%08X)\n",
+                                s_fifo_getoff, w & 0x1FFFFFFCu, put); }
+             { u32 tgt = w & 0x1FFFFFFCu;
++              if (!gcm_io2ea(tgt) && s_fifo_calloff && gcm_call_guard_on()) {
++                  if (gcm_call_guard("unmapped JUMP")) { why = "list-wait"; break; }
++                  continue; }
+               if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("JUMP", tgt, w); gcm_fifo_dump_around(s_fifo_getoff); gcm_fifo_resync_why("unmapped-JUMP", &s_fifo_getoff, put); break; }
+               /* A JUMP to its own address is the "park the RSX here" idiom:
+                * the title leaves it at the write head so the GPU stops if it
+@@ -2760,6 +2848,9 @@
+         }
+         if ((w & 3) == 2) {                    /* CALL: offset | 2 */
+             { u32 tgt = w & 0x1FFFFFFCu;
++              if (s_fifo_calloff && gcm_call_guard_on()) {   /* unmapped or nested CALL in a list */
++                  if (gcm_call_guard(gcm_io2ea(tgt) ? "nested CALL" : "unmapped CALL")) { why = "list-wait"; break; }
++                  continue; }
+               if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
+               /* GCM_FLIP_WATCH: the RSX has one return register, so a CALL
+                * inside a CALL means the walker lost its place (first 3). */
+@@ -2777,6 +2868,25 @@
+                 if (getenv("GCM_FLIP_WATCH") && t < 3) { t++;
+                     fprintf(stderr, "[stallbt] RET with no CALL at %08X%c", s_fifo_getoff, 10);
+                     sb_fifo_report(); } }
++            if (gcm_call_guard_on()) {
++                if (!s_fifo_calloff) {   /* lost walker: follow the write head */
++                    gcm_fifo_resync_why("ret-no-call", &s_fifo_getoff, put);
++                    why = "ret-no-call"; break; }
++                gcm_call_guard_ret(s_fifo_calloff);
++                { static int good = 0;
++                  if (good < 2 && getenv("GCM_FLIP_WATCH")) {
++                      u32 cea = gcm_io2ea(s_fifo_calloff - 4);
++                      u32 lt = cea ? (vm_read32(cea) & 0x1FFFFFFCu) : 0;
++                      if (lt >= 0x20000u) { good++;
++                          for (int k = -16; k < 112; k += 8) {
++                              char line[160]; int o = 0;
++                              for (int j = 0; j < 8; j++) {
++                                  u32 a = gcm_io2ea(lt + (u32)((k + j) * 4));
++                                  o += snprintf(line + o, sizeof line - (size_t)o, " %08X", a ? vm_read32(a) : 0xDEADDEADu);
++                              }
++                              fprintf(stderr, "[callguard] good %08X:%s%c", lt + (u32)(k * 4), line, 10);
++                          } } } }
++            }
+             s_fifo_getoff = s_fifo_calloff;
+             s_fifo_calloff = 0;
+             continue;
+@@ -3517,7 +3627,14 @@
+           }
+       } else burned = 0; }
+ 
+-    const int waiting_for_producer = !strcmp(why, "semaphore") || !strcmp(why, "jump-park");
++    const int waiting_for_producer = !strcmp(why, "semaphore") || !strcmp(why, "jump-park") ||
++                                     !strcmp(why, "list-wait");
++    /* NFS: with GCM_FLIP_WATCH, where the walker stands every 2 s (a hang says whether it waits or idles). */
++    { static int fw = -1; static unsigned long long t = 0;
++      if (fw < 0) fw = getenv("GCM_FLIP_WATCH") ? 1 : 0;
++      if (fw) { unsigned long long now = ps3_qpc_us();
++                if (now - t >= 2000000ull) { t = now;
++                    fprintf(stderr, "[walker] get %08X put %08X ret %08X stop %s\n", s_fifo_getoff, put, s_fifo_calloff, why); } } }
+     { static u32 last = 0xFFFFFFFFu; static int stuck = 0;
+       if (s_fifo_getoff == last && s_fifo_getoff != put && !waiting_for_producer) {
+           if (++stuck >= 8) { gcm_fifo_dump_around(s_fifo_getoff);

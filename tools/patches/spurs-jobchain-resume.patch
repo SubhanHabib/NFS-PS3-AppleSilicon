@@ -1,0 +1,132 @@
+--- source
++++ source
+@@ -5226,8 +5226,33 @@
+     u16 max_grab;
+     int run_count;
+     volatile long running;   /* 1 while a host thread walks this chain */
++    u32 pc;                  /* NFS SPURS_JC_RESUME: where the last walk stopped (0 = entry) */
++    volatile long kick;      /* NFS SPURS_JC_RESUME: a Run/Kick arrived; walk again */
+ } s_jobchains[MAX_JOBCHAINS];
+ 
++/* NFS: SPURS_JC_RESUME=1. The real job manager keeps the chain's PC: a chain
++ * stops AT its END command, and the next Run/Kick resumes there. A title that
++ * grows a chain overwrites that END with a new JOB and writes a fresh END
++ * after it. Walking from the entry on every Run instead re-runs every job the
++ * chain ever held. Shift's "Fragment Patcher" chain grows to ~1000 jobs, and
++ * the re-runs rewrite old draw-list fragments into memory the game has since
++ * reused (draw lists that overlap, CALLs into the middle of packets). */
++static int jc_resume_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("SPURS_JC_RESUME");
++        on = e && atoi(e);
++        if (on) fprintf(stderr, "[cellSpurs] SPURS_JC_RESUME: job chains resume where they stopped\n");
++    }
++    return on;
++}
++static int jc_slot_of(u32 jc_ea)
++{
++    for (int i = 0; i < MAX_JOBCHAINS; i++) if (s_jobchains[i].jc_ea == jc_ea) return i;
++    return -1;
++}
++
+ static void jc_dump_commands(const char* tag, u32 ea, int max_words)
+ {
+     printf("[cellSpurs] %s chain@0x%08X commands:", tag, ea);
+@@ -5292,6 +5317,7 @@
+             s_jobchains[i].size_desc = size_desc;
+             s_jobchains[i].max_grab  = max_grab;
+             s_jobchains[i].run_count = 0;
++            s_jobchains[i].pc        = 0;
+             return CELL_OK;
+         }
+     }
+@@ -5643,6 +5669,10 @@
+ {
+     u32 pc = entry_ea, ret_pc = 0;
+     int jobs = 0;
++    const int resume = jc_resume_on();
++    const int slot = resume ? jc_slot_of(jc_ea) : -1;
++    if (slot >= 0 && s_jobchains[slot].pc) pc = s_jobchains[slot].pc;
++#define JC_STOP_AT(at) do { if (slot >= 0) s_jobchains[slot].pc = (at); } while (0)
+     /* Bound IDLE steps, not total steps. A SPURS job chain is frequently a
+      * SERVICE LOOP -- guard, job, sync, next, repeat -- and is meant to run for
+      * the lifetime of the subsystem. A flat cap on total commands therefore
+@@ -5669,12 +5699,19 @@
+             jc_signal_done(jc_ea);
+             pc += 8; continue;
+         }
+-        if (op == 1) { pc = (u32)(cmd & ~7ull); continue; }   /* RESET_PC */
+-        if (op == 3) { pc = (u32)(cmd & ~7ull); continue; }   /* NEXT     */
++        if (op == 1 || op == 3) {                             /* RESET_PC / NEXT */
++            if (slot >= 0) { static int n = 0;
++                if (n < 8) { n++; fprintf(stderr, "[cellSpurs] chain 0x%08X: %s at 0x%08X -> 0x%08X (after %d job(s))\n",
++                                          jc_ea, op == 1 ? "RESET_PC" : "NEXT", pc, (u32)(cmd & ~7ull), jobs); } }
++            pc = (u32)(cmd & ~7ull); continue; }
+         if (op == 4) { ret_pc = pc + 8; pc = (u32)(cmd & ~7ull); continue; }  /* CALL */
+         if (op == 7) {
+             if (ext == (7 | (15 << 3))) {                     /* END */
+-                printf("[cellSpurs] chain 0x%08X: END after %d job(s)\n", jc_ea, jobs);
++                JC_STOP_AT(pc);
++                { static unsigned long walks = 0;   /* resumed walks: first 16, then every 4096th */
++                  if (slot < 0 || (jobs && (++walks <= 16 || (walks & 4095) == 0)))
++                      printf("[cellSpurs] chain 0x%08X: END after %d job(s)%s\n", jc_ea, jobs,
++                             slot < 0 ? "" : " (resumed walk)"); }
+                 if (jobs) jc_signal_done(jc_ea);
+                 return;
+             }
+@@ -5689,16 +5726,18 @@
+         }
+         if (op == 7 && ext == (7 | (1 << 3))) {           /* GUARD */
+             u32 g_ea = (u32)(cmd & ~127ull);
+-            if (!jg_wait(g_ea)) return;                  /* still closed */
++            if (!jg_wait(g_ea)) { JC_STOP_AT(pc); return; }   /* still closed */
+             pc += 8; continue;
+         }
+         /* NOP(0) / SYNC+LWSYNC(2, one virtual SPU: nothing to wait for) /
+          * FLUSH(5) / JOBLIST(6, nested arrays TODO) / SET_LABEL */
+         pc += 8;
+     }
++    JC_STOP_AT(pc);
+     printf("[cellSpurs] chain 0x%08X: 4096 commands with no job run after %d "
+            "job(s) -- malformed?\n",
+            jc_ea, jobs);
++#undef JC_STOP_AT
+ }
+ 
+ static DWORD WINAPI jc_thread(LPVOID p)
+@@ -5711,9 +5750,22 @@
+      * Confirms timing-vs-never before committing to the async rewrite. */
+     { const char* d = getenv("SPURS_JC_DELAY");
+       if (d && *d) Sleep((unsigned)atoi(d)); }
+-    jc_execute(s_jobchains[slot].entry_ea, s_jobchains[slot].jc_ea,
+-               s_jobchains[slot].size_desc);
+-    s_jobchains[slot].running = 0;
++    if (!jc_resume_on()) {
++        jc_execute(s_jobchains[slot].entry_ea, s_jobchains[slot].jc_ea,
++                   s_jobchains[slot].size_desc);
++        s_jobchains[slot].running = 0;
++    } else for (;;) {
++        /* A Run/Kick that arrives while we walk is not dropped: it may be for
++         * a job written after we read the END. Walk again from where we stopped. */
++        s_jobchains[slot].kick = 0;
++        jc_execute(s_jobchains[slot].entry_ea, s_jobchains[slot].jc_ea,
++                   s_jobchains[slot].size_desc);
++        if (s_jobchains[slot].kick) continue;
++        s_jobchains[slot].running = 0;
++        if (s_jobchains[slot].kick &&
++            _InterlockedCompareExchange(&s_jobchains[slot].running, 1, 0) == 0) continue;
++        break;
++    }
+     /* Tell the application the chain is done. Without this the walk finishes
+      * in silence and a thread waiting on the attached queue never runs again. */
+     jc_signal_done(s_jobchains[slot].jc_ea);
+@@ -5747,6 +5799,7 @@
+             jc_dump_commands(who, s_jobchains[i].entry_ea, 16);
+         }
+         if (s_off || !s_jobchains[i].entry_ea) return CELL_OK;
++        s_jobchains[i].kick = 1;   /* NFS SPURS_JC_RESUME: the walker re-checks */
+         /* Coalesce: a chain already being walked must not start twice. */
+         if (_InterlockedCompareExchange(&s_jobchains[i].running, 1, 0) == 0) {
+             HANDLE th = CreateThread(NULL, 1u << 20, jc_thread, (LPVOID)(intptr_t)i, 0, NULL);

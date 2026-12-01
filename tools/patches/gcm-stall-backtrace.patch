@@ -1,0 +1,323 @@
+--- source
++++ source
+@@ -683,10 +683,194 @@
+     return g_active_ctx ? (unsigned)g_active_ctx->thread_id : 0;
+ }
+ 
++/* NFS GCM_FLIP_WATCH=1 also starts a watchdog. When the frame clock has not
++ * called cellGcmTickFlip for 2 s (then 6, 10, 14 s) it sends SIGUSR2 to that
++ * thread, and to whoever holds the FIFO walker lock, and the handler prints
++ * the thread's backtrace. lldb cannot attach to the app on the device. */
++#if !defined(_WIN32)
++#include <execinfo.h>
++#include <signal.h>
++#include <pthread.h>
++#include <unistd.h>
++#include <mach/mach_init.h>   /* not <mach/mach.h>: its vm_protect clashes with the runtime's */
++#include <mach/task.h>
++#include <mach/thread_act.h>
++#include <mach/mach_port.h>
++#include <dispatch/dispatch.h>
++/* Hidden by _POSIX_C_SOURCE in <pthread.h>; libsystem_pthread exports it. */
++extern pthread_t pthread_main_thread_np(void);
++/* rsx_metal_backend.m (metal-gpu-errors.patch): drawable and command-buffer counts. */
++extern void rsx_metal_nd_report(void) __attribute__((weak));
++static void sb_fifo_report(void);   /* below the walker's trace ring */
++/* Does the system thread pool still run work? Metal completion handlers and
++ * Core Animation's drawable recycling need it. */
++static void sb_gcd_probe_run(void* ctx)
++{
++    const unsigned long long t0 = (unsigned long long)(uintptr_t)ctx;
++    fprintf(stderr, "[stallbt] thread pool ran a probe after %llu ms%c", ps3_ms_now() - t0, 10);
++}
++static void sb_gcd_probe(void)
++{
++    void* now = (void*)(uintptr_t)ps3_ms_now();
++    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), now, sb_gcd_probe_run);
++    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), now, sb_gcd_probe_run);
++}
++static pthread_t s_sb_fc, s_sb_owner, s_sb_main;
++static volatile int s_sb_fc_set, s_sb_held, s_sb_main_set;
++static volatile unsigned long long s_sb_fc_last, s_sb_flip_last;
++static void sb_handler(int sig)
++{
++    (void)sig;
++    void* f[64];
++    int n = backtrace(f, 64);
++    char hdr[96] = "[stallbt] ---- backtrace of '";
++    size_t k = strlen(hdr);
++    pthread_getname_np(pthread_self(), hdr + k, sizeof hdr - k - 8);
++    strcat(hdr, "' ----\n");
++    write(2, hdr, strlen(hdr));
++    backtrace_symbols_fd(f, n, 2);
++}
++/* Every thread above 20 % CPU, and the thread that resets the flip status
++ * (the title's frame loop), prints its backtrace. */
++static void sb_dump_threads_ex(int all)
++{
++    thread_act_array_t th;
++    mach_msg_type_number_t n;
++    if (task_threads(mach_task_self(), &th, &n) != KERN_SUCCESS) return;
++    if (all) {
++        /* Once per run: every thread, with its dispatch queue, to find what
++         * holds Core Animation's drawables or the thread pool. */
++        fprintf(stderr, "[stallbt] all %u threads:%c", (unsigned)n, 10);
++        fflush(stderr);
++        for (unsigned i = 0; i < n; i++) {
++            pthread_t pt = pthread_from_mach_thread_np(th[i]);
++            if (!pt || pthread_equal(pt, pthread_self())) continue;
++            thread_identifier_info_data_t ii;
++            mach_msg_type_number_t c = THREAD_IDENTIFIER_INFO_COUNT;
++            const char* q = "";
++            if (thread_info(th[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&ii, &c) == KERN_SUCCESS
++                && ii.dispatch_qaddr) {
++                dispatch_queue_t dq = *(dispatch_queue_t*)(uintptr_t)ii.dispatch_qaddr;
++                const char* l = dq ? dispatch_queue_get_label(dq) : NULL;
++                if (l) q = l;
++            }
++            fprintf(stderr, "[stallbt] #%u queue '%s'%c", i, q, 10);
++            fflush(stderr);
++            pthread_kill(pt, SIGUSR2);
++            usleep(40000);
++        }
++    }
++    for (unsigned i = 0; i < n; i++) {
++        thread_basic_info_data_t bi;
++        mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT;
++        if (thread_info(th[i], THREAD_BASIC_INFO, (thread_info_t)&bi, &c) != KERN_SUCCESS) continue;
++        pthread_t pt = pthread_from_mach_thread_np(th[i]);
++        if (!pt || pthread_equal(pt, pthread_self())) continue;
++        int cpu = bi.cpu_usage * 100 / TH_USAGE_SCALE;
++        int main = s_sb_main_set && pthread_equal(pt, s_sb_main);
++        if (cpu < 5 && !main) continue;
++        char name[64] = "";
++        pthread_getname_np(pt, name, sizeof name);
++        int want = cpu >= 20 || main;
++        fprintf(stderr, "[stallbt] thread '%s' cpu %d%% run_state %d%s%s%c", name, cpu, bi.run_state,
++                main ? " (frame loop)" : "", want ? " -> backtrace" : "", 10);
++        fflush(stderr);
++        if (want) { pthread_kill(pt, SIGUSR2); usleep(150000); }
++    }
++    for (unsigned i = 0; i < n; i++) mach_port_deallocate(mach_task_self(), th[i]);
++    /* The port array (a page) is left: at most a few dumps per run. */
++}
++static void sb_dump_threads(void) { sb_dump_threads_ex(0); }
++static void* sb_watch(void* arg)
++{
++    (void)arg;
++    pthread_setname_np("gcm stall watch");
++    unsigned dumps = 0, mdumps = 0;
++    for (;;) {
++        usleep(500000);
++        /* GCM_STALLBT_AT=<s>: once, s seconds after the first flip, every thread's
++         * backtrace, for a title that keeps flipping but waits on something. */
++        { static int at = -1; static unsigned long long t0;
++          if (at < 0) { const char* e = getenv("GCM_STALLBT_AT"); at = e ? atoi(e) : 0; t0 = ps3_ms_now(); }
++          if (at > 0 && ps3_ms_now() - t0 >= (unsigned long long)at * 1000ull) {
++              at = 0;
++              fprintf(stderr, "[stallbt] GCM_STALLBT_AT: every thread%c", 10);
++              sb_dump_threads_ex(1);
++          } }
++        if (s_sb_main_set) {
++            unsigned long long mage = ps3_ms_now() - s_sb_flip_last;
++            if (mage < 3000) mdumps = 0;
++            else if (mdumps < 4 && mage >= 3000ull + mdumps * 3000ull) {
++                mdumps++;
++                fprintf(stderr, "[stallbt] no flip-status reset for %llu ms; frame clock last tick %llu ms ago%c",
++                        mage, ps3_ms_now() - s_sb_fc_last, 10);
++                sb_dump_threads();
++            }
++        }
++        unsigned long long age = ps3_ms_now() - s_sb_fc_last;
++        if (age < 2000) { dumps = 0; continue; }
++        if (dumps >= 4 || age < 2000ull + dumps * 4000ull) continue;
++        dumps++;
++        int held = s_sb_held;
++        pthread_t own = s_sb_owner;
++        int own_fc = held && pthread_equal(own, s_sb_fc);
++        fprintf(stderr, "[stallbt] frame clock silent %llu ms; walker lock %s%s%c", age,
++                held ? "held" : "free", own_fc ? " by the frame clock" : "", 10);
++        fflush(stderr);
++        pthread_kill(s_sb_fc, SIGUSR2);
++        usleep(200000);
++        if (held && !own_fc) {
++            fprintf(stderr, "[stallbt] walker lock owner:%c", 10);
++            fflush(stderr);
++            pthread_kill(own, SIGUSR2);
++            usleep(200000);
++        }
++        /* The app's main thread too: UIKit and Core Animation run there, and
++         * it can hold what -nextDrawable waits for. */
++        pthread_t ui = pthread_main_thread_np();
++        if (ui && !pthread_equal(ui, s_sb_fc)) {
++            fprintf(stderr, "[stallbt] app main thread:%c", 10);
++            fflush(stderr);
++            pthread_kill(ui, SIGUSR2);
++            usleep(200000);
++        }
++        if (rsx_metal_nd_report) rsx_metal_nd_report();
++        sb_fifo_report();
++        sb_gcd_probe();
++        sb_dump_threads_ex(dumps == 1);
++    }
++    return NULL;
++}
++static void sb_tick(void)
++{
++    s_sb_fc_last = ps3_ms_now();
++    if (s_sb_fc_set) return;
++    s_sb_fc = pthread_self();
++    s_sb_fc_set = 1;
++    struct sigaction sa;
++    memset(&sa, 0, sizeof sa);
++    sa.sa_handler = sb_handler;
++    sigemptyset(&sa.sa_mask);
++    sa.sa_flags = SA_RESTART;
++    sigaction(SIGUSR2, &sa, NULL);
++    pthread_t t;
++    if (pthread_create(&t, NULL, sb_watch, NULL) == 0) pthread_detach(t);
++    fprintf(stderr, "[stallbt] watching the frame clock%c", 10);
++}
++#define SB_RESET()     do { s_sb_main = pthread_self(); s_sb_flip_last = ps3_ms_now(); s_sb_main_set = 1; } while (0)
++#define SB_LOCKED()   do { if (s_fw_on > 0) { s_sb_owner = pthread_self(); s_sb_held = 1; } } while (0)
++#define SB_UNLOCKED() do { if (s_fw_on > 0) s_sb_held = 0; } while (0)
++#else
++#define sb_tick()     ((void)0)
++#define SB_RESET()    ((void)0)
++#define SB_LOCKED()   ((void)0)
++#define SB_UNLOCKED() ((void)0)
++#endif
++
+ /* NID: 0x51C9D62B */
+ void cellGcmResetFlipStatus(void)
+ {
+-    if (fw_on()) { unsigned lr; fw_tid(&lr); s_fw_reset++; s_fw_reset_lr = lr; }
++    if (fw_on()) { unsigned lr; fw_tid(&lr); s_fw_reset++; s_fw_reset_lr = lr; SB_RESET(); }
+     { static int n = 0;
+       if (getenv("FLIP_DBG") && (n < 12 && n++ < 12))
+           fprintf(stderr, "[FLIP] ResetFlipStatus%c", 10); }
+@@ -841,6 +1025,7 @@
+  * the callback IS the flip interrupt -- no flip, no callback. */
+ void cellGcmTickFlip(void)
+ {
++    if (fw_on()) sb_tick();
+     if (s_fw_tick < 0) { const char* e = getenv("GCM_FLIP_DONE_TICK"); s_fw_tick = e ? atoi(e) : 0; }
+     if (s_flip_status == CELL_GCM_FLIP_STATUS_WAITING) {
+         s_fw_tickset++;
+@@ -1439,6 +1624,9 @@
+     if ((n < 8 && n++ < 8))
+         fprintf(stderr, "[cellGcmSys] FIFO %s to unmapped IO 0x%08X (word 0x%08X) "
+                 "-- not taken, drain stops here\n", kind, target, word);
++    /* GCM_FLIP_WATCH: show the headers that led here (first 3). */
++    { static int t = 0;
++      if (getenv("GCM_FLIP_WATCH") && t < 3) { t++; sb_fifo_report(); } }
+ }
+ 
+ /* A bad branch nearly always means the walker mis-counted a method batch a few
+@@ -1450,6 +1638,24 @@
+ #define GCM_TRACE_N 64
+ static u32 s_tr_off[GCM_TRACE_N], s_tr_w[GCM_TRACE_N];
+ static u32 s_tr_i = 0;
++
++/* Stall watchdog: where the walker is and the last words it consumed. A walk
++ * that never returns is either a cycle of jumps or a GET that can never land
++ * on PUT; the trace says which. Read without the lock (diagnostic only). */
++static void sb_fifo_report(void)
++{
++    u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0), n = s_tr_i;
++    fprintf(stderr, "[stallbt] walker get=%08X put=%08X call=%08X, %u words walked; last %u:%c",
++            s_fifo_getoff, put, s_fifo_calloff, n, GCM_TRACE_N, 10);
++    for (u32 t = 0; t < GCM_TRACE_N; t += 4) {
++        char line[200]; int o = 0;
++        for (u32 j = t; j < t + 4; ++j) {
++            u32 k = (n + j) % GCM_TRACE_N;
++            o += snprintf(line + o, sizeof line - o, " %08X:%08X", s_tr_off[k], s_tr_w[k]);
++        }
++        fprintf(stderr, "[stallbt] fifo%s%c", line, 10);
++    }
++}
+ 
+ /* A branch we cannot take leaves the walker pointing at whatever it
+  * mis-decoded, and it never recovers -- get freezes for the rest of the
+@@ -1551,8 +1757,9 @@
+  * is not, it deadlocks the title. Sweep the skipped range first. */
+ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
+ {
+-    static int n = 0;
+-    if ((n < 8 && n++ < 8))
++    static int n = 0, lim = -1;
++    if (lim < 0) lim = getenv("GCM_FLIP_WATCH") ? 64 : 8;   /* NFS: every resync while watching */
++    if ((n < lim && n++ < lim))
+         fprintf(stderr, "[cellGcmSys] FIFO resync (%s) 0x%08X -> put 0x%08X\n",
+                 why, *getoff, put);
+     /* If an SPU DMA'd a pushbuffer that ends just short of `put`, that is the
+@@ -2097,7 +2304,7 @@
+ void nfs_gcm_present_host(void)
+ {
+     if (atomic_load(&s_host_scanout) == NFS_SCANOUT_NONE) return;
+-    AcquireSRWLockExclusive(&s_gcm_fifo_lock);
++    AcquireSRWLockExclusive(&s_gcm_fifo_lock); SB_LOCKED();
+     int id = nfs_scanout_take(&s_host_scanout);
+     if (id == NFS_SCANOUT_BOOT) {
+         if (atomic_load(&s_host_scanout) == NFS_SCANOUT_BOOT) {
+@@ -2110,7 +2317,7 @@
+         rsx_draw_engine_present_buffer((u32)id);
+         nfs_frame_end();
+     }
+-    ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
++    SB_UNLOCKED(); ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
+ }
+ 
+ void nfs_gcm_seen_raw_flip(void)
+@@ -2223,9 +2430,9 @@
+ 
+ void cellGcm_rsx_process_fifo(void)
+ {
+-    AcquireSRWLockExclusive(&s_gcm_fifo_lock);
++    AcquireSRWLockExclusive(&s_gcm_fifo_lock); SB_LOCKED();
+     gcm_rsx_process_fifo_unlocked();
+-    ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
++    SB_UNLOCKED(); ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
+ }
+ 
+ #if defined(__APPLE__)
+@@ -2563,11 +2770,22 @@
+         if ((w & 3) == 2) {                    /* CALL: offset | 2 */
+             { u32 tgt = w & 0x1FFFFFFCu;
+               if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
++              /* GCM_FLIP_WATCH: the RSX has one return register, so a CALL
++               * inside a CALL means the walker lost its place (first 3). */
++              if (s_fifo_calloff) { static int t = 0;
++                  if (getenv("GCM_FLIP_WATCH") && t < 3) { t++;
++                      fprintf(stderr, "[stallbt] nested CALL at %08X -> %08X (return %08X still set)%c",
++                              s_fifo_getoff, tgt, s_fifo_calloff, 10);
++                      sb_fifo_report(); } }
+               s_fifo_calloff = s_fifo_getoff + 4;
+               s_fifo_getoff  = tgt; }
+             continue;
+         }
+         if (w == 0x00020000u) {                /* RET */
++            if (!s_fifo_calloff) { static int t = 0;   /* GCM_FLIP_WATCH: RET with no CALL (first 3) */
++                if (getenv("GCM_FLIP_WATCH") && t < 3) { t++;
++                    fprintf(stderr, "[stallbt] RET with no CALL at %08X%c", s_fifo_getoff, 10);
++                    sb_fifo_report(); } }
+             s_fifo_getoff = s_fifo_calloff;
+             s_fifo_calloff = 0;
+             continue;
+@@ -5014,14 +5232,14 @@
+ int ss_gcm_hold(int on)
+ {
+     if (!on) {
+-        ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
++        SB_UNLOCKED(); ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
+         __atomic_store_n(&g_gcm_ss_park, 0, __ATOMIC_RELEASE);
+         return 1;
+     }
+     __atomic_store_n(&g_gcm_ss_park, 1, __ATOMIC_RELEASE);
+     int ok = 0;
+     for (int i = 0; i < 10000 && !(ok = __atomic_load_n(&s_ss_parked, __ATOMIC_ACQUIRE)); i++) Sleep(1);
+-    AcquireSRWLockExclusive(&s_gcm_fifo_lock);
++    AcquireSRWLockExclusive(&s_gcm_fifo_lock); SB_LOCKED();
+     s_ss_ctx_ea = s_gcm_context_ea;
+     s_ss_user_command = (u32)atomic_load(&s_user_command);
+     s_ss_user_pending = (u64)atomic_load(&s_user_pending);

@@ -1,0 +1,111 @@
+--- a/ppu_sysprx.cpp	2026-12-01 16:37:22
++++ b/ppu_sysprx.cpp	2026-12-01 16:37:22
+@@ -824,21 +824,92 @@
+  * search_and_map just needs a non-zero id to track. */
+ /* id -> size so sys_mmapper_search_and_map (lv2 337) can lay blocks out
+  * without overlap. Ids are dense from 0x1000. */
+-static uint32_t s_mm_sizes[256];
++#define MM_IDS 16384   /* NFS port: Rivals allocates far more than 256 blocks */
++static uint32_t s_mm_sizes[MM_IDS];
+ static uint32_t s_mmapper_next_id = 0x1000;
+ extern "C" uint32_t ps3_mmapper_block_size(uint32_t mem_id)
+ {
+     uint32_t i = mem_id - 0x1000u;
+-    return (i < 256) ? s_mm_sizes[i] : 0;
++    return (i < MM_IDS) ? s_mm_sizes[i] : 0;
+ }
+ 
+ static uint32_t mmapper_new_id(uint32_t size)
+ {
+     uint32_t id = s_mmapper_next_id++;
+-    if (id - 0x1000u < 256) s_mm_sizes[id - 0x1000u] = size;
++    if (id - 0x1000u < MM_IDS) s_mm_sizes[id - 0x1000u] = size;
++    else { static int n = 0; if (n++ < 4) fprintf(stderr, "[mmapper] block id 0x%X past the size table\n", id); }
+     return id;
+ }
++
++/* NFS port (Rivals): map/unmap bookkeeping. On hardware a block's bytes live in its physical
++ * pages, so a block unmapped at one address and mapped at another keeps them. The flat VM
++ * leaves them at the old address. Track where each block's bytes are, keep a host copy of an
++ * unmapped block before another block is mapped over it, and put the bytes where the block is
++ * mapped next. NFS_MM_MOVE=0 turns the moving off (bookkeeping and the trace stay). */
++static uint32_t s_mm_va[MM_IDS];       /* where the block's bytes are (0 = never mapped) */
++static uint8_t  s_mm_mapped[MM_IDS];
++static void*    s_mm_saved[MM_IDS];    /* host copy of an unmapped block whose address was reused */
++static std::mutex s_mm_lock;
++static int mm_trace() { static int t = -1; if (t < 0) t = getenv("PS3_MEMTRACE") ? 1 : 0; return t; }
++static int mm_move() { static int t = -1; if (t < 0) { const char* e = getenv("NFS_MM_MOVE"); t = (e && *e == '0') ? 0 : 1; } return t; }
+ 
++static void sys_mmapper_map_memory(ppu_context* ctx)
++{
++    const uint32_t va = (uint32_t)ctx->gpr[3], id = (uint32_t)ctx->gpr[4], i = id - 0x1000u;
++    const uint32_t size = ps3_mmapper_block_size(id);
++    const char* what = "untracked";
++    if (i < MM_IDS && size) {
++        std::lock_guard<std::mutex> g(s_mm_lock);
++        what = "fresh";
++        const uint32_t n = s_mmapper_next_id - 0x1000u < MM_IDS ? s_mmapper_next_id - 0x1000u : MM_IDS;
++        if (mm_move())
++            for (uint32_t k = 0; k < n; k++) {
++                if (k == i || s_mm_mapped[k] || !s_mm_va[k] || s_mm_saved[k]) continue;
++                if (s_mm_va[k] < va + size && va < s_mm_va[k] + s_mm_sizes[k]
++                    && (s_mm_saved[k] = malloc(s_mm_sizes[k])))
++                    memcpy(s_mm_saved[k], vm_to_host(s_mm_va[k]), s_mm_sizes[k]);
++            }
++        vm_commit(va, size);
++        if (s_mm_mapped[i] && s_mm_va[i] != va) what = "ALIAS";   /* mapped twice: can't share bytes */
++        else if (mm_move() && s_mm_saved[i]) {
++            memcpy(vm_to_host(va), s_mm_saved[i], size); free(s_mm_saved[i]); s_mm_saved[i] = 0; what = "restored";
++        } else if (s_mm_va[i] && s_mm_va[i] != va) {
++            if (mm_move()) memmove(vm_to_host(va), vm_to_host(s_mm_va[i]), size);
++            what = "moved";
++        } else if (s_mm_va[i]) what = "same place";
++        if (!s_mm_mapped[i]) s_mm_va[i] = va;
++        s_mm_mapped[i] = 1;
++    }
++    if (mm_trace()) fprintf(stderr, "[mmapper] map_memory(va=0x%08X id=0x%X size=0x%X) %s\n", va, id, size, what);
++    ctx->gpr[3] = 0;
++}
++
++static void sys_mmapper_unmap_memory(ppu_context* ctx)
++{
++    const uint32_t va = (uint32_t)ctx->gpr[3], out = (uint32_t)ctx->gpr[4];
++    uint32_t id = 0;
++    {
++        std::lock_guard<std::mutex> g(s_mm_lock);
++        const uint32_t n = s_mmapper_next_id - 0x1000u < MM_IDS ? s_mmapper_next_id - 0x1000u : MM_IDS;
++        for (uint32_t k = 0; k < n; k++)
++            if (s_mm_mapped[k] && s_mm_va[k] == va) { id = 0x1000u + k; s_mm_mapped[k] = 0; break; }
++    }
++    if (mm_trace()) fprintf(stderr, "[mmapper] unmap_memory(va=0x%08X) -> id 0x%X\n", va, id);
++    if (id && out) vm_write32(out, id);   /* the old stub never wrote the id back */
++    ctx->gpr[3] = 0;
++}
++
++static void sys_mmapper_free_memory(ppu_context* ctx)
++{
++    const uint32_t id = (uint32_t)ctx->gpr[3], i = id - 0x1000u;
++    if (i < MM_IDS) {
++        std::lock_guard<std::mutex> g(s_mm_lock);
++        free(s_mm_saved[i]); s_mm_saved[i] = 0; s_mm_va[i] = 0; s_mm_mapped[i] = 0;
++    }
++    if (mm_trace()) fprintf(stderr, "[mmapper] free_memory(id=0x%X)\n", id);
++    ctx->gpr[3] = 0;
++}
++
+ static void sys_mmapper_allocate_memory(ppu_context* ctx)
+ {
+     uint32_t size       = (uint32_t)ctx->gpr[3];
+@@ -1342,9 +1413,9 @@
+     ps3_hle_register_ctx(ps3_compute_nid("sys_ppu_thread_exit"),        "sys_ppu_thread_exit",        hle_ppu_thread_exit);
+     ps3_hle_register_ctx(ps3_compute_nid("sys_mmapper_allocate_memory"), "sys_mmapper_allocate_memory", sys_mmapper_allocate_memory);
+     ps3_hle_register_ctx(ps3_compute_nid("sys_mmapper_allocate_memory_from_container"), "sys_mmapper_allocate_memory_from_container", sys_mmapper_allocate_memory_from_container);
+-    ps3_hle_register_ctx(ps3_compute_nid("sys_mmapper_map_memory"),     "sys_mmapper_map_memory",     crt_ok);
+-    ps3_hle_register_ctx(ps3_compute_nid("sys_mmapper_unmap_memory"),   "sys_mmapper_unmap_memory",   crt_ok);
+-    ps3_hle_register_ctx(ps3_compute_nid("sys_mmapper_free_memory"),    "sys_mmapper_free_memory",    crt_ok);
++    ps3_hle_register_ctx(ps3_compute_nid("sys_mmapper_map_memory"),     "sys_mmapper_map_memory",     sys_mmapper_map_memory);
++    ps3_hle_register_ctx(ps3_compute_nid("sys_mmapper_unmap_memory"),   "sys_mmapper_unmap_memory",   sys_mmapper_unmap_memory);
++    ps3_hle_register_ctx(ps3_compute_nid("sys_mmapper_free_memory"),    "sys_mmapper_free_memory",    sys_mmapper_free_memory);
+ }
+ 
+ #if defined(__APPLE__)

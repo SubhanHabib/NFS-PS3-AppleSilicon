@@ -17,14 +17,16 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(port_runtime "${CMAKE_CURRENT_BINARY_DIR}/port-runtime")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_runtime.py"
     "${PS3RECOMP_DIR}" "${port_runtime}" COMMAND_ERROR_IS_FATAL ANY)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/prepare_runtime.py tools/patches/hdd-game-data.patch tools/patches/game-long-paths.patch tools/patches/memory-containers.patch tools/patches/spu-group-members.patch tools/patches/ppu-process-args.patch tools/patches/vdec-native-mpeg.patch tools/patches/gcm-flip-ring.patch tools/patches/gcm-explicit-address.patch tools/patches/gcm-default-fragments.patch tools/patches/gcm-memory-transfer.patch tools/patches/gcm-reserve-callback.patch tools/patches/rsx-multisample-surface.patch
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/prepare_runtime.py tools/patches/hdd-game-data.patch tools/patches/game-long-paths.patch tools/patches/mmapper-map-memory.patch tools/patches/memory-containers.patch tools/patches/spu-group-members.patch tools/patches/ppu-process-args.patch tools/patches/vdec-native-mpeg.patch tools/patches/gcm-flip-ring.patch tools/patches/gcm-explicit-address.patch tools/patches/gcm-default-fragments.patch tools/patches/gcm-memory-transfer.patch tools/patches/gcm-reserve-callback.patch tools/patches/rsx-multisample-surface.patch
     tools/patches/rsx-sampled-textures.patch tools/patches/metal-stencil-view.patch tools/patches/metal-temporal.patch tools/patches/metal-shader-cache.patch
     tools/patches/audio-port-clock.patch tools/patches/audio-receiver-qos.patch tools/patches/rsx-volume-engine.patch tools/patches/rsx-scanout-timing.patch
     tools/patches/gcm-live-offset-tables.patch tools/patches/gcm-deferred-scanout.patch tools/patches/netctl-log-level.patch tools/patches/runner-fifo-wakeup.patch tools/patches/runner-background-park.patch tools/patches/gcm-ordered-scanout.patch tools/patches/metal-ordered-scanout.patch tools/patches/metal-surface-views.patch tools/patches/rsx-volume-interface.patch
     tools/patches/rsx-volume-metal.patch tools/patches/rsx-volume-shader.patch tools/patches/savedata-stat-end.patch tools/patches/spu-dma-poll.patch
     tools/patches/rsx-live-render-scale.patch tools/patches/metal-live-upscaler.patch tools/patches/gcm-flip-pace.patch tools/patches/metal-frame-pace.patch tools/patches/audio-producer-stats.patch tools/patches/audio-receiver-stats.patch tools/patches/audio-event-index.patch tools/patches/audio-event-index-receive.patch tools/patches/spurs-task-claim.patch tools/patches/spu-task-claim.patch
     tools/patches/audio-receiver-wait.patch tools/patches/spu-thread-qos.patch tools/patches/ppu-thread-qos.patch
-    tools/patches/spu-dma-stack-guard.patch tools/patches/ppu-stack-guard.patch tools/patches/gcm-io-remap.patch tools/patches/gcm-local-before-init.patch)
+    tools/patches/spu-dma-stack-guard.patch tools/patches/ppu-stack-guard.patch tools/patches/gcm-io-remap.patch tools/patches/gcm-local-before-init.patch tools/patches/gcm-flip-watch.patch
+    tools/patches/gcm-stall-backtrace.patch tools/patches/metal-gpu-errors.patch tools/patches/gcm-call-guard.patch tools/patches/gcm-inline-width.patch
+    tools/patches/spurs-jobchain-resume.patch tools/patches/spu-thread-image-match.patch)
 foreach(rel IN ITEMS templates/project/main.cpp libs/audio/cellAudio.c runtime/syscalls/sys_event.c libs/network/cellNetCtl.c libs/system/cellGame.c libs/input/cellPad.c libs/system/cellSaveData.c libs/video/cellGcmSys.c libs/video/rsx_dispatch.c
     libs/video/rsx_draw_engine.c libs/video/rsx_fp_decompiler.c libs/video/rsx_metal_backend.m runtime/syscalls/sys_memory.c libs/codec/cellVdec.c runtime/syscalls/lv2_register.c runtime/syscalls/sys_ppu_thread.c runtime/spu/spu_channels.c runtime/syscalls/sys_fs.c libs/filesystem/cellFs.c runtime/ppu/ppu_sysprx.cpp runtime/ppu/ppu_fs.cpp runtime/ppu/ppu_loader.cpp libs/spurs/cellSpurs.c runtime/spu/spu_workload.c runtime/spu/spu_drain.c)
     get_filename_component(name "${rel}" NAME)
@@ -86,7 +88,8 @@ foreach(work IN LISTS PRIVATE_BUILD OTHER_BUILDS)
     if(NOT ppu)
         message(FATAL_ERROR "No translated functions in ${work}.")
     endif()
-    # Guest busy-wait hint blocks ("or 31,31,31") become a host backoff call (tools/spin_hints.py, apple/PpuSpin.c).
+    # Guest busy-wait hint blocks ("or 31,31,31") become a host backoff call (tools/spin_hints.py, apple/PpuSpin.c),
+    # and guest setjmp calls also set a host one (tools/guest_sjlj.py, apple/GuestSjlj.cpp).
     execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/spin_hints.py"
         "${CMAKE_CURRENT_BINARY_DIR}/title-ppu-${slug}" ${ppu}
         OUTPUT_VARIABLE ppu_hinted OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
@@ -96,7 +99,8 @@ foreach(work IN LISTS PRIVATE_BUILD OTHER_BUILDS)
             set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${work}/title-ppu/${name}")
         endif()
     endforeach()
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/spin_hints.py")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/spin_hints.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/guest_sjlj.py" "${CMAKE_CURRENT_SOURCE_DIR}/apple/GuestSjlj.h")
     set(ppu ${ppu_hinted})
     # The same file, with its SPU job lookups also passed as a table (tools/hint_lookups.py, apple/NativeSpu.c).
     set(workloads "${CMAKE_CURRENT_BINARY_DIR}/title-spu-${slug}/spu_workloads.c")
@@ -170,7 +174,7 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/too
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/generate_catalog.py tools/titles.py)
 target_sources(MyGameRecomp PRIVATE "${catalog}")
 target_compile_options(MyGameRecomp PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
-target_sources(MyGameRecomp PRIVATE apple/HostHooks.cpp apple/GameHost.mm apple/CpuLog.c apple/PpuSpin.c apple/LaterTitles.c apple/Taskset2.c apple/Fiber.c apple/JobQueue.c)
+target_sources(MyGameRecomp PRIVATE apple/HostHooks.cpp apple/GameHost.mm apple/CpuLog.c apple/PpuSpin.c apple/LaterTitles.c apple/Taskset2.c apple/Fiber.c apple/JobQueue.c apple/GuestSjlj.cpp)
 set_source_files_properties(apple/GameHost.mm TARGET_DIRECTORY MyGameRecomp PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/system")
 target_include_directories(MyGameRecomp PRIVATE "${PRIVATE_BUILD}/port-import" "${CMAKE_CURRENT_SOURCE_DIR}/apple")

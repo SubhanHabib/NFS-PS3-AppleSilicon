@@ -25,6 +25,9 @@ static void AcquireSRWLockExclusive(int *l)
     }
 }
 static void ReleaseSRWLockExclusive(int *l) { assert(*l); *l = 0; }
+/* gcm-stall-backtrace.patch: lock-owner notes for the stall watchdog */
+#define SB_LOCKED()   ((void)0)
+#define SB_UNLOCKED() ((void)0)
 static int rsx_draw_engine_enabled(void) { return engine; }
 static void rsx_draw_engine_present(void) { assert(armed); ++boot; }
 static void rsx_draw_engine_present_buffer(unsigned id) { assert(armed); shown[frames++] = id; }

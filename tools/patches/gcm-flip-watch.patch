@@ -1,0 +1,136 @@
+--- source
++++ source
+@@ -660,9 +660,33 @@
+  * a boot and got a faked CELL_OK (no wait at all) before this was registered. */
+ void cellGcmSetWaitFlipUnsafe(void) { cellGcmSetWaitFlip(); }
+ 
++/* NFS GCM_FLIP_WATCH=1: every 2 s the ticker prints the flip status, the pending
++ * handler bits and who holds the handler pump, with 2 s counts of each change.
++ * Need for Speed: Shift waits for DONE forever from ~13 s with the FIFO still going.
++ * GCM_FLIP_DONE_TICK=1: the 60 Hz tick completes an outstanding flip itself, as
++ * the hardware does, and the handler still runs from the pump; =2 only while
++ * another thread has held the pump for more than 50 ms. */
++extern unsigned long long ps3_ms_now(void);
++static int s_fw_on = -1, s_fw_tick = -1;
++static volatile unsigned s_fw_owner, s_fw_stage, s_fw_pumps, s_fw_busy, s_fw_done, s_fw_get, s_fw_getdone,
++                         s_fw_reset, s_fw_set, s_fw_req, s_fw_tickset, s_fw_tickdone, s_fw_reset_lr, s_fw_set_lr, s_fw_get_lr;
++static volatile unsigned long long s_fw_t0;
++static int fw_on(void)
++{
++    if (s_fw_on < 0) s_fw_on = getenv("GCM_FLIP_WATCH") ? 1 : 0;
++    return s_fw_on;
++}
++static unsigned fw_tid(unsigned* lr)
++{
++    extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
++    if (lr) *lr = g_active_ctx ? (unsigned)g_active_ctx->lr : 0;
++    return g_active_ctx ? (unsigned)g_active_ctx->thread_id : 0;
++}
++
+ /* NID: 0x51C9D62B */
+ void cellGcmResetFlipStatus(void)
+ {
++    if (fw_on()) { unsigned lr; fw_tid(&lr); s_fw_reset++; s_fw_reset_lr = lr; }
+     { static int n = 0;
+       if (getenv("FLIP_DBG") && (n < 12 && n++ < 12))
+           fprintf(stderr, "[FLIP] ResetFlipStatus%c", 10); }
+@@ -683,6 +707,8 @@
+       if (getenv("FLIP_DBG") && (n < 24 && n++ < 24))
+           fprintf(stderr, "[FLIP] GetFlipStatus -> %u (0=DONE 1=WAITING)%c",
+                   s_flip_status, 10); }
++    if (fw_on()) { unsigned lr; fw_tid(&lr); s_fw_get++; s_fw_get_lr = lr;
++                   if (s_flip_status == CELL_GCM_FLIP_STATUS_DONE) s_fw_getdone++; }
+     return s_flip_status;
+ }
+ 
+@@ -763,7 +789,8 @@
+           atomic_load_explicit(&s_user_pending, memory_order_relaxed) == 0) return;
+ #endif
+     }
+-    if (!GCM_PUMP_TRY_ENTER()) return;
++    if (!GCM_PUMP_TRY_ENTER()) { if (fw_on()) s_fw_busy++; return; }
++    if (fw_on()) { s_fw_pumps++; s_fw_owner = fw_tid(0); s_fw_t0 = ps3_ms_now(); s_fw_stage = 0; }
+     long p = (long)GCM_PENDING_TAKE();
+     u64 user = GCM_USER_PENDING_TAKE();
+     /* GCM_PUMP_DBG=1: how often each guest handler is actually delivered. */
+@@ -774,12 +801,14 @@
+                    fprintf(stderr, "[gcm-pump] calls=%u vblank=%u flip=%u vcount=%u%c",
+                            calls, nv, nf, s_vblank_count, 10); } }
+     if ((p & 1) && s_vblank_handler_opd && g_ps3_guest_caller) {
++        s_fw_stage = 1;
+         ydkj_restore_handler_opd(s_vblank_handler_opd, s_vblank_handler_code);
+         g_ps3_guest_caller(s_vblank_handler_opd, (uint64_t)s_vblank_count,
+                            0, 0, 0, 0, 0, 0, 0);
+     }
+     if (p & 2) {
+         s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
++        s_fw_done++; s_fw_stage = 2;
+         if (s_flip_handler_opd && g_ps3_guest_caller) {
+             ydkj_restore_handler_opd(s_flip_handler_opd, s_flip_handler_code);
+             g_ps3_guest_caller(s_flip_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
+@@ -787,9 +816,11 @@
+     }
+     if (user) {
+         u32 cmd = (u32)user;
++        s_fw_stage = 3;
+         if (s_user_handler_opd && g_ps3_guest_caller)
+             g_ps3_guest_caller(s_user_handler_opd, (uint64_t)cmd, 0, 0, 0, 0, 0, 0, 0);
+     }
++    s_fw_owner = 0; s_fw_stage = 0;
+     GCM_PUMP_LEAVE();
+ }
+ 
+@@ -810,8 +841,36 @@
+  * the callback IS the flip interrupt -- no flip, no callback. */
+ void cellGcmTickFlip(void)
+ {
+-    if (s_flip_status == CELL_GCM_FLIP_STATUS_WAITING)
++    if (s_fw_tick < 0) { const char* e = getenv("GCM_FLIP_DONE_TICK"); s_fw_tick = e ? atoi(e) : 0; }
++    if (s_flip_status == CELL_GCM_FLIP_STATUS_WAITING) {
++        s_fw_tickset++;
++        if (s_fw_tick == 1 || (s_fw_tick == 2 && s_fw_owner && ps3_ms_now() - s_fw_t0 > 50)) {
++            s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
++            s_fw_tickdone++;
++        }
+         GCM_PENDING_SET(2);
++    }
++    if (fw_on()) {
++        static unsigned long long last = 0, t0 = 0;
++        unsigned long long now = ps3_ms_now();
++        if (!t0) t0 = last = now;
++        if (now - last >= 2000) {
++            last = now;
++            unsigned own = s_fw_owner;
++            int pend;
++#ifdef _WIN32
++            pend = (int)s_gcm_pending;
++#else
++            pend = atomic_load(&s_gcm_pending);
++#endif
++            fprintf(stderr, "[flipwatch] t=%llu ms status=%u pending=0x%x pump=%s tid %u stage %u for %llu ms | 2s: pumps %u busy %u done %u tickset %u tickdone %u"
++                            " get %u getdone %u (lr 0x%08X) reset %u (lr 0x%08X) setstatus %u (lr 0x%08X) flipreq %u%c",
++                    now - t0, s_flip_status, pend, own ? "HELD" : "free", own, s_fw_stage, own ? now - s_fw_t0 : 0ull,
++                    s_fw_pumps, s_fw_busy, s_fw_done, s_fw_tickset, s_fw_tickdone, s_fw_get, s_fw_getdone, s_fw_get_lr,
++                    s_fw_reset, s_fw_reset_lr, s_fw_set, s_fw_set_lr, s_fw_req, 10);
++            s_fw_pumps = s_fw_busy = s_fw_done = s_fw_tickset = s_fw_tickdone = s_fw_get = s_fw_getdone = s_fw_reset = s_fw_set = s_fw_req = 0;
++        }
++    }
+ }
+ 
+ /* Drain the game's GCM FIFO into the RSX backend. Called from the present thread
+@@ -3596,6 +3655,7 @@
+ }
+ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
+ {
++    s_fw_req++;
+     hz_guest_flip();   /* v225A */
+     if (bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[bufferId])
+         g_gcm_last_flip_off = s_display_buffers[bufferId].offset;
+@@ -4724,6 +4784,7 @@
+ /* Set flip status directly */
+ void cellGcmSetFlipStatus(u32 status)
+ {
++    if (fw_on()) { unsigned lr; fw_tid(&lr); s_fw_set++; s_fw_set_lr = lr; }
+     s_flip_status = status;
+ }
+ 

@@ -1,0 +1,167 @@
+--- source
++++ source
+@@ -75,6 +75,7 @@
+ #include <string.h>
+ #include <strings.h>
+ #include <pthread.h>
++#include <objc/runtime.h>
+ 
+ /* ------------------------------------------------------------------------- */
+ 
+@@ -2438,6 +2439,107 @@
+ static u64 s_enc_t[ENC_N];
+ static u32 s_enc_n[ENC_N];
+ static u64 eng_now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++
++/* metal-gpu-errors.patch: GPU faults and drawable waits, on stderr.
++ * Metal reports a failed command buffer (a GPU hang, a page fault, a buffer
++ * ignored after earlier faults) only to the system log; a held drawable shows
++ * as a frame clock stuck in -nextDrawable. Log both: the first 16 errors,
++ * then every 64th; each -nextDrawable that waits 200 ms or more. */
++static _Atomic u32 s_gpu_err_count;
++static void eng_report_gpu_error(id<MTLCommandBuffer> c)
++{
++    const u32 n = atomic_fetch_add(&s_gpu_err_count, 1u) + 1u;
++    if (n > 16 && (n % 64) != 0) return;
++    NSError* e = c.error;
++    const double gpu_ms = (c.GPUEndTime - c.GPUStartTime) * 1000.0;
++    fprintf(stderr, "[rsx metal] GPU error #%u: %s code %ld (%s), GPU %.1f ms, label %s\n",
++            n, e ? e.domain.UTF8String : "?", e ? (long)e.code : 0L,
++            e ? e.localizedDescription.UTF8String : "no error object",
++            gpu_ms > 0 ? gpu_ms : 0.0, c.label ? c.label.UTF8String : "-");
++}
++/* A -nextDrawable that never returns prints nothing above, so a watcher
++ * reports it at 1.5, 5, 15 and 60 s with the drawable and command-buffer
++ * counts: drawables the layer handed out, presented or dropped, and freed
++ * (all references gone), and command buffers committed and completed. */
++static _Atomic u64 s_nd_enter_ns;
++static _Atomic u32 s_nd_got, s_nd_shown, s_nd_dropped, s_nd_freed, s_cb_commits, s_cb_done;
++@interface NfsDrawableTag : NSObject
++@end
++@implementation NfsDrawableTag
++- (void)dealloc { atomic_fetch_add(&s_nd_freed, 1u); }
++@end
++static void eng_nd_watch_start(CAMetalLayer* layer)
++{
++    static int started;
++    if (started) return;
++    started = 1;
++    fprintf(stderr, "[rsx metal] layer: drawable %.0fx%.0f, max %lu, timeout %s, framebufferOnly %d, "
++                    "presentsWithTransaction %d\n",
++            layer.drawableSize.width, layer.drawableSize.height, (unsigned long)layer.maximumDrawableCount,
++            layer.allowsNextDrawableTimeout ? "on" : "off", (int)layer.framebufferOnly,
++            (int)layer.presentsWithTransaction);
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++        static const u64 at_ms[] = { 1500, 5000, 15000, 60000 };
++        u64 call = 0;
++        unsigned step = 0;
++        for (;;) {
++            usleep(250000);
++            const u64 t = atomic_load(&s_nd_enter_ns);
++            if (!t) continue;
++            if (t != call) { call = t; step = 0; }
++            if (step >= 4) continue;
++            const u64 ms = (eng_now_ns() - t) / 1000000ull;
++            if (ms < at_ms[step]) continue;
++            ++step;
++            fprintf(stderr, "[rsx metal] nextDrawable blocked %llu ms: drawables got %u, presented %u, "
++                            "dropped %u, freed %u; command buffers committed %u, completed %u; GPU errors %u\n",
++                    (unsigned long long)ms, atomic_load(&s_nd_got), atomic_load(&s_nd_shown),
++                    atomic_load(&s_nd_dropped), atomic_load(&s_nd_freed), atomic_load(&s_cb_commits),
++                    atomic_load(&s_cb_done), atomic_load(&s_gpu_err_count));
++        }
++    });
++}
++/* Called by the GCM stall watchdog (gcm-stall-backtrace.patch), whose thread
++ * keeps running when the system thread pool does not. */
++void rsx_metal_nd_report(void)
++{
++    const u64 t = atomic_load(&s_nd_enter_ns);
++    fprintf(stderr, "[rsx metal] in nextDrawable for %llu ms: drawables got %u, presented %u, dropped %u, "
++                    "freed %u; command buffers committed %u, completed %u; GPU errors %u\n",
++            t ? (unsigned long long)((eng_now_ns() - t) / 1000000ull) : 0ull,
++            atomic_load(&s_nd_got), atomic_load(&s_nd_shown), atomic_load(&s_nd_dropped),
++            atomic_load(&s_nd_freed), atomic_load(&s_cb_commits), atomic_load(&s_cb_done),
++            atomic_load(&s_gpu_err_count));
++}
++static id<CAMetalDrawable> eng_next_drawable(CAMetalLayer* layer)
++{
++    static u32 slow, nils;
++    eng_nd_watch_start(layer);
++    const u64 t0 = eng_now_ns();
++    atomic_store(&s_nd_enter_ns, t0);
++    id<CAMetalDrawable> d = [layer nextDrawable];
++    atomic_store(&s_nd_enter_ns, 0ull);
++    const u64 ms = (eng_now_ns() - t0) / 1000000ull;
++    if (!d) ++nils;
++    else {
++        atomic_fetch_add(&s_nd_got, 1u);
++        [d addPresentedHandler:^(id<MTLDrawable> x) {
++            atomic_fetch_add(x.presentedTime > 0 ? &s_nd_shown : &s_nd_dropped, 1u);
++        }];
++        static char tag_key;
++        objc_setAssociatedObject(d, &tag_key, [NfsDrawableTag new], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    }
++    if (ms >= 200) {
++        ++slow;
++        if (slow <= 20 || (slow % 50) == 0)
++            fprintf(stderr, "[rsx metal] nextDrawable waited %llu ms (%s); %u slow, %u nil so far; "
++                            "drawable %.0fx%.0f, max %lu, GPU errors %u\n",
++                    (unsigned long long)ms, d ? "got one" : "nil", slow, nils,
++                    layer.drawableSize.width, layer.drawableSize.height,
++                    (unsigned long)layer.maximumDrawableCount, atomic_load(&s_gpu_err_count));
++    }
++    return d;
++}
+ 
+ /* PS3RECOMP_METAL_GPU_STATS=1 (Apple port): every 10 s, how long the GPU ran our command buffers
+  * (sum of GPUEndTime - GPUStartTime; buffers that overlap count twice) and how many there were.
+@@ -2481,6 +2583,11 @@
+ }
+ static void eng_gpu_commit(id<MTLCommandBuffer> cb)
+ {
++    atomic_fetch_add(&s_cb_commits, 1u);
++    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
++        atomic_fetch_add(&s_cb_done, 1u);
++        if (c.status == MTLCommandBufferStatusError) eng_report_gpu_error(c);
++    }];
+     if (s_gpu_stats < 0) {
+         const char* e = getenv("PS3RECOMP_METAL_GPU_STATS");
+         s_gpu_stats = (e && *e == '1');
+@@ -5003,7 +5110,7 @@
+                 dst = s_offscreen;
+             } else {
+                 if (s_enc_stats) t0 = eng_now_ns();
+-                drawable = [s_layer nextDrawable];
++                drawable = eng_next_drawable(s_layer);
+                 eng_enc_stat(ENC_E_DRAWABLE, t0);
+                 if (drawable) dst = [drawable texture];
+             }
+@@ -5187,7 +5294,7 @@
+             if (s_headless) {
+                 dst = s_offscreen;
+             } else {
+-                drawable = [s_layer nextDrawable];
++                drawable = eng_next_drawable(s_layer);
+                 if (!drawable) {           /* compositor is busy; skip */
+                     dispatch_semaphore_signal(s_inflight);
+                     return;
+@@ -5426,6 +5533,9 @@
+         } else {
+             s_layer = s_ext_layer;
+             if (s_layer.device != s_dev) s_layer.device = s_dev;
++            /* Default YES, but say so: a missing drawable then costs at most
++             * 1 s and a skipped frame instead of a stuck frame clock. */
++            s_layer.allowsNextDrawableTimeout = YES;
+             rc = 0;
+         }
+ #else
+@@ -5684,7 +5794,7 @@
+         if (s_headless) {
+             target = s_offscreen;
+         } else {
+-            drawable = [s_layer nextDrawable];
++            drawable = eng_next_drawable(s_layer);
+             if (!drawable) {            /* compositor is busy; skip this frame */
+                 dispatch_semaphore_signal(s_inflight);
+                 return;

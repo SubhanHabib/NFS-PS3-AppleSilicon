@@ -151,6 +151,20 @@ static void *runGame(void *raw) {
             // Raise the PPU thread that makes each frame once the six job workers run.
             setenv("NFS_FRAME_QOS", "1", 0);
         }
+        // Most Wanted (2012) and Rivals wait for a frame in a usleep loop; their vblank handlers release the RSX.
+        if (strcmp(game->id, "BLES01660") == 0 || strcmp(game->id, "BLES01894") == 0)
+            setenv("GCM_PUMP_USLEEP", "1", 0);
+        // Shift: some ring CALLs point into a draw list that a later list has overwritten.
+        // Wait briefly at such a CALL, then skip it, and never walk a stale return address
+        // (GCM_CALL_GUARD, tools/patches/gcm-call-guard.patch). Each draw list ends in a JUMP
+        // to itself that an SPU job patches later, so wait for that patch instead of resyncing.
+        // Its SPU "Fragment Patcher" chain grows one job at a time, so it has to resume at its END
+        // instead of re-running every old job (SPURS_JC_RESUME, tools/patches/spurs-jobchain-resume.patch).
+        if (strcmp(game->id, "BLES00682") == 0) {
+            setenv("GCM_CALL_GUARD", "1", 0);
+            setenv("GCM_WAIT_FOR_JUMP_PATCH", "1", 0);
+            setenv("SPURS_JC_RESUME", "1", 0);
+        }
         if (strcmp(game->id, "BLES00449") == 0) {
             setenv("GCM_WAIT_FOR_JUMP_PATCH", "1", 0);
             // Build 15: Undercover queues about 100 RSX fences a frame and nothing reads them
