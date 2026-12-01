@@ -43,6 +43,9 @@ static NSString *const scalerKey = @"NFSUpscaler";
 // (as on PS3) or "60".
 static NSString *const rateKey = @"NFSFrameRate";
 #include "FramePace.h"
+// Touch controls layout (RecompGamepad): the library row sets the default for
+// every game; the in-game row sets this game's own choice.
+static NSString *const touchKey = @"touchLayout";
 // Performance stats in the top-left corner (RGPStatsView): "off" (default) or "on".
 // Saved as the shared package's Bool, so every app using RecompGamepad agrees.
 #define statsKey RGPPerformanceStatsKey
@@ -195,6 +198,8 @@ static void migrateRateSetting(void) {
             detail = [NSString stringWithFormat:@"Best: %@", [values[bestScene(game)] componentsSeparatedByString:@" ("].firstObject];
         [rows addObject:@{@"id":key, @"title":labels[key], @"group":game ? @"Graphics" : @"Settings", @"detail":detail, @"icon":@"slider.horizontal.3"}];
     }
+    [rows addObject:@{@"id":touchKey, @"title":RGPTouchLayoutMenuTitle, @"group":game ? @"Controls" : @"Settings",
+                      @"detail":RGPTouchLayoutDetail(game ? @(game->id) : nil), @"icon":RGPTouchLayoutMenuIcon}];
     return rows;
 }
 // Next value of a setting, saved. Returns the new value.
@@ -217,6 +222,7 @@ static int upscalerMode(NSString *value) {
         Library *owner = host;
         if (!owner || owner.running || owner.fraction || owner.presentedViewController) return;
         if ([key isEqual:@"import"]) { [owner selectOrPlay]; return; }
+        if ([key isEqual:touchKey]) { RGPTouchLayoutMenuSelect(nil); [owner reloadEntries]; [owner refreshLauncher]; return; }
         if ([SETTING_KEYS containsObject:key]) {
             [owner cycleSetting:key];
             [owner reloadEntries]; [owner refreshLauncher]; return;
@@ -389,6 +395,8 @@ static int upscalerMode(NSString *value) {
                                 RGPPlayStationAxis(lx), RGPPlayStationAxis(ly),
                                 RGPPlayStationAxis(rx), RGPPlayStationAxis(ry));
     };
+    // The pad shows this game's saved layout and follows the menus.
+    [self.pad followSavedLayoutForTitle:self.selected ? @(self.selected->id) : nil];
     __weak Library *host = self;
     self.pad.onMenu = ^{ [host showGameMenu]; };
     [self.view addSubview:self.pad];
@@ -461,7 +469,7 @@ static int upscalerMode(NSString *value) {
     void (^action)(NSString *) = ^(NSString *key) {
         Library *owner = host;
         if (!owner) return;
-        if (![SETTING_KEYS containsObject:key]) {
+        if (![SETTING_KEYS containsObject:key] && ![key isEqual:touchKey]) {
             [owner dismissViewControllerAnimated:NO completion:^{ host.menuOpen = NO; [host updatePadVisibility]; }];
             return;
         }
@@ -477,6 +485,11 @@ static int upscalerMode(NSString *value) {
 }
 // Each change is saved and applied to the running game at its next frame.
 - (void)applyNextSetting:(NSString *)key {
+    if ([key isEqual:touchKey]) {
+        RGPTouchLayoutMenuSelect(self.selected ? @(self.selected->id) : nil);
+        [self reloadEntries];
+        return;
+    }
     if ([key isEqual:sceneKey]) {
         [self cycleSetting:key];
         rsx_engine_set_render_scale(sceneValue(self.selected).doubleValue);
