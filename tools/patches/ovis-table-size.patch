@@ -1,0 +1,23 @@
+--- a/cellOvis.c
++++ b/cellOvis.c
+@@ -32,13 +32,15 @@
+     return CELL_OK;
+ }
+ 
++/* NFS port (Shift): the real call is int cellOvisGetOverlayTableSize(const char* elf), and it returns the
++ * table size; r4 is not an argument. cellOvisInit is not a real export, so the stub was never initialised and
++ * returned CELL_OVIS_ERROR_NOT_INITIALIZED. Shift skips an SPU image only when the size is 0 (or 0x80410402);
++ * it allocated 0x80410701 + 0x84 bytes, its heap failed and the game quit at race start.
++ * Return 0 (no overlay table), as RPCS3 does, and write nothing through r4. */
+ s32 cellOvisGetOverlayTableSize(const char* filePath, u32* tableSize)
+ {
+-    (void)filePath;
+-    if (!s_initialized) return (s32)CELL_OVIS_ERROR_NOT_INITIALIZED;
+-    if (!tableSize) return (s32)CELL_OVIS_ERROR_INVALID_ARGUMENT;
+-    vm_write32((u32)(uintptr_t)tableSize, (u32)0);
+-    return CELL_OK;
++    (void)filePath; (void)tableSize;
++    return 0;
+ }
+ 
+ s32 cellOvisCreateOverlay(const void* table, u32 tableSize, CellOvisHandle* handle)

@@ -70,7 +70,7 @@
 +                            ea &= ~3u;
 +                            for (int i = 0; i < n; i++) {
 +                                const uint32_t a = ea + 4u * (uint32_t)i;
-+                                if (!((a >= 0x00010000u && a <= 0x1000FFFCu) || (a >= 0xD0000000u && a <= 0xDFFFFFFCu))) break;
++                                if (a < 0x00010000u || a > 0xDFFFFFFCu) break;   /* the whole guest arena (heap at 0x40000000 too) */
 +                                if (i % 8 == 0) fprintf(stderr, "%s[peek] 0x%08X:", i ? "\n" : "", a);
 +                                fprintf(stderr, " %08X", vm_read32((uint64_t)a));
 +                            }

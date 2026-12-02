@@ -1,0 +1,23 @@
+--- a/ppu_sysprx.cpp	2026-12-02 03:03:36
++++ b/ppu_sysprx.cpp	2026-12-02 03:03:42
+@@ -743,7 +743,10 @@
+             vm_write32(lwmutex + LWM_OWNER, 0);
+             if (lwm_fast()) lwm_word_unlock(sl); else ReleaseSemaphore(s, 1, NULL);
+             long long cap_us = use_obj ? lwc_site_poll_us((uint32_t)ctx->lr, lwc_poll_us()) : 1000;   /* v156 per-site cap */
+-            const bool guest_cap = timeout_us && (long long)timeout_us < cap_us;
++            /* NFS port (Shift): a guest timeout equal to the poll cap is also served in full here.
++             * Shift's 1 ms timed wait (func_003E30E0) passes exactly 1000 us and loops until
++             * ETIMEDOUT, so with '<' it got 0 back every time and the main thread never left. */
++            const bool guest_cap = timeout_us && (long long)timeout_us <= cap_us;
+             if (guest_cap) cap_us = (long long)timeout_us;
+             bool got = CV.wait_for(lk, std::chrono::microseconds(cap_us),
+                                    [&]{ return MAP[lwcond].pending > 0; });
+@@ -754,7 +757,7 @@
+             lk.unlock();
+             if (!use_obj) g_lwc_old_waiters--;
+             if (got) { if (lws) s_lws_sig_wake++; if (site) site->sig++; }
+-            else if (guest_cap) { if (lws) s_lws_tmo_wake++; }
++            else if (guest_cap) { rc_ret = (int)0x8001000Bu; if (lws) s_lws_tmo_wake++; }   /* ETIMEDOUT, as the strict path */
+             else { if (lws) s_lws_poll_wake++; if (site) site->poll++; }
+         } else {
+             if (lws) s_lws_strict++;
