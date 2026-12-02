@@ -1,0 +1,259 @@
+--- a/cellSpurs.c
++++ b/cellSpurs.c
+@@ -5247,6 +5247,7 @@
+     u32 entry_ea;     /* first command word EA */
+     u16 size_desc;
+     u16 max_grab;
++    u16 max_cont;     /* NFS: maxContention, SPUs that may run its jobs at once (spurs-job-batch.patch) */
+     int run_count;
+     volatile long running;   /* 1 while a host thread walks this chain */
+     u32 pc;                  /* NFS SPURS_JC_RESUME: where the last walk stopped (0 = entry) */
+@@ -5348,6 +5349,12 @@
+     return CELL_OK;
+ }
+ 
++static void jc_set_max_cont(u32 jc_ea, u32 n)   /* NFS spurs-job-batch.patch */
++{
++    const int i = jc_slot_of(jc_ea);
++    if (i >= 0) s_jobchains[i].max_cont = (u16)(n > 16 ? 16 : n);
++}
++
+ s32 cellSpursCreateJobChainWithAttribute(u64 spurs_ea, u64 jc_ea, u64 attr_ea)
+ {
+     if (!spurs_ea || !jc_ea || !attr_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+@@ -5374,8 +5381,10 @@
+            (u32)jc_ea, entry, sd_mg >> 16, sd_mg & 0xFFFFu,
+            name_ea ? (const char*)(vm_base + name_ea) : "-");
+ 
+-    return jc_register((u32)jc_ea, entry, (u16)(sd_mg >> 16), (u16)(sd_mg & 0xFFFFu),
+-                       "CreateJobChainWithAttribute");
++    const s32 rc = jc_register((u32)jc_ea, entry, (u16)(sd_mg >> 16), (u16)(sd_mg & 0xFFFFu),
++                               "CreateJobChainWithAttribute");
++    jc_set_max_cont((u32)jc_ea, vm_read32((u32)attr_ea + JCATTR_MAX_CONT));
++    return rc;
+ }
+ 
+ /* cellSpursCreateJobChain -- the no-attribute form, and the one the WWS job
+@@ -5409,8 +5418,10 @@
+         if (entry_ea && (u32)entry_ea < 0x10000000u)
+             jc_dump_commands("CreateJobChain", (u32)entry_ea, 16);
+     }
+-    return jc_register((u32)jc_ea, (u32)entry_ea, (u16)sizeJobDescriptor,
+-                       (u16)maxGrabbedJob, "CreateJobChain");
++    const s32 rc = jc_register((u32)jc_ea, (u32)entry_ea, (u16)sizeJobDescriptor,
++                               (u16)maxGrabbedJob, "CreateJobChain");
++    jc_set_max_cont((u32)jc_ea, maxContention);
++    return rc;
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -5751,9 +5762,139 @@
+         if ((n < 8 && n++ < 8))
+             printf("[cellSpurs] chain 0x%08X work done -> event queue %u (rc=%d)\n",
+                    jc_ea, s_spurs_event_queue[i], rc);
++    }
++}
++
++/* NFS spurs-job-batch.patch: a pool of host threads made once.
++ *
++ * jm2 hands the jobs between two SYNCs to up to maxContention SPUs at once,
++ * each grabbing up to maxGrabbedJob commands. Shift's "Fragment Patcher"
++ * chain (maxContention 5, maxGrab 8) is fed four jobs at a time, about 3,750
++ * times a second in a race, and the frame waits for them; run one after
++ * another they held the race near 50 fps. A run of JOB commands, and the jobs
++ * of a JOBLIST, now go to the caller plus SPURS_JOB_POOL helpers (default 3,
++ * 0 = off). JOBLIST used to make its threads per list. Each job's mailbox is
++ * kept beside it, so the walker still signals one completion per job, in
++ * order, with that job's answer. One run at a time: a second walker that
++ * finds the pool busy runs its jobs itself, as before. */
++#define JB_MAX 16
++typedef struct {
++    u32 jc_ea, size_desc, base, stride, n;
++    int first;                       /* job index of the first, for the log  */
++    u32 ea[JB_MAX];                  /* a run of JOB commands (stride == 0)  */
++    u32 mbox[JB_MAX], intr[JB_MAX], cmd[JB_MAX];
++    int valid[JB_MAX];
++    int slots;                       /* helpers that may still join (jb_lock) */
++    atomic_uint next, done;
++    atomic_int  refs;                /* helpers inside this run              */
++} jb_run;
++
++static int jb_helpers(void)
++{
++    static int n = -1;
++    if (n < 0) {
++        const char* e = getenv("SPURS_JOB_POOL");
++        const int v = (e && *e) ? atoi(e) : 3;
++        n = v < 0 ? 0 : v > 7 ? 7 : v;
++    }
++    return n;
++}
++
++#ifndef _WIN32
++static pthread_mutex_t jb_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t  jb_post = PTHREAD_COND_INITIALIZER;   /* a run was posted    */
++static pthread_cond_t  jb_end  = PTHREAD_COND_INITIALIZER;   /* a run's last job ended */
++static pthread_mutex_t jb_busy = PTHREAD_MUTEX_INITIALIZER;  /* held for one run    */
++static jb_run*  jb_cur;      /* jb_lock */
++static unsigned jb_gen;      /* jb_lock */
++static int      jb_started;  /* jb_busy: helpers made, -1 if none could be */
++
++static void jb_take(jb_run* r)
++{
++    for (;;) {
++        const u32 k = atomic_fetch_add(&r->next, 1u);
++        if (k >= r->n) return;
++        { extern u32 g_spurs_job_ls_handle; g_spurs_job_ls_handle = r->jc_ea; }
++        if (r->stride) {                 /* a JOBLIST: as jl_worker */
++            jc_run_one_job(r->base + k * r->stride, r->first + (int)k, r->size_desc);
++        } else {                         /* a run of JOBs: keep each answer */
++            g_spurs_job_mbox_valid = 0;
++            jc_run_one_job(r->ea[k], r->first + (int)k, r->size_desc);
++            r->valid[k] = g_spurs_job_mbox_valid;
++            r->mbox[k]  = g_spurs_job_mbox;
++            r->intr[k]  = g_spurs_job_mbox_intr;
++            r->cmd[k]   = g_spurs_job_cmd;
++            g_spurs_job_mbox_valid = 0;
++        }
++        if (atomic_fetch_add(&r->done, 1u) + 1u == r->n) {
++            pthread_mutex_lock(&jb_lock);
++            pthread_cond_broadcast(&jb_end);
++            pthread_mutex_unlock(&jb_lock);
++        }
++    }
++}
++
++static void* jb_helper(void* arg)
++{
++    (void)arg;
++    unsigned seen = 0;
++    pthread_mutex_lock(&jb_lock);
++    for (;;) {
++        while (jb_gen == seen) pthread_cond_wait(&jb_post, &jb_lock);
++        seen = jb_gen;
++        jb_run* r = jb_cur;
++        if (!r || r->slots <= 0) continue;
++        r->slots--;
++        atomic_fetch_add(&r->refs, 1);
++        pthread_mutex_unlock(&jb_lock);
++        jb_take(r);
++        atomic_fetch_sub(&r->refs, 1);
++        pthread_mutex_lock(&jb_lock);
+     }
++    return NULL;
+ }
+ 
++/* Run r's jobs on the caller and up to `helpers` pool threads; returns when
++ * all have ended. 0 when the pool is off or busy: the caller runs them. */
++static int jb_go(jb_run* r, int helpers)
++{
++    if (!jb_helpers() || helpers <= 0 || pthread_mutex_trylock(&jb_busy) != 0) return 0;
++    if (!jb_started) {
++        pthread_attr_t a;
++        pthread_attr_init(&a);
++        pthread_attr_setstacksize(&a, 4u << 20);   /* a job's context is ~260 KB */
++        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
++        for (int i = 0; i < jb_helpers(); i++) {
++            pthread_t th;
++            if (pthread_create(&th, &a, jb_helper, NULL) == 0) jb_started++;
++        }
++        pthread_attr_destroy(&a);
++        printf("[cellSpurs] job pool: %d helper thread(s) (SPURS_JOB_POOL)\n", jb_started);
++        if (!jb_started) jb_started = -1;
++    }
++    if (jb_started < 0) { pthread_mutex_unlock(&jb_busy); return 0; }
++    atomic_init(&r->next, 0u);
++    atomic_init(&r->done, 0u);
++    atomic_init(&r->refs, 0);
++    pthread_mutex_lock(&jb_lock);
++    r->slots = helpers;
++    jb_cur = r;
++    jb_gen++;
++    pthread_cond_broadcast(&jb_post);
++    pthread_mutex_unlock(&jb_lock);
++    jb_take(r);
++    pthread_mutex_lock(&jb_lock);
++    while (atomic_load(&r->done) < r->n) pthread_cond_wait(&jb_end, &jb_lock);
++    jb_cur = NULL;                                   /* no helper joins now */
++    pthread_mutex_unlock(&jb_lock);
++    while (atomic_load(&r->refs) > 0) sched_yield(); /* r lives on our stack */
++    pthread_mutex_unlock(&jb_busy);
++    return 1;
++}
++#else
++static int jb_go(jb_run* r, int helpers) { (void)r; (void)helpers; return 0; }
++#endif
++
+ /* NFS: the jobs of one JOBLIST command (spurs-joblist.patch). jm2 hands them
+  * to every SPU of the chain at once and they do not depend on each other, so
+  * SPURS_JOBLIST_THREADS host threads (default 4, 1 = in order on the walker)
+@@ -5795,10 +5936,14 @@
+ #endif
+     struct timespec t0, t1;
+     clock_gettime(CLOCK_MONOTONIC, &t0);
++    jb_run r;
++    memset(&r, 0, sizeof r);
++    r.jc_ea = jc_ea; r.size_desc = stride; r.base = base; r.stride = stride; r.n = n;
++    const int pooled = t > 1 && jb_go(&r, t - 1);   /* spurs-job-batch.patch */
+ #ifndef _WIN32
+     pthread_t th[8];
+     int started = 0;
+-    if (t > 1) {
++    if (t > 1 && !pooled) {
+         pthread_attr_t a;
+         pthread_attr_init(&a);
+         pthread_attr_setstacksize(&a, 4u << 20);   /* jc_thread runs jobs on 1 MB */
+@@ -5807,7 +5952,7 @@
+         pthread_attr_destroy(&a);
+     }
+ #endif
+-    jl_worker(&w);
++    if (!pooled) jl_worker(&w);
+ #ifndef _WIN32
+     for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+ #endif
+@@ -5833,6 +5978,9 @@
+     u32 pc = entry_ea, ret_pc = 0;
+     int jobs = 0;
+     u64 pass_t0 = 0;   /* SPURS_JOB_STATS: when the guard last opened */
++    int max_cont = 1, max_grab = 0;   /* spurs-job-batch.patch */
++    { const int s = jc_slot_of(jc_ea);
++      if (s >= 0) { max_cont = s_jobchains[s].max_cont; max_grab = s_jobchains[s].max_grab; } }
+     const int resume = jc_resume_on();
+     const int slot = resume ? jc_slot_of(jc_ea) : -1;
+     if (slot >= 0 && s_jobchains[slot].pc) pc = s_jobchains[slot].pc;
+@@ -5852,6 +6000,34 @@
+         u32 ext = (u32)(cmd & 127);
+ 
+         if (cmd != 0 && op == 0) {                    /* JOB */
++            /* NFS spurs-job-batch.patch: the JOB commands that follow, up to
++             * maxGrab, may run at once on up to maxContention SPUs. */
++            if (max_cont > 1 && max_grab > 1 && jb_helpers()) {
++                jb_run r;
++                memset(&r, 0, sizeof r);
++                const u32 lim = (u32)max_grab < JB_MAX ? (u32)max_grab : JB_MAX;
++                r.ea[0] = (u32)(cmd & ~7ull);
++                u32 m = 1;
++                for (; m < lim; m++) {
++                    const u64 c2 = vm_read64(pc + 8u * m);
++                    if (!c2 || (c2 & 7)) break;
++                    r.ea[m] = (u32)(c2 & ~7ull);
++                }
++                r.jc_ea = jc_ea; r.size_desc = size_desc; r.n = m; r.first = jobs;
++                if (m > 1 && jb_go(&r, (int)(m < (u32)max_cont ? m : (u32)max_cont) - 1)) {
++                    for (u32 k = 0; k < m; k++) {   /* in order, each with its answer */
++                        g_spurs_job_mbox_valid = r.valid[k];
++                        g_spurs_job_mbox       = r.mbox[k];
++                        g_spurs_job_mbox_intr  = r.intr[k];
++                        g_spurs_job_cmd        = r.cmd[k];
++                        jc_signal_done(jc_ea);
++                    }
++                    jobs += (int)m;
++                    idle = 0;
++                    pc += 8u * m;
++                    continue;
++                }
++            }
+             { extern u32 g_spurs_job_ls_handle; g_spurs_job_ls_handle = jc_ea; }
+             jc_run_one_job((u32)(cmd & ~7ull), jobs++, size_desc);
+             idle = 0;                    /* real work: the chain is healthy */
