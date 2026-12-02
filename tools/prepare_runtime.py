@@ -229,12 +229,47 @@ static void vnew_note(ppu_context* ctx, uint32_t target)
             dest.write_bytes(patched)
     # CellPadCapabilityInfo has 32 words. CellPadData's 64-word limit
     # describes another structure and would overwrite the caller's frame.
-    for name, old, new in [
-        ("cellPad.h", "u32 info[CELL_PAD_MAX_CODES];", "u32 info[32];"),
-        ("cellPad.c", "i < CELL_PAD_MAX_CODES; i++)\n        vm_write32(info_ea",
-         "i < sizeof(info->info) / sizeof(info->info[0]); i++)\n        vm_write32(info_ea"),
-    ]:
-        text = replace_one((sdk / "libs/input" / name).read_text(), old, new)
+    # The SDK's MEMCMD memory tool is Windows only. On Apple builds, MEMCMD=<path> gets a small
+    # reader instead: the file holds one command, "rd <hexEA> [words]" (default 16, max 256),
+    # and the big-endian words are printed as "[memcmd] 0xEA: w0 w1 ..." to the console and to
+    # <path>.out. It runs in cellPadGetData(port 0) at most every 100 ms, like the Windows tool.
+    apple_memcmd = r'''#else
+static void pad_memcmd_poll(void)
+{
+    static int on = -1; static char path[512]; static unsigned long long next = 0; static FILE* out = NULL;
+    if (on < 0) { const char* e = getenv("MEMCMD"); on = (e && *e) ? 1 : 0;
+                  if (on) { snprintf(path, sizeof path, "%s", e); char op[520]; snprintf(op, sizeof op, "%s.out", e);
+                            out = fopen(op, "ab"); printf("[memcmd] nfs memory reader on (%s)\n", path); fflush(stdout); } }
+    if (!on) return;
+    const unsigned long long now = GetTickCount64();
+    if (now < next) return;
+    next = now + 100;
+    FILE* f = fopen(path, "rb");
+    if (!f) return;
+    char buf[256]; char* got = fgets(buf, sizeof buf, f);
+    fclose(f);
+    if (!got || !buf[0] || buf[0] == '\n' || buf[0] == '\r') return;
+    { FILE* w = fopen(path, "wb"); if (w) fclose(w); }
+    char cmd[16] = ""; unsigned ea = 0; int n = 16;
+    if (sscanf(buf, "%15s %x %d", cmd, &ea, &n) < 2 || strcmp(cmd, "rd")) {
+        printf("[memcmd] unknown command (use: rd <hexEA> [words])\n"); fflush(stdout); return; }
+    if (n < 1) n = 1;
+    if (n > 256) n = 256;
+    ea &= ~3u;
+    for (int i = 0; i < n; i += 8) {
+        char line[160]; int k = snprintf(line, sizeof line, "[memcmd] 0x%08X:", ea + 4u * (unsigned)i);
+        for (int j = i; j < n && j < i + 8; j++) k += snprintf(line + k, sizeof line - (size_t)k, " %08X", vm_read32(ea + 4u * (unsigned)j));
+        puts(line); if (out) { fputs(line, out); fputc('\n', out); }
+    }
+    fflush(stdout); if (out) fflush(out);
+}
+'''
+    cellpad_h = replace_one((sdk / "libs/input/cellPad.h").read_text(), "u32 info[CELL_PAD_MAX_CODES];", "u32 info[32];")
+    cellpad_c = replace_one((sdk / "libs/input/cellPad.c").read_text(),
+                            "i < CELL_PAD_MAX_CODES; i++)\n        vm_write32(info_ea",
+                            "i < sizeof(info->info) / sizeof(info->info[0]); i++)\n        vm_write32(info_ea")
+    cellpad_c = replace_one(cellpad_c, "#else\nstatic void pad_memcmd_poll(void) {}\n", apple_memcmd)
+    for name, text in [("cellPad.h", cellpad_h), ("cellPad.c", cellpad_c)]:
         dest = out / name
         if not dest.exists() or dest.read_text() != text:
             dest.write_text(text)
