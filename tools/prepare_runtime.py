@@ -213,8 +213,9 @@ static void vnew_note(ppu_context* ctx, uint32_t target)
          "lwcond-guest-timeout.patch"),
         ("cellVdec.c", "libs/codec/cellVdec.c", "vdec-native-mpeg.patch"),
         ("cellSpurs.c", "libs/spurs/cellSpurs.c", "spurs-task-claim.patch", "spurs-jobchain-resume.patch",
-         "spurs-chain-done-task-queues.patch", "spurs-guard-kick.patch"),
-        ("spu_workload.c", "runtime/spu/spu_workload.c", "spu-task-claim.patch"),
+         "spurs-chain-done-task-queues.patch", "spurs-guard-kick.patch", "spurs-joblist.patch"),
+        ("spu_workload.c", "runtime/spu/spu_workload.c", "spu-task-claim.patch", "spu-job-fingerprint-cache.patch"),
+        ("spurs_job.c", "runtime/spu/spurs_job.c", "spurs-job-staging.patch"),
         ("cellMsgDialog.c", "libs/system/cellMsgDialog.c", "msgdialog-drawing-events.patch", "msgdialog-drawing-pace.patch"),
         ("ppu_hle.cpp", "runtime/ppu/ppu_hle.cpp", "hle-trace-filter.patch", "hle-bt-nid.patch"),
         # Unchanged; built from here so it finds the spu_context.h below (Build 18).

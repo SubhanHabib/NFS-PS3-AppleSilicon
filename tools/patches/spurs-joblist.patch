@@ -1,0 +1,204 @@
+--- a/cellSpurs.c
++++ b/cellSpurs.c
+@@ -5438,6 +5438,56 @@
+     JH_SIZE          = 0x30,
+ };
+ 
++/* NFS: SPURS_JOB_STATS=1 prints, every 10 s, the host time spent per job
++ * binary, per job list and per chain pass (guard open to the next guard), to
++ * find what a chain costs the frame (spurs-joblist.patch). */
++static int js_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("SPURS_JOB_STATS"); on = e && *e && *e != '0'; }
++    return on;
++}
++static u64 js_now_us(void)
++{
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return (u64)t.tv_sec * 1000000ull + (u64)t.tv_nsec / 1000u;
++}
++#define JS_MAX 48
++static struct { u32 key, kind; u64 n, us, worst; } s_js[JS_MAX];
++static u64 s_js_t0;
++#ifndef _WIN32
++static pthread_mutex_t s_js_lock = PTHREAD_MUTEX_INITIALIZER;
++#endif
++static void js_add(u32 kind, u32 key, u64 us)
++{
++#ifndef _WIN32
++    static const char* const what[] = { "job binary", "chain pass", "job list" };
++    pthread_mutex_lock(&s_js_lock);
++    const u64 now = js_now_us();
++    if (!s_js_t0) s_js_t0 = now;
++    int i = 0;
++    while (i < JS_MAX && s_js[i].n && !(s_js[i].key == key && s_js[i].kind == kind)) i++;
++    if (i < JS_MAX) {
++        s_js[i].key = key; s_js[i].kind = kind; s_js[i].n++; s_js[i].us += us;
++        if (us > s_js[i].worst) s_js[i].worst = us;
++    }
++    if (now - s_js_t0 >= 10000000ull) {
++        const double secs = (double)(now - s_js_t0) / 1e6;
++        for (int k = 0; k < JS_MAX && s_js[k].n; k++)
++            printf("[cellSpurs] job stats %.0f s: %s 0x%08X n=%llu (%.0f/s) %.1f ms/s, avg %llu us, worst %llu us\n",
++                   secs, what[s_js[k].kind % 3], s_js[k].key, (unsigned long long)s_js[k].n,
++                   (double)s_js[k].n / secs, (double)s_js[k].us / 1000.0 / secs,
++                   (unsigned long long)(s_js[k].us / s_js[k].n), (unsigned long long)s_js[k].worst);
++        memset(s_js, 0, sizeof s_js);
++        s_js_t0 = now;
++    }
++    pthread_mutex_unlock(&s_js_lock);
++#else
++    (void)kind; (void)key; (void)us;
++#endif
++}
++
+ static void jc_run_one_job(u32 job_ea, int idx, u32 size_desc)
+ {
+     u64 ea_bin_raw = vm_read64(job_ea + JH_EA_BINARY);
+@@ -5471,7 +5521,9 @@
+      * DMA traffic at all. spu_workload_dispatch_job reproduces jm2's staging.
+      * Synchronous by design: a job runs to completion, and the chain's own
+      * NEXT/CALL/RET commands are what order them. */
++    const u64 js_t0 = js_on() ? js_now_us() : 0;
+     spu_workload_dispatch_job(vm_base + ea_bin, size_bin, job_ea, size_desc);
++    if (js_t0) js_add(0, ea_bin, js_now_us() - js_t0);
+ }
+ 
+ /* Walk one chain's command stream. Bounded: a malformed or self-looping stream
+@@ -5699,13 +5751,88 @@
+         if ((n < 8 && n++ < 8))
+             printf("[cellSpurs] chain 0x%08X work done -> event queue %u (rc=%d)\n",
+                    jc_ea, s_spurs_event_queue[i], rc);
++    }
++}
++
++/* NFS: the jobs of one JOBLIST command (spurs-joblist.patch). jm2 hands them
++ * to every SPU of the chain at once and they do not depend on each other, so
++ * SPURS_JOBLIST_THREADS host threads (default 4, 1 = in order on the walker)
++ * take them from a shared counter. Shift's PhysX lists hold 11 jobs, and run
++ * one at a time they cost the race most of its frame rate. */
++static int jl_threads(void)
++{
++    static int n = 0;
++    if (!n) {
++        const char* e = getenv("SPURS_JOBLIST_THREADS");
++        int v = (e && *e) ? atoi(e) : 4;
++        n = v < 1 ? 1 : v > 8 ? 8 : v;
+     }
++    return n;
+ }
+ 
++typedef struct { u32 jc_ea, base, stride, n; atomic_uint next; } jl_work;
++
++static void* jl_worker(void* p)
++{
++    jl_work* w = (jl_work*)p;
++    for (;;) {
++        const u32 k = atomic_fetch_add(&w->next, 1u);
++        if (k >= w->n) break;
++        { extern u32 g_spurs_job_ls_handle; g_spurs_job_ls_handle = w->jc_ea; }
++        jc_run_one_job(w->base + k * w->stride, (int)k, w->stride);
++    }
++    return NULL;
++}
++
++static void jl_run(u32 jc_ea, u32 base, u32 stride, u32 n)
++{
++    jl_work w = { jc_ea, base, stride, n };
++    atomic_init(&w.next, 0u);
++    int t = jl_threads();
++    if ((u32)t > n) t = (int)n;
++#ifdef _WIN32
++    t = 1;
++#endif
++    struct timespec t0, t1;
++    clock_gettime(CLOCK_MONOTONIC, &t0);
++#ifndef _WIN32
++    pthread_t th[8];
++    int started = 0;
++    if (t > 1) {
++        pthread_attr_t a;
++        pthread_attr_init(&a);
++        pthread_attr_setstacksize(&a, 4u << 20);   /* jc_thread runs jobs on 1 MB */
++        for (int i = 1; i < t; i++)
++            if (pthread_create(&th[started], &a, jl_worker, &w) == 0) started++;
++        pthread_attr_destroy(&a);
++    }
++#endif
++    jl_worker(&w);
++#ifndef _WIN32
++    for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
++#endif
++    clock_gettime(CLOCK_MONOTONIC, &t1);
++    {   /* SPURS_JOBLIST_STATS=0 silences; otherwise one line per 256 lists */
++        static unsigned long lists = 0; static unsigned long long sum = 0, worst = 0;
++        const unsigned long long us = (unsigned long long)(t1.tv_sec - t0.tv_sec) * 1000000ull +
++                                      (unsigned long long)((t1.tv_nsec - t0.tv_nsec) / 1000);
++        sum += us; if (us > worst) worst = us;
++        if (js_on()) js_add(2, jc_ea, us);
++        if ((++lists & 255) == 0) {
++            const char* e = getenv("SPURS_JOBLIST_STATS");
++            if (!e || *e != '0')
++                printf("[cellSpurs] JOBLIST %lu lists: avg %llu us, worst %llu us (%u jobs, %d threads)\n",
++                       lists, sum / 256, worst, n, t);
++            sum = 0; worst = 0;
++        }
++    }
++}
++
+ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc)
+ {
+     u32 pc = entry_ea, ret_pc = 0;
+     int jobs = 0;
++    u64 pass_t0 = 0;   /* SPURS_JOB_STATS: when the guard last opened */
+     const int resume = jc_resume_on();
+     const int slot = resume ? jc_slot_of(jc_ea) : -1;
+     if (slot >= 0 && s_jobchains[slot].pc) pc = s_jobchains[slot].pc;
+@@ -5742,6 +5869,30 @@
+                                           jc_ea, op == 1 ? "RESET_PC" : "NEXT", pc, (u32)(cmd & ~7ull), jobs); } }
+             pc = (u32)(cmd & ~7ull); continue; }
+         if (op == 4) { ret_pc = pc + 8; pc = (u32)(cmd & ~7ull); continue; }  /* CALL */
++        if (op == 6) {                                        /* JOBLIST */
++            /* NFS: CELL_SPURS_JOB_COMMAND_JOBLIST(ea) names a CellSpursJobList
++             * { u32 numJobs; u32 sizeOfJob; u64 eaJobList; }: numJobs job
++             * descriptors, sizeOfJob bytes apart, that jm2 hands to any SPU in
++             * any order; the SYNC after the command waits for all of them.
++             * The walker stepped over it, so Shift's three rigid-body chains
++             * and its "-" chain never ran the jobs in their lists. */
++            u32 jl     = (u32)(cmd & ~7ull);
++            u32 n      = vm_read32(jl), stride = vm_read32(jl + 4);
++            u32 base   = (u32)vm_read64(jl + 8);
++            const int ok = n && n <= 4096 && stride >= 64 && stride <= 1024 &&
++                           !(stride & 15) && base && !(base & 15);
++            { static int _n = 0;
++              if (_n < 16) { _n++;
++                  printf("[cellSpurs] chain 0x%08X: JOBLIST at 0x%08X -> %u job(s) of %u B at 0x%08X%s\n",
++                         jc_ea, jl, n, stride, base, ok ? "" : " -- implausible, skipped"); } }
++            if (ok) {
++                jl_run(jc_ea, base, stride, n);
++                jobs += (int)n;
++                idle = 0;
++                jc_signal_done(jc_ea);   /* one command, one completion */
++            }
++            pc += 8; continue;
++        }
+         if (op == 7) {
+             if (ext == (7 | (15 << 3))) {                     /* END */
+                 JC_STOP_AT(pc);
+@@ -5763,11 +5914,13 @@
+         }
+         if (op == 7 && ext == (7 | (1 << 3))) {           /* GUARD */
+             u32 g_ea = (u32)(cmd & ~127ull);
++            if (pass_t0) { js_add(1, jc_ea, js_now_us() - pass_t0); pass_t0 = 0; }
+             if (!jg_wait(g_ea)) { JC_STOP_AT(pc); return; }   /* still closed */
++            if (js_on()) pass_t0 = js_now_us();
+             pc += 8; continue;
+         }
+         /* NOP(0) / SYNC+LWSYNC(2, one virtual SPU: nothing to wait for) /
+-         * FLUSH(5) / JOBLIST(6, nested arrays TODO) / SET_LABEL */
++         * FLUSH(5) / SET_LABEL (JOBLIST is handled above) */
+         pc += 8;
+     }
+     JC_STOP_AT(pc);
