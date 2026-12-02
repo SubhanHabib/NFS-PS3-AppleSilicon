@@ -95,6 +95,40 @@ class RegistrationTests(unittest.TestCase):
             self.compile(tmp, path)
 
 
+class PatchTests(unittest.TestCase):
+    def test_patches_only_the_job_it_names(self):
+        import lift_job_binaries as tool
+        code = words(*ILA, 0x4118001C, BI_LR)
+        other = words(*ILA, 0x4118001D, BI_LR)
+        saved = dict(tool.CODE_PATCHES)
+        try:
+            tool.CODE_PATCHES[fingerprint(code)] = [(0x10, 0x4118001C, 0x4120001C)]
+            self.assertEqual(tool.patched(code), words(*ILA, 0x4120001C, BI_LR))
+            self.assertEqual(tool.patched(other), other)
+            tool.CODE_PATCHES[fingerprint(other)] = [(0x10, 0x4118001C, 0x4120001C)]
+            with self.assertRaises(ValueError):
+                tool.patched(other)
+        finally:
+            tool.CODE_PATCHES.clear()
+            tool.CODE_PATCHES.update(saved)
+
+    def test_shift_animation_check_asks_for_the_runtime_window(self):
+        import lift_job_binaries as tool
+        ((offset, old, new),) = tool.CODE_PATCHES[0xAA52BCB1A905D128]
+        # ilhu: opcode 0x082, imm16 at bit 7, rt in the low 7 bits.
+        self.assertEqual((old & 0x7F, (old >> 7) & 0xFFFF), (28, 0x3000))
+        self.assertEqual((new & 0x7F, (new >> 7) & 0xFFFF), (28, 0x4000))
+        self.assertEqual(old & 0xFF800000, 0x41000000)
+        self.assertEqual(new & 0xFF800000, 0x41000000)
+        self.assertEqual(offset, 0xB030)
+        # The window the patched check asks for: every allocation starts with 0x4.
+        sdk = os.environ.get("PS3RECOMP_DIR")
+        if sdk:
+            source = (Path(sdk) / "runtime/syscalls/sys_memory.c").read_text()
+            self.assertIn("#define SYS_MEM_ALLOC_BASE  0x40000000u", source)
+            self.assertIn("#define SYS_MEM_ALLOC_END   0x50000000u", source)
+
+
 @unittest.skipUnless(os.environ.get("PS3RECOMP_DIR"), "set PS3RECOMP_DIR to lift")
 class LiftTests(unittest.TestCase):
     def test_lifts_each_job_from_local_store_zero(self):

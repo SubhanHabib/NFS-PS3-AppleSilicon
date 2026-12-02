@@ -97,6 +97,33 @@ def fingerprint(data):
     return h
 
 
+# Words changed in a job's lifted code, keyed by the fingerprint of its
+# original bytes. The runtime still matches pushes by that fingerprint: guest
+# memory keeps the original binary, only the native code changes.
+#
+# Shift's animation job (jq2) asserts that its output address lies in
+# 0x30000000-0x3FFFFFFF, where lv2 on the console puts the game's memory. The
+# runtime puts sys_memory allocations at 0x40000000-0x4FFFFFFF (SDK
+# sys_memory.c), so every push failed the check ("Animation dest addr corrupt
+# 44ab2ed0"), halted at its stopd, and the pushing threads, then the main
+# thread, waited for ever: the race stayed black. The check now asks for the
+# runtime's window. No other Shift job or SPU image makes this check.
+CODE_PATCHES = {
+    0xAA52BCB1A905D128: [(0xB030, 0x4118001C, 0x4120001C)],   # ilhu $r28, 0x3000 -> 0x4000
+}
+
+
+def patched(code):
+    """The code to lift: code with its CODE_PATCHES applied."""
+    changes = CODE_PATCHES.get(fingerprint(code), [])
+    out = bytearray(code)
+    for offset, old, new in changes:
+        if struct.unpack_from(">I", out, offset)[0] != old:
+            raise ValueError(f"Job patch at 0x{offset:X} expected 0x{old:08X}.")
+        struct.pack_into(">I", out, offset, new)
+    return bytes(out)
+
+
 def function_starts(code):
     from find_spu_functions import detect_functions
     from spu_disasm import disassemble_spu
@@ -154,7 +181,7 @@ def lift_job_binaries(work, sdk, slug):
         dest.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=work) as tmp:
             raw = Path(tmp) / "code.bin"
-            raw.write_bytes(code)
+            raw.write_bytes(patched(code))
             funcs = Path(tmp) / "ranges.json"
             funcs.write_text(json.dumps([dict(start=a, end=b) for a, b in zip(starts, starts[1:] + [size])]))
             subprocess.run([sys.executable, sdk / "tools/spu_lifter.py", raw, "--functions", funcs, "--base", "0",

@@ -26,7 +26,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/prepare_run
     tools/patches/audio-receiver-wait.patch tools/patches/spu-thread-qos.patch tools/patches/ppu-thread-qos.patch
     tools/patches/spu-dma-stack-guard.patch tools/patches/ppu-stack-guard.patch tools/patches/gcm-io-remap.patch tools/patches/gcm-local-before-init.patch tools/patches/gcm-flip-watch.patch
     tools/patches/gcm-stall-backtrace.patch tools/patches/metal-gpu-errors.patch tools/patches/gcm-call-guard.patch tools/patches/gcm-inline-width.patch
-    tools/patches/spurs-jobchain-resume.patch tools/patches/spu-thread-image-match.patch
+    tools/patches/spurs-jobchain-resume.patch tools/patches/spu-thread-image-match.patch tools/patches/spurs-chain-done-task-queues.patch
     tools/patches/msgdialog-drawing-events.patch tools/patches/hle-trace-filter.patch
     tools/patches/ovis-table-size.patch)
 foreach(rel IN ITEMS templates/project/main.cpp libs/audio/cellAudio.c runtime/syscalls/sys_event.c libs/network/cellNetCtl.c libs/system/cellGame.c libs/input/cellPad.c libs/system/cellSaveData.c libs/video/cellGcmSys.c libs/video/rsx_dispatch.c
@@ -178,6 +178,10 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/generate_ca
 target_sources(MyGameRecomp PRIVATE "${catalog}")
 target_compile_options(MyGameRecomp PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 target_sources(MyGameRecomp PRIVATE apple/HostHooks.cpp apple/GameHost.mm apple/CpuLog.c apple/PpuSpin.c apple/LaterTitles.c apple/Taskset2.c apple/Fiber.c apple/JobQueue.c apple/SpursQueue.c apple/GuestSjlj.cpp)
+# Build 74: SPU printf for SPURS jobs (apple/SpuPrintf.c), built like the lifted SPU code.
+target_sources(MyGameRecomp PRIVATE apple/SpuPrintf.c)
+set_source_files_properties(apple/SpuPrintf.c TARGET_DIRECTORY MyGameRecomp PROPERTIES
+    INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu" COMPILE_OPTIONS "-include;${port_runtime}/spu_context.h")
 set_source_files_properties(apple/GameHost.mm TARGET_DIRECTORY MyGameRecomp PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/system")
 target_include_directories(MyGameRecomp PRIVATE "${PRIVATE_BUILD}/port-import" "${CMAKE_CURRENT_SOURCE_DIR}/apple")

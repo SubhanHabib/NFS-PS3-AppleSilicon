@@ -1,6 +1,13 @@
 /* SPURS Taskset2, which only Rivals uses (Most Wanted 2012 imports just
- * cellSpursTaskExitCodeInitialize). The runtime has the original taskset
- * calls, so these map onto them. A CellSpursTaskset2 is the original
+ * cellSpursTaskExitCodeInitialize), and tasksets made from an attribute. The
+ * runtime has the original taskset calls, so these map onto them.
+ *
+ * The runtime's attribute calls dropped the taskset argument, so a taskset
+ * made with cellSpursCreateTasksetWithAttribute gave its tasks 0 in r4. Shift
+ * packs the event port of its SPU memory manager there (port 16). Its task
+ * threw every request for memory to port 0, nothing received them, and the
+ * race never started. These calls keep the console attribute layout instead.
+ * A CellSpursTaskset2 is the original
  * CellSpursTaskset layout (0x1900 bytes) followed by per-task exit codes,
  * 0x2900 bytes in all, so the original builder fills its first part.
  *
@@ -23,13 +30,19 @@ extern int32_t cellSpursCreateTask(void *taskset, void *taskId, void *elf, void 
 
 #define ERR(code) ((uint64_t)(int64_t)(int32_t)(code))
 /* Console values. The runtime's own CELL_SPURS_TASK_ERROR_* use another base. */
+#define TASK_ERROR_INVAL 0x80410902u
 #define TASK_ERROR_SRCH 0x80410905u
 #define TASK_ERROR_BUSY 0x8041090Au
 #define TASK_ERROR_ALIGN 0x80410910u
 #define TASK_ERROR_NULL_POINTER 0x80410911u
 
 enum {
+    TASKSET_FULL_SIZE = 0x1900,
     TASKSET2_SIZE = 0x2900,
+    ATTR_SIZE = 0x200,     /* CellSpursTasksetAttribute */
+    ATTR_SDK_VERSION = 0x04,
+    ATTR_TASKSET_SIZE = 0x20,
+    ATTR_CLEAR_LS = 0x24,
     ATTR2_SIZE = 0x80,     /* CellSpursTasksetAttribute2 */
     ATTR2_ARGS = 0x08,     /* be u64 */
     ATTR2_PRIORITY = 0x10, /* u8[8] */
@@ -45,6 +58,8 @@ static uint32_t read32(uint32_t ea)
     const uint8_t *p = vm_base + ea;
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
+
+static uint64_t read64(uint32_t ea) { return (uint64_t)read32(ea) << 32 | read32(ea + 4); }
 
 static void write32(uint32_t ea, uint32_t value)
 {
@@ -75,13 +90,50 @@ static uint64_t create_taskset2(uint64_t spurs, uint64_t taskset, uint64_t attr)
     uint32_t ts = (uint32_t)taskset, at = (uint32_t)attr;
     if (!spurs || !ts) return ERR(TASK_ERROR_NULL_POINTER);
     if (ts & 0x7F) return ERR(TASK_ERROR_ALIGN);
-    uint64_t args = at ? (uint64_t)read32(at + ATTR2_ARGS) << 32 | read32(at + ATTR2_ARGS + 4) : 0;
+    uint64_t args = at ? read64(at + ATTR2_ARGS) : 0;
     uint8_t clear_ls = at ? (uint8_t)(read32(at + ATTR2_CLEAR_LS) != 0) : 0;
     memset(vm_base + ts, 0, TASKSET2_SIZE);
     int32_t rc = cellSpursCreateTaskset((void *)(uintptr_t)spurs, (void *)(uintptr_t)ts, args, NULL, 0);
     if (rc) return ERR(rc);
     write32(ts + TASKSET_SIZE_FIELD, TASKSET2_SIZE);
     vm_base[ts + TASKSET_CLEAR_LS] = clear_ls;
+    return 0;
+}
+
+/* _cellSpursTasksetAttributeInitialize(attr, revision, sdkVersion, args, priority, maxContention) */
+static uint64_t attribute_initialize(uint64_t attr, uint64_t revision, uint64_t sdk_version, uint64_t args,
+                                     uint64_t priority, uint64_t max_contention)
+{
+    static int logs = 4;
+    uint32_t ea = (uint32_t)attr, prio = (uint32_t)priority;
+    if (!ea || !prio) return ERR(TASK_ERROR_NULL_POINTER);
+    if (ea & 7) return ERR(TASK_ERROR_ALIGN);
+    for (int i = 0; i < 8; ++i)
+        if (vm_base[prio + i] > 15) return ERR(TASK_ERROR_INVAL);
+    memset(vm_base + ea, 0, ATTR_SIZE);
+    write32(ea, (uint32_t)revision);
+    write32(ea + ATTR_SDK_VERSION, (uint32_t)sdk_version);
+    write32(ea + ATTR2_ARGS, (uint32_t)(args >> 32));
+    write32(ea + ATTR2_ARGS + 4, (uint32_t)args);
+    memcpy(vm_base + ea + ATTR2_PRIORITY, vm_base + prio, 8);
+    write32(ea + ATTR2_MAX_CONTENTION, (uint32_t)max_contention);
+    write32(ea + ATTR_TASKSET_SIZE, TASKSET_FULL_SIZE);
+    if (logs > 0 && logs--)
+        printf("[Taskset] attribute 0x%08X args=0x%016llX\n", ea, (unsigned long long)args);
+    return 0;
+}
+
+static uint64_t create_taskset_with_attribute(uint64_t spurs, uint64_t taskset, uint64_t attr)
+{
+    uint32_t ts = (uint32_t)taskset, at = (uint32_t)attr;
+    if (!spurs || !ts || !at) return ERR(TASK_ERROR_NULL_POINTER);
+    if ((ts & 0x7F) || (at & 7)) return ERR(TASK_ERROR_ALIGN);
+    uint32_t size = read32(at + ATTR_TASKSET_SIZE);
+    int32_t rc = cellSpursCreateTaskset((void *)(uintptr_t)spurs, (void *)(uintptr_t)ts, read64(at + ATTR2_ARGS),
+                                        NULL, read32(at + ATTR2_MAX_CONTENTION));
+    if (rc) return ERR(rc);
+    if (size == TASKSET2_SIZE) write32(ts + TASKSET_SIZE_FIELD, TASKSET2_SIZE);
+    vm_base[ts + TASKSET_CLEAR_LS] = (uint8_t)(read32(at + ATTR_CLEAR_LS) != 0);
     return 0;
 }
 
@@ -148,6 +200,8 @@ static const struct { uint32_t nid; const char *name; void *fn; } taskset2[] = {
     {0xA7A94892u, "cellSpursJoinTask2", join_task2},
     {0x838FA4F0u, "cellSpursTryJoinTask2", try_join_task2},
     {0x34552FA6u, "cellSpursTaskExitCodeInitialize", ok},
+    {0x16394A4Eu, "_cellSpursTasksetAttributeInitialize", attribute_initialize},
+    {0xC10931CBu, "cellSpursCreateTasksetWithAttribute", create_taskset_with_attribute},
 };
 
 __attribute__((constructor)) static void nfs_register_taskset2(void)

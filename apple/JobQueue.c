@@ -19,6 +19,8 @@ extern void ps3_hle_register(uint32_t nid, const char *name, void *handler);
 extern uint8_t *vm_base;
 extern int spu_workload_dispatch_job(const uint8_t *image, uint32_t image_size,
                                      uint32_t job_ea, uint32_t job_desc_size);
+/* apple/SpuPrintf.c: a job that prints (an assert) would otherwise wait forever. */
+extern void nfs_spu_printf_install(void);
 
 #define ERR(code) ((uint64_t)(int64_t)(int32_t)(code))
 #define JOB_ERROR_NULL_POINTER 0x80410A11u
@@ -52,6 +54,7 @@ static uint64_t create(uint64_t revision, uint64_t sdk, uint64_t spurs, uint64_t
     (void)revision; (void)sdk;
     if (!(uint32_t)spurs || !(uint32_t)jq) return ERR(JOB_ERROR_NULL_POINTER);
     fprintf(stderr, "[JobQueue] queue 0x%08X: jobs run when pushed\n", (uint32_t)jq);
+    nfs_spu_printf_install();
     return 0;
 }
 

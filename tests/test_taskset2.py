@@ -22,13 +22,13 @@ HARNESS = r'''
 typedef uint64_t (*fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 static uint8_t memory[0x10000];
 uint8_t *vm_base = memory;
-static fn table[8]; static const char *names[8]; static int count;
-static uint64_t seen_args; static uint32_t seen_argument, shutdowns, joins;
+static fn table[16]; static const char *names[16]; static int count;
+static uint64_t seen_args; static uint32_t seen_argument, seen_contention, shutdowns, joins;
 void ps3_hle_register(uint32_t nid, const char *name, void *handler) {
     printf("%08X %s\n", nid, name); names[count] = name; table[count++] = (fn)handler;
 }
 int32_t cellSpursCreateTaskset(void *spurs, void *taskset, uint64_t args, const uint8_t *p, uint32_t c) {
-    (void)p; (void)c; seen_args = args;
+    (void)p; seen_args = args; seen_contention = c;
     memory[(uintptr_t)taskset + 0x1890] = 0x19;
     return (uintptr_t)spurs == 0x100 ? 0 : 0x80410701;
 }
@@ -63,6 +63,20 @@ int main(void) {
     CHECK(call("cellSpursJoinTask2")(0x1000, 5, 0x410, 0,0,0,0,0) == 0);
     CHECK(call("cellSpursDestroyTaskset2")(0x1000, 0,0,0,0,0,0,0) == 0 && shutdowns == 1 && joins == 1);
     CHECK(call("cellSpursTaskExitCodeInitialize")(0x600, 0,0,0,0,0,0,0) == 0);
+
+    /* A taskset made from an attribute keeps its argument (Shift's port 16). */
+    fn init = call("_cellSpursTasksetAttributeInitialize"), create = call("cellSpursCreateTasksetWithAttribute");
+    memset(memory + 0x980, 2, 8);
+    memset(memory + 0x700, 0xEE, 0x200);
+    CHECK(init(0x700, 1, 0x330000, 0x0000001001944800ull, 0x980, 4, 0,0) == 0);
+    CHECK(be32(0x700) == 1 && be32(0x704) == 0x330000 && be32(0x708) == 0x10 && be32(0x70C) == 0x01944800);
+    CHECK(memory[0x710] == 2 && memory[0x717] == 2 && be32(0x718) == 4 && be32(0x720) == 0x1900);
+    CHECK(be32(0x724) == 0 && memory[0x8FF] == 0);
+    CHECK(create(0x100, 0x5000, 0x700, 0,0,0,0,0) == 0);
+    CHECK(seen_args == 0x0000001001944800ull && seen_contention == 4 && memory[0x5000 + 0x70] == 0);
+    CHECK(create(0x100, 0x5040, 0x700, 0,0,0,0,0) == 0xFFFFFFFF80410910ull);
+    memory[0x980] = 16;
+    CHECK(init(0x700, 1, 0, 0, 0x980, 4, 0,0) == 0xFFFFFFFF80410902ull);
     return 0;
 }
 '''
@@ -75,7 +89,7 @@ def nid(name):
 class Taskset2Tests(unittest.TestCase):
     def test_nids_match_their_names(self):
         rows = re.findall(r'\{0x([0-9A-F]{8})u, "([^"]+)", (\w+)\}', SOURCE.read_text())
-        self.assertEqual(len(rows), 7)
+        self.assertEqual(len(rows), 9)
         for value, name, _ in rows:
             self.assertEqual(int(value, 16), nid(name), name)
 

@@ -31,6 +31,8 @@ int spu_workload_dispatch_job(const uint8_t *image, uint32_t size, uint32_t job,
     memory[0x9000] += 1;   /* the job's output */
     return 1;
 }
+static int printf_installs;
+void nfs_spu_printf_install(void) { ++printf_installs; }
 static fn call(const char *name) { for (int i = 0; i < count; ++i) if (!strcmp(names[i], name)) return table[i]; abort(); }
 static uint32_t be32(uint32_t ea) { return (uint32_t)memory[ea] << 24 | memory[ea+1] << 16 | memory[ea+2] << 8 | memory[ea+3]; }
 static void job(uint32_t ea, uint32_t binary, uint16_t quads) {
@@ -44,6 +46,7 @@ int main(void) {
     CHECK(count == 16);
     CHECK(call("cellSpursJobQueueAttributeSetMaxGrab")(0x100, 4, 0,0,0,0,0,0) == 0);
     CHECK(call("_cellSpursCreateJobQueue")(2, 0x270001, 0x200, 0x1000, 0x100, 0,0,0) == 0);
+    CHECK(printf_installs == 1);   /* SPU printf is served once a queue exists */
     CHECK(call("_cellSpursCreateJobQueue")(2, 0x270001, 0x200, 0, 0x100, 0,0,0) == null_pointer);
     CHECK(call("cellSpursJobQueueOpen")(0x1000, 0x300, 0,0,0,0,0,0) == 0 && be32(0x300) == 1);
     CHECK(call("cellSpursJobQueueOpen")(0x1000, 0x304, 0,0,0,0,0,0) == 0 && be32(0x304) == 2);
