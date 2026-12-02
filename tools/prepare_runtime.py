@@ -134,6 +134,53 @@ static uint32_t sc330_reserve(uint32_t size, uint32_t align)
     loader = replace_one(loader, anchor, anchor + """extern "C" uint64_t ppu_icall_state_get(void) { return ((uint64_t)(uint32_t)s_icall_depth << 32) | (uint32_t)g_vcall_sp; }
 extern "C" void ppu_icall_state_set(uint64_t state) { s_icall_depth = (int)(state >> 32); g_vcall_sp = (int)(uint32_t)state; }
 """)
+    # VCALL_NEW=<path text>: once the title touches a file whose guest path contains the text, log
+    # each new (thread, target, caller) indirect call once. Shows the last virtual calls a load
+    # makes before it parks (Shift's TEST LAP). The caller is ctx->lr, the nearest direct call.
+    anchor = 'extern "C" void ps3_indirect_call(ppu_context* ctx)\n{\n'
+    loader = replace_one(loader, anchor, """#include <mutex>
+#include <time.h>
+static volatile int s_vnew = 0;
+extern "C" void nfs_vnew_arm(const char* guest)
+{
+    static const char* want = (const char*)-1;
+    if (s_vnew || !guest) return;
+    if (want == (const char*)-1) want = getenv("VCALL_NEW");
+    if (want && *want && strstr(guest, want)) {
+        s_vnew = 1;
+        fprintf(stderr, "[VNEW] armed by '%s'\\n", guest);
+    }
+}
+static void vnew_note(ppu_context* ctx, uint32_t target)
+{
+    enum { N = 1 << 17 };
+    static std::mutex m;
+    static uint64_t* keys; static uint8_t* tids; static int lines, max = -1; static uint64_t t0;
+    const uint64_t key = ((uint64_t)target << 32) | (uint32_t)ctx->lr;
+    const uint8_t tid = (uint8_t)ctx->thread_id;
+#if defined(__APPLE__)
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000u;
+#else
+    const uint64_t now = 0;
+#endif
+    std::lock_guard<std::mutex> g(m);
+    if (max < 0) {
+        const char* e = getenv("VCALL_NEW_MAX");
+        max = e ? atoi(e) : 20000;
+        keys = (uint64_t*)calloc(N, sizeof *keys); tids = (uint8_t*)calloc(N, 1); t0 = now;
+    }
+    if (!keys || !tids || lines >= max) return;
+    uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 40) ^ tid;
+    for (int i = 0; i < N; i++, h++) {
+        h &= N - 1;
+        if (keys[h] == key && tids[h] == tid) return;
+        if (!keys[h]) { keys[h] = key; tids[h] = tid; break; }
+    }
+    lines++;
+    fprintf(stderr, "[VNEW] +%llu ms tid %u call %08X near %08X this %08X\\n", (unsigned long long)(now - t0),
+            (unsigned)ctx->thread_id, target, (uint32_t)ctx->lr, (uint32_t)ctx->gpr[3]);
+}
+""" + anchor + "    if (__builtin_expect(s_vnew, 0)) vnew_note(ctx, (uint32_t)ctx->ctr);\n")
     loader_path = out / "ppu_loader.cpp"
     if not loader_path.exists() or loader_path.read_text() != loader:
         loader_path.write_text(loader)
@@ -150,7 +197,8 @@ extern "C" void ppu_icall_state_set(uint64_t state) { s_icall_depth = (int)(stat
          "memory-container-legacy-numbers.patch"),
         ("lv2_register.c", "runtime/syscalls/lv2_register.c", "spu-group-members.patch", "spu-thread-qos.patch",
          "spu-thread-image-match.patch"),
-        ("sys_ppu_thread.c", "runtime/syscalls/sys_ppu_thread.c", "ppu-thread-qos.patch", "ppu-stack-guard.patch"),
+        ("sys_ppu_thread.c", "runtime/syscalls/sys_ppu_thread.c", "ppu-thread-qos.patch", "ppu-stack-guard.patch",
+         "freeze-dump-file.patch"),
         ("rsx_draw_engine.h", "libs/video/rsx_draw_engine.h", "rsx-volume-interface.patch"),
         ("rsx_draw_engine.c", "libs/video/rsx_draw_engine.c", "rsx-volume-engine.patch", "rsx-scanout-timing.patch", "rsx-sampled-textures.patch", "rsx-live-render-scale.patch", "rsx-rscale-zfix.patch", "rsx-fp-gamma.patch"),
         ("rsx_fp_decompiler.c", "libs/video/rsx_fp_decompiler.c", "rsx-volume-shader.patch"),
@@ -220,6 +268,9 @@ extern "C" void ppu_icall_state_set(uint64_t state) { s_icall_depth = (int)(stat
             anchor = signature + "\n{"
             text = replace_one(text, anchor, '#include "WritableMounts.h"\n' + anchor + "\n    " + change)
             if relative.endswith("ppu_fs.cpp"):
+                # VCALL_NEW (ppu_loader.cpp) arms on the first guest path that names its text.
+                text = replace_one(text, anchor + "\n    " + change, 'extern "C" void nfs_vnew_arm(const char* guest);\n'
+                                   + anchor + "\n    nfs_vnew_arm(guest);\n    " + change)
                 # Disc names dumped with a stray trailing dot (apple/WritableMounts.h).
                 anchor = "    ps3_vfs_ps3game_fallback(out, cap);\n}"
                 text = replace_one(text, anchor, anchor.replace("\n}", "\n    nfs_stray_dot(out, cap);\n}"))
