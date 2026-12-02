@@ -1,0 +1,95 @@
+--- cellMsgDialog.c
++++ cellMsgDialog.c
+@@ -43,17 +43,76 @@
+ /* NFS_DRAWING_EVENTS=1: a dialog going up and going away sends
+  * CELL_SYSUTIL_DRAWING_BEGIN (0x121) and CELL_SYSUTIL_DRAWING_END (0x122) to
+  * every registered sysutil callback, as the firmware does. Need for Speed:
+- * Shift turns both into game events. */
++ * Shift turns both into game events.
++ *
++ * The firmware fades a dialog in and out, so a title that polls sysutil gets
++ * BEGIN and END on different polls. Shift's listener only reacts when the
++ * drawing state has changed since its last look. Its "Loading Trophies" dialog
++ * opens and closes between two polls; on the first boot after the HDD install
++ * the last state it saw was END (the install dialog), BEGIN and END then came
++ * on one poll, it saw END again and waited forever on a black screen. So the
++ * changes go out one per poll, at least NFS_DRAWING_POLLS polls and
++ * NFS_DRAWING_MS apart, in order. cellMsgDialog_tick runs at the start of every
++ * cellSysutilCheckCallback, before the events are delivered. */
++/* nfs-drawing: begin */
++#define NFS_DRAWING_MAX   8
++#define NFS_DRAWING_POLLS 2
++#define NFS_DRAWING_MS    100
++#ifdef _WIN32
++static SRWLOCK s_draw_lock = SRWLOCK_INIT;
++#define DRAW_LOCK()   AcquireSRWLockExclusive(&s_draw_lock)
++#define DRAW_UNLOCK() ReleaseSRWLockExclusive(&s_draw_lock)
++#else
++#include <pthread.h>
++static pthread_mutex_t s_draw_lock = PTHREAD_MUTEX_INITIALIZER;
++#define DRAW_LOCK()   pthread_mutex_lock(&s_draw_lock)
++#define DRAW_UNLOCK() pthread_mutex_unlock(&s_draw_lock)
++#endif
++static int s_draw_on = -1;          /* NFS_DRAWING_EVENTS, read once */
++static int s_draw_state;            /* the newest state, sent or not */
++static int s_draw_q[NFS_DRAWING_MAX], s_draw_n;   /* changes not sent yet, oldest first */
++static unsigned long long s_draw_polls, s_draw_last_poll, s_draw_last_ms;
++
++static int nfs_drawing_enabled(void)
++{
++    if (s_draw_on < 0) { const char* e = getenv("NFS_DRAWING_EVENTS"); s_draw_on = e && *e == '1'; }
++    return s_draw_on;
++}
++
+ static void nfs_drawing(int on)
+ {
+-    static int s_on = -1, s_drawing;
+-    if (s_on < 0) { const char* e = getenv("NFS_DRAWING_EVENTS"); s_on = e && *e == '1'; }
+-    if (!s_on || s_drawing == on) return;
+-    s_drawing = on;
+-    printf("[cellMsgDialog] sysutil DRAWING_%s\n", on ? "BEGIN" : "END");
+-    for (int slot = 0; slot < CELL_SYSUTIL_MAX_CALLBACKS; slot++)
+-        cellSysutilQueueEvent(slot, on ? 0x0121u : 0x0122u, 0);
++    if (!nfs_drawing_enabled()) return;
++    DRAW_LOCK();
++    if (s_draw_state != on) {
++        s_draw_state = on;
++        /* The queue alternates and ends with the newest state. When full, dropping
++         * its last entry (the opposite state) keeps both true. */
++        if (s_draw_n < NFS_DRAWING_MAX) s_draw_q[s_draw_n++] = on;
++        else s_draw_n--;
++    }
++    DRAW_UNLOCK();
++}
++
++static void nfs_drawing_poll(void)
++{
++    if (!nfs_drawing_enabled()) return;
++    DRAW_LOCK();
++    const unsigned long long now = GetTickCount64();
++    s_draw_polls++;
++    if (s_draw_n && s_draw_polls - s_draw_last_poll >= NFS_DRAWING_POLLS
++        && (!s_draw_last_ms || now - s_draw_last_ms >= NFS_DRAWING_MS)) {
++        const int on = s_draw_q[0];
++        s_draw_n--;
++        memmove(s_draw_q, s_draw_q + 1, (size_t)s_draw_n * sizeof s_draw_q[0]);
++        s_draw_last_poll = s_draw_polls;
++        s_draw_last_ms = now ? now : 1;
++        printf("[cellMsgDialog] sysutil DRAWING_%s\n", on ? "BEGIN" : "END");
++        for (int slot = 0; slot < CELL_SYSUTIL_MAX_CALLBACKS; slot++)
++            cellSysutilQueueEvent(slot, on ? 0x0121u : 0x0122u, 0);
++    }
++    DRAW_UNLOCK();
+ }
++/* nfs-drawing: end */
+ 
+ /* ---------------------------------------------------------------------------
+  * Internal state
+@@ -474,6 +533,7 @@
+  * see s_nobutton_deadline for why this cannot be decided at open time. */
+ void cellMsgDialog_tick(void)
+ {
++    nfs_drawing_poll();
+     if (s_overlay && s_dialog_open) {
+         int r = uiov_dialog_result();
+         const u32 bt = s_type & 0x00000030;

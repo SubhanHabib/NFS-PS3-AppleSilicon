@@ -163,7 +163,7 @@ extern "C" void ppu_icall_state_set(uint64_t state) { s_icall_depth = (int)(stat
         ("cellVdec.c", "libs/codec/cellVdec.c", "vdec-native-mpeg.patch"),
         ("cellSpurs.c", "libs/spurs/cellSpurs.c", "spurs-task-claim.patch", "spurs-jobchain-resume.patch"),
         ("spu_workload.c", "runtime/spu/spu_workload.c", "spu-task-claim.patch"),
-        ("cellMsgDialog.c", "libs/system/cellMsgDialog.c", "msgdialog-drawing-events.patch"),
+        ("cellMsgDialog.c", "libs/system/cellMsgDialog.c", "msgdialog-drawing-events.patch", "msgdialog-drawing-pace.patch"),
         ("ppu_hle.cpp", "runtime/ppu/ppu_hle.cpp", "hle-trace-filter.patch", "hle-bt-nid.patch"),
         # Unchanged; built from here so it finds the spu_context.h below (Build 18).
         ("spu_drain.c", "runtime/spu/spu_drain.c"),
