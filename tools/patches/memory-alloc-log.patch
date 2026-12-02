@@ -1,0 +1,71 @@
+--- sys_memory.c
++++ sys_memory.c
+@@ -110,11 +110,33 @@
+     return CELL_OK;
+ }
+ 
++/* A failed allocation used to be silent: the title got an error code, kept a
++ * null address and crashed far away (Shift's race load: syscall 350 for 10 MB,
++ * then memset(0, 0, 0xA00000)). Say what was asked and why it was refused. */
++static void log_alloc_failure(const char* what, uint32_t size, uint32_t flags, uint32_t cid, int64_t rc)
++{
++    static int said;
++    if (said >= 24) return;
++    said++;
++    uint32_t ctotal = 0, cused = 0, cactive = 0;
++    if (cid && cid <= SYS_MEMORY_CONTAINER_MAX) {
++        ctotal = g_sys_mem_containers[cid - 1].total_size;
++        cused = g_sys_mem_containers[cid - 1].used_size;
++        cactive = g_sys_mem_containers[cid - 1].active;
++    }
++    fprintf(stderr, "[sys_memory] %s FAILED rc=0x%08X size=0x%X flags=0x%X cid=%u "
++            "(container active=%u total=0x%X used=0x%X) user used=0x%X of 0x%X, va head=0x%08X\n",
++            what, (uint32_t)rc, size, flags, cid, cactive, ctotal, cused,
++            s_total_allocated, (uint32_t)SYS_MEM_USER_TOTAL, g_sys_mem_bump_ptr);
++}
++
+ int64_t sys_memory_allocate(ppu_context* ctx)
+ {
+     bump_lock();
+     int64_t result = allocate_locked(LV2_ARG_U32(ctx, 0), LV2_ARG_U32(ctx, 1),
+                                      LV2_ARG_PTR(ctx, 2), 0);
++    if (result != CELL_OK)
++        log_alloc_failure("allocate", LV2_ARG_U32(ctx, 0), LV2_ARG_U32(ctx, 1), 0, result);
+     bump_unlock();
+     return result;
+ }
+@@ -122,10 +144,15 @@
+ static int64_t allocate_from_container(ppu_context* ctx)
+ {
+     uint32_t cid = LV2_ARG_U32(ctx, 1);
+-    if (!cid) return (int32_t)CELL_ESRCH;
++    if (!cid) {
++        log_alloc_failure("allocate_from_container", LV2_ARG_U32(ctx, 0), LV2_ARG_U32(ctx, 2), 0, (int32_t)CELL_ESRCH);
++        return (int32_t)CELL_ESRCH;
++    }
+     bump_lock();
+     int64_t result = allocate_locked(LV2_ARG_U32(ctx, 0), LV2_ARG_U32(ctx, 2),
+                                      LV2_ARG_PTR(ctx, 3), cid);
++    if (result != CELL_OK)
++        log_alloc_failure("allocate_from_container", LV2_ARG_U32(ctx, 0), LV2_ARG_U32(ctx, 2), cid, result);
+     bump_unlock();
+     return result;
+ }
+@@ -236,6 +263,8 @@
+     if (!id_out_addr) return (int32_t)CELL_EFAULT;
+     bump_lock();
+     if (!size || size > SYS_MEM_USER_TOTAL - s_total_allocated) {
++        fprintf(stderr, "[sys_memory] container_create FAILED size=0x%X (user used 0x%X of 0x%X)\n",
++                size, s_total_allocated, (uint32_t)SYS_MEM_USER_TOTAL);
+         bump_unlock();
+         return (int32_t)CELL_ENOMEM;
+     }
+@@ -245,6 +274,8 @@
+             *c = (sys_mem_container_info){1, size, 0};
+             s_total_allocated += size;
+             write_be32(id_out_addr, (uint32_t)i + 1);
++            fprintf(stderr, "[sys_memory] container_create size=0x%X -> cid %d (user used 0x%X)\n",
++                    size, i + 1, s_total_allocated);
+             bump_unlock();
+             return CELL_OK;
+         }

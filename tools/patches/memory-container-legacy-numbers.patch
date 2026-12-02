@@ -1,0 +1,16 @@
+--- sys_memory.c
++++ sys_memory.c
+@@ -459,6 +459,13 @@
+     lv2_syscall_register(tbl, SYS_MEMORY_FREE,                 sys_memory_free);
+     lv2_syscall_register(tbl, SYS_MEMORY_GET_USER_MEMORY_SIZE, sys_memory_get_user_memory_size);
+     lv2_syscall_register(tbl, SYS_MEMORY_GET_PAGE_ATTRIBUTE,   sys_memory_get_page_attribute);
++    /* lv2 answers container create/destroy on both numbers: 324/325 and
++     * 341/342 take the same arguments (cid out, size; cid). Shift calls 324.
++     * Left unregistered, 324 fell to the loader's stub, which returns CELL_OK
++     * without writing a cid, so the race load asked syscall 350 for 10 MB from
++     * container 0, got no address and cleared 10 MB at guest address 0. */
++    lv2_syscall_register(tbl, SYS_MEMORY_CONTAINER_CREATE,     sys_memory_container_create);
++    lv2_syscall_register(tbl, SYS_MEMORY_CONTAINER_DESTROY,    sys_memory_container_destroy);
+     lv2_syscall_register(tbl, 341,                           sys_memory_container_create);
+     lv2_syscall_register(tbl, 342,                           sys_memory_container_destroy);
+     lv2_syscall_register(tbl, SYS_MEMORY_CONTAINER_GET_SIZE,   sys_memory_container_get_size);
