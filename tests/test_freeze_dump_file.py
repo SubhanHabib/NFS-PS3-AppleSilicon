@@ -21,6 +21,9 @@ class FreezeDumpFileTest(unittest.TestCase):
             watch = watch[:watch.index("\nstatic void fz_start_watch(void)\n{")]
             self.assertIn('getenv("FREEZE_DUMP_FILE")', watch)
             self.assertIn('fz_dump("dump file")', watch)
+            # "rd <hexEA> [words]" in the file prints guest words from the watchdog thread instead.
+            self.assertIn('sscanf(cmd, "rd %x %d", &ea, &n)', watch)
+            self.assertIn('"%s[peek] 0x%08X:"', watch)
             # Each thread's guest stack pointer is kept, and the dump walks the back chain from it.
             self.assertIn("s_fz_sp[tid] = (uint32_t)ctx->gpr[1];", source)
             self.assertIn('"[FREEZE]         stack:%s\\n"', source)

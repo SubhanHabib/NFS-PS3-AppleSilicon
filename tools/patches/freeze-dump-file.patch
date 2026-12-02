@@ -42,13 +42,16 @@
      }
      fprintf(stderr, "[FREEZE] ===== end dump =====\n");
      if (g_ps3_fz_title_dump) g_ps3_fz_title_dump(why);
-@@ -2011,6 +2032,24 @@
+@@ -2011,6 +2032,42 @@
                  }
              }
          }
 +        /* FREEZE_DUMP_FILE=<path>: a non-empty file there asks for the full dump (every guest PPU thread,
 +         * then the title and SPURS state); the watchdog empties the file. iOS has no F8 key, and a stall
-+         * whose threads keep polling (timer_usleep) never trips the long-block report. Checked every 500 ms. */
++         * whose threads keep polling (timer_usleep) never trips the long-block report. Checked every 500 ms.
++         * "rd <hexEA> [words]" in the file prints guest words instead ("[peek] 0xEA: w0 w1 ..."; main
++         * memory and the stack region only). This thread keeps running when every game thread is stuck,
++         * unlike MEMCMD, which is polled from cellPadGetData by the game's own pad threads. */
 +        {   static int s_dfo = -1; static char s_dfp[512]; static uint64_t s_dfn = 0;
 +            if (s_dfo < 0) { const char* e = getenv("FREEZE_DUMP_FILE"); s_dfo = (e && *e) ? 1 : 0;
 +                             if (s_dfo) { strncpy(s_dfp, e, sizeof s_dfp - 1); s_dfp[sizeof s_dfp - 1] = 0; } }
@@ -56,10 +59,25 @@
 +                s_dfn = now + 500;
 +                FILE* f = fopen(s_dfp, "rb");
 +                if (f) {
-+                    int c = fgetc(f); fclose(f);
-+                    if (c != EOF) {
++                    char cmd[128]; char* got = fgets(cmd, sizeof cmd, f); fclose(f);
++                    if (got && cmd[0]) {
 +                        FILE* w = fopen(s_dfp, "wb"); if (w) fclose(w);
-+                        fz_dump("dump file"); fz_slow_report(); fz_obj_report(); fz_convoy_report();
++                        unsigned ea = 0; int n = 16;
++                        if (sscanf(cmd, "rd %x %d", &ea, &n) >= 1) {
++                            extern uint32_t vm_read32(uint64_t);
++                            if (n < 1) n = 1;
++                            if (n > 256) n = 256;
++                            ea &= ~3u;
++                            for (int i = 0; i < n; i++) {
++                                const uint32_t a = ea + 4u * (uint32_t)i;
++                                if (!((a >= 0x00010000u && a <= 0x1000FFFCu) || (a >= 0xD0000000u && a <= 0xDFFFFFFCu))) break;
++                                if (i % 8 == 0) fprintf(stderr, "%s[peek] 0x%08X:", i ? "\n" : "", a);
++                                fprintf(stderr, " %08X", vm_read32((uint64_t)a));
++                            }
++                            fprintf(stderr, "\n");
++                        } else {
++                            fz_dump("dump file"); fz_slow_report(); fz_obj_report(); fz_convoy_report();
++                        }
 +                    }
 +                }
 +            }
