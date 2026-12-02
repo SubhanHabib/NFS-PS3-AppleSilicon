@@ -8,6 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from lift_ppu import executable_end, lr_inline_switch, saved_toc_slot
 from lift_overlays import absolute_switch_targets, fmod_plugins, overlay_candidates, switch_targets, unrolled_store_targets, linked_branch_targets
+from lift_spu_segments import indirect_entries
 
 
 class PpuELFTests(unittest.TestCase):
@@ -172,6 +173,18 @@ class FmodPluginTests(unittest.TestCase):
         self.assertEqual(fmod_plugins(blob), [(codec + 0x100, None, 0x80, 0x18, 0x10, 0, 16),
                                               (dsp + 0x100, None, 0x80, 0x30, 0x10, 0, 16)])
 
+
+
+class SpuIndirectEntryTests(unittest.TestCase):
+    def test_code_after_an_exit_starts_a_function(self):
+        # Shift image 33: stubs at 0x3258, 0x3268, 0x11370 and 0x18F90 are reached only through
+        # pointers. 0x11318 is a branch target behind nop padding; 0x3260 and 0x11374 fall through.
+        code = {0x3254: "bi", 0x3258: "il", 0x325c: "lnop", 0x3260: "ila", 0x3264: "br", 0x3268: "il",
+                0x11310: "br", 0x11314: "lnop", 0x11318: "nop", 0x1131c: "hbr",
+                0x11368: "bi", 0x1136c: "lnop", 0x11370: "il", 0x11374: "lnop", 0x11378: "ila",
+                0x18f88: "bi", 0x18f8c: "lnop", 0x18f90: "il", 0x18f94: "stqd", 0x18f98: "brz"}
+        by_addr = {a: SimpleNamespace(addr=a, mnemonic=m) for a, m in code.items()}
+        self.assertEqual(indirect_entries(by_addr), {0x3258, 0x3268, 0x1131c, 0x11370, 0x18f90})
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,35 @@ def register_dma_regions(work, images, registry):
     registry.write_text("extern void spu_overlay_register_region(unsigned, unsigned, int);\n" + source)
 
 
+# Titles whose SPU tasks reach functions only through pointers or computed
+# addresses. Older titles keep their lifted code as it was.
+INDIRECT_ENTRY_TITLES = {"shift", "mostwanted", "rivals", "hotpursuit"}
+PADDING = {"nop", "lnop"}
+EXITS = {"bi", "br", "bra"}
+
+
+def follows_exit(addr, by_addr):
+    """True when the code before addr ends with a return or an unconditional
+    branch (allowing nop padding), so nothing falls through into addr."""
+    before = addr - 4
+    while before in by_addr and by_addr[before].mnemonic in PADDING:
+        before -= 4
+    return before in by_addr and by_addr[before].mnemonic in EXITS
+
+
+def indirect_entries(by_addr):
+    """Code nothing falls into: the first instruction after an exit.
+
+    Code there starts a function or is a branch target, and branch targets are
+    seeded already. The rest is reached through a pointer or a computed
+    address. The SDK seeds pointer tables of three or more entries only, but
+    Shift's queue task (image 33) calls 0x11370, 0x3258 and 0x3268 through
+    single words in its data and 0x18F90 through read-only data in its code.
+    Without them the task stopped at 0x11370 and never filled its SPURS queue.
+    A seed that is never reached costs only code size."""
+    return {a for a, ins in by_addr.items() if ins.mnemonic not in PADDING and follows_exit(a, by_addr)}
+
+
 def lift(work, sdk, slug):
     sys.path.insert(0, str(sdk / "tools"))
     from find_spu_functions import parse_elf, detect_functions
@@ -44,6 +73,7 @@ def lift(work, sdk, slug):
     images.mkdir(exist_ok=True)
     native = work / "title-spu"
     native.mkdir(exist_ok=True)
+    extra = {}   # image -> indirect entries for the SDK's own lift
     for path in sorted((work / "images").glob("*.elf")):
         image = images / (slug + "_" + path.name)
         shutil.copyfile(path, image)
@@ -54,6 +84,13 @@ def lift(work, sdk, slug):
             any(data[i:i+4] == receive_event for i in range(ph["off"], ph["off"] + ph["filesz"] - 3, 4))
             for ph in headers
         ):
+            # build_spu_workloads lifts these whole images. Hand it the
+            # functions that only a pointer or computed address reaches.
+            if slug in INDIRECT_ENTRY_TITLES:
+                targets = indirect_entries({ins.addr: ins for ph in headers
+                                            for ins in disassemble_spu(data[ph["off"]:ph["off"] + ph["filesz"]], ph["vaddr"])})
+                if targets:
+                    extra[image.stem] = ",".join(f"0x{a:x}" for a in sorted(targets))
             continue
         begin = headers[0]["vaddr"]
         end = max(ph["vaddr"] + ph["filesz"] for ph in headers)
@@ -77,11 +114,15 @@ def lift(work, sdk, slug):
                 struct.pack_into(">8I",analysed,off,1,len(data),begin,begin,len(code),len(code),5,4)
                 break
         bounds, _ = detect_functions(analysed + code, verbose=False)
+        listings = {lo: disassemble_spu(code[lo-begin:hi-begin], lo) for lo, hi in limits}
+        pointers = set()
+        if slug in INDIRECT_ENTRY_TITLES:
+            pointers = indirect_entries({ins.addr: ins for listing in listings.values() for ins in listing})
         bounded = []
         for lo, hi in limits:
             # Jobs can return to the resident image through a saved guest link
             # even when its original C call frame is no longer active.
-            instructions = disassemble_spu(code[lo-begin:hi-begin], lo)
+            instructions = listings[lo]
             continuations = {ins.addr + 4 for ins in instructions
                              if ins.mnemonic in {"bisl", "bisled", "brsl", "brasl"} and ins.addr + 4 < hi}
             # The LV2 receive_event service resumes the same SPU at stop+4.
@@ -91,7 +132,8 @@ def lift(work, sdk, slug):
                     continuations.add(ins.addr)
                     if ins.addr + 4 < hi:
                         continuations.add(ins.addr + 4)
-            seeds = sorted({lo, *continuations, *(a for a,b in bounds if lo <= a < hi)})
+            seeds = sorted({lo, *continuations, *(a for a,b in bounds if lo <= a < hi),
+                            *(a for a in pointers if lo <= a < hi)})
             for a,b in zip(seeds, seeds[1:] + [hi]):
                 bounded.append(dict(start=a,end=b))
         dest = native / image.stem
@@ -106,7 +148,9 @@ def lift(work, sdk, slug):
     if any(images.glob("*.elf")):
         subprocess.run([sys.executable, "-B", sdk/"tools/build_spu_workloads.py", "--images",images,
                         "--lifted",native, "--out",native/"spu_workloads.c", "--title",slug,
-                        "--register-fn",slug+"_spu_register"],check=True)
+                        "--register-fn",slug+"_spu_register",
+                        *(arg for stem in sorted(extra) for arg in ("--extra-funcs", f"{stem}={extra[stem]}"))],
+                       check=True)
         register_dma_regions(work, images, native/"spu_workloads.c")
     else:
         (native/"spu_workloads.c").write_text(f"void {slug}_spu_register(void) {{}}\n")
