@@ -213,7 +213,7 @@ static void vnew_note(ppu_context* ctx, uint32_t target)
          "lwcond-guest-timeout.patch"),
         ("cellVdec.c", "libs/codec/cellVdec.c", "vdec-native-mpeg.patch"),
         ("cellSpurs.c", "libs/spurs/cellSpurs.c", "spurs-task-claim.patch", "spurs-jobchain-resume.patch",
-         "spurs-chain-done-task-queues.patch"),
+         "spurs-chain-done-task-queues.patch", "spurs-guard-kick.patch"),
         ("spu_workload.c", "runtime/spu/spu_workload.c", "spu-task-claim.patch"),
         ("cellMsgDialog.c", "libs/system/cellMsgDialog.c", "msgdialog-drawing-events.patch", "msgdialog-drawing-pace.patch"),
         ("ppu_hle.cpp", "runtime/ppu/ppu_hle.cpp", "hle-trace-filter.patch", "hle-bt-nid.patch"),

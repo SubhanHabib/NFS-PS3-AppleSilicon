@@ -1,0 +1,43 @@
+--- source
++++ source
+@@ -5505,6 +5505,7 @@
+     u32 pending;     /* notifications received, not yet consumed        */
+     u32 auto_reset;
+     int active;
++    u32 jc;          /* NFS: the chain whose GUARD command waits on it */
+ } s_jobguards[MAX_JOBGUARDS];
+ 
+ static int jg_find(u32 ea)
+@@ -5538,6 +5539,7 @@
+     s_jobguards[i].pending    = 0;
+     s_jobguards[i].auto_reset = auto_reset;
+     s_jobguards[i].active     = 1;
++    s_jobguards[i].jc         = (u32)jc_ea;
+ 
+     /* Mirror the count into guest memory. The SPU side reads the guard on
+      * hardware; keeping the two consistent costs nothing and makes a guest-side
+@@ -5548,6 +5550,8 @@
+            "autoReset=%u)\n", ea, (u32)jc_ea, notify_count, auto_reset);
+     return CELL_OK;
+ }
++
++static s32 jc_start(u64 jc_ea, const char* who);
+ 
+ /* cellSpursJobGuardNotify(CellSpursJobGuard* jobGuard) -- one argument. */
+ s32 cellSpursJobGuardNotify(u64 guard_ea)
+@@ -5572,6 +5576,15 @@
+       if ((_n < 8 && _n++ < 8))
+           printf("[cellSpurs] JobGuardNotify(0x%08X) -> %u remaining\n",
+                  ea, s_jobguards[i].count); }
++    /* NFS (SPURS_JC_RESUME): the job manager parks a chain at a closed GUARD,
++     * and the notify that opens the guard readies the chain again. Our walker
++     * gives a closed guard 20 s and then stops at it, so the notify has to
++     * start the walk again (it resumes at the GUARD). Shift's PhysX "Rigid
++     * body" chain reaches its guard while the race loads and the first notify
++     * comes at the start: its jobs never ran, the event flag they set stayed
++     * clear, and the physics thread ("Controller #1") waited for ever. */
++    if (s_jobguards[i].jc && s_jobguards[i].pending >= s_jobguards[i].reset && jc_resume_on())
++        jc_start(s_jobguards[i].jc, "JobGuardNotify");
+     return CELL_OK;
+ }
+ 
