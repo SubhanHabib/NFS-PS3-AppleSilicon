@@ -1,0 +1,129 @@
+--- a/rsx_draw_engine.c
++++ b/rsx_draw_engine.c
+@@ -43,8 +43,10 @@
+ 
+ /* ------------------------------------------------------------------------- */
+ 
+-#define ENG_MAX_SURFACES   64
+-#define ENG_MAX_ZDEPTHS    64
++/* NFS: 128, was 64. Shift fills 64 colour targets in its menus, and every
++ * draw into a target made after that was dropped (eng_surface_get). */
++#define ENG_MAX_SURFACES   128
++#define ENG_MAX_ZDEPTHS    128
+ #define ENG_MAX_TEXTURES   RSX_DRAW_ENGINE_TEXTURE_CACHE
+ #define ENG_MAX_VTEXTURES  64
+ #define ENG_MAX_PIPELINES  8192
+@@ -110,6 +112,7 @@
+     u32 fb_run;            /*   draws since the snapshot was refreshed     */
+     u32 fb_fp;             /*   that draw's fragment program               */
+     u32 fb_frame;          /*   and its frame                              */
++    u32 used;              /* frame it was last drawn to or sampled (NFS)  */
+ } eng_surface;
+ 
+ typedef struct {
+@@ -702,6 +705,31 @@
+     return buf;
+ }
+ #endif
++
++/* NFS: the colour target to recycle when the table is full -- the one drawn
++ * to or sampled longest ago, if that was at least ENG_SURFACE_IDLE frames
++ * back, and never a registered display buffer or the one last presented.
++ * ENG_INVALID when none qualifies. SURFACE_RECYCLE=0 turns recycling off. */
++#define ENG_SURFACE_IDLE 60u
++static u32 eng_surface_idle(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("SURFACE_RECYCLE"); on = !(e && *e == '0'); }
++    if (!on) return ENG_INVALID;
++    u32 best = ENG_INVALID, best_age = 0;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        const eng_surface* s = &g.surfaces[i];
++        const u32 age = g.frames - s->used;
++        if (i == g.last_present_surface || age < ENG_SURFACE_IDLE || age <= best_age) continue;
++        int shown = 0;
++        for (u32 d = 0; d < 8; d++)
++            if (g.display_buffers[d].valid && g.display_buffers[d].location == s->location &&
++                g.display_buffers[d].offset == s->offset) shown = 1;
++        if (shown) continue;
++        best = i; best_age = age;
++    }
++    return best;
++}
+ 
+ /* The colour target for this (location, offset), created or reallocated when
+  * the size or format moved. Returns a slot index, or ENG_INVALID.
+@@ -725,6 +753,7 @@
+                     break;
+                 }
+ #endif
++                g.surfaces[i].used = g.frames;
+                 return i;
+             }
+             slot = i;
+@@ -741,8 +770,29 @@
+                     slot < ENG_MAX_SURFACES ? "existing" : "absent");
+         return slot < ENG_MAX_SURFACES ? slot : ENG_INVALID;
+     }
++    int recycled = 0;
+     if (slot == ENG_MAX_SURFACES) {
+-        if (g.n_surfaces >= ENG_MAX_SURFACES) return ENG_INVALID;
++        if (g.n_surfaces >= ENG_MAX_SURFACES) {
++            /* NFS: a full table recycles the target idle longest instead of
++             * dropping every draw into a new one: a title keeps making
++             * targets as it moves from the menus to a race, and the old ones
++             * are never named again. */
++            slot = eng_surface_idle();
++            static u32 logs = 0;
++            if (slot == ENG_INVALID) {
++                if ((logs < 16 && logs++ < 16))
++                    fprintf(stderr, "[rsx engine] surface table full: no idle target for "
++                                    "%u:0x%08X %ux%u, its draws are dropped\n",
++                            location, offset, want_w, want_h);
++                return ENG_INVALID;
++            }
++            if ((logs < 16 && logs++ < 16))
++                fprintf(stderr, "[rsx engine] surface table full: slot %u (0x%08X, idle %u "
++                                "frames) recycled for %u:0x%08X %ux%u\n", slot,
++                        g.surfaces[slot].offset, g.frames - g.surfaces[slot].used,
++                        location, offset, want_w, want_h);
++            recycled = 1;
++        } else
+         slot = g.n_surfaces;
+     }
+ 
+@@ -761,9 +811,10 @@
+     const u32 handle = g.be->color_target_create(g.be->user, want_fmt,
+                                                  real_w, real_h, seed, seed_row);
+     if (!handle)
+-        return (slot < g.n_surfaces && g.surfaces[slot].handle) ? slot : ENG_INVALID;
++        return (!recycled && slot < g.n_surfaces && g.surfaces[slot].handle) ? slot : ENG_INVALID;
+ 
+     eng_surface* s = &g.surfaces[slot];
++    s->used = g.frames;
+     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
+     if (s->feedback && g.be->texture_release) g.be->texture_release(g.be->user, s->feedback);
+     s->location = location; s->offset = offset;
+@@ -904,7 +955,13 @@
+         }
+     }
+     if (slot == ENG_MAX_ZDEPTHS) {
+-        if (g.n_zdepths >= ENG_MAX_ZDEPTHS) return ENG_INVALID;
++        if (g.n_zdepths >= ENG_MAX_ZDEPTHS) {
++            static u32 logs = 0;   /* NFS: say so; this was silent */
++            if ((logs < 8 && logs++ < 8))
++                fprintf(stderr, "[rsx engine] depth table full: no target for %u:0x%08X\n",
++                        location, offset);
++            return ENG_INVALID;
++        }
+         slot = g.n_zdepths;
+     }
+ 
+@@ -4693,6 +4750,7 @@
+             break;
+         }
+         if (sampled >= 0) {
++            g.surfaces[sampled].used = g.frames;   /* NFS: eng_surface_idle */
+             u32 src = g.surfaces[sampled].handle;
+             if (feedback) src = eng_surface_feedback((u32)sampled);
+             if (src) {
