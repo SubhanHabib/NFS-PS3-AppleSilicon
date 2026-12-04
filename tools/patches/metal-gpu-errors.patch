@@ -8,7 +8,7 @@
  
  /* ------------------------------------------------------------------------- */
  
-@@ -2438,6 +2439,107 @@
+@@ -2438,6 +2439,109 @@
  static u64 s_enc_t[ENC_N];
  static u32 s_enc_n[ENC_N];
  static u64 eng_now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
@@ -96,9 +96,11 @@
 +    if (!d) ++nils;
 +    else {
 +        atomic_fetch_add(&s_nd_got, 1u);
++#if !TARGET_OS_TV /* tvOS has no presented handler; "presented" stays 0 there */
 +        [d addPresentedHandler:^(id<MTLDrawable> x) {
 +            atomic_fetch_add(x.presentedTime > 0 ? &s_nd_shown : &s_nd_dropped, 1u);
 +        }];
++#endif
 +        static char tag_key;
 +        objc_setAssociatedObject(d, &tag_key, [NfsDrawableTag new], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 +    }

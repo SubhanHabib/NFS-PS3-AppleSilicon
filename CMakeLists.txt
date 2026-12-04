@@ -12,7 +12,41 @@ set(RECOMP_DIR "${PRIVATE_BUILD}/ppu" CACHE PATH "" FORCE)
 set(SPU_DIR "${PRIVATE_BUILD}/title-spu" CACHE PATH "" FORCE)
 set(PS3RECOMP_MAC_SDL3 ON CACHE BOOL "")
 set(CMAKE_MACOSX_BUNDLE OFF)
+# Build 89 test: profile-guided optimisation, as in inFAMOUS (PORT_PGO: +12% PPU and +5% SPU on the iPad there).
+#   GEN: a training build. apple/PgoDump.c writes Documents/nfs-pgo-<pid>.profraw on the device every 30 s.
+#   USE: optimise with NFS_PGO_PROFILE (llvm-profdata merge of those files). Titles left out of NFS_PGO_TITLES
+#        build without it, so code that no training run reached is not treated as cold.
+set(NFS_PGO "OFF" CACHE STRING "Profile-guided optimisation: OFF, GEN or USE")
+set(NFS_PGO_PROFILE "" CACHE FILEPATH "Merged .profdata for NFS_PGO=USE")
+set(NFS_PGO_TITLES "" CACHE STRING "Titles (title.txt names) whose lifted code uses the profile; empty means all")
+if(NFS_PGO STREQUAL "GEN")
+    add_compile_options(-fprofile-generate "SHELL:-mllvm -disable-vp=true")
+    add_link_options(-fprofile-generate)
+elseif(NFS_PGO STREQUAL "USE")
+    if(NOT EXISTS "${NFS_PGO_PROFILE}")
+        message(FATAL_ERROR "NFS_PGO=USE needs NFS_PGO_PROFILE=<file.profdata>")
+    endif()
+    add_compile_options("-fprofile-use=${NFS_PGO_PROFILE}" -Wno-profile-instr-unprofiled
+        -Wno-profile-instr-out-of-date -Wno-profile-instr-missing -Wno-backend-plugin)
+elseif(NOT NFS_PGO STREQUAL "OFF")
+    message(FATAL_ERROR "NFS_PGO must be OFF, GEN or USE")
+endif()
+# Apple TV (tvOS) test builds: -DCMAKE_SYSTEM_NAME=tvOS. The ps3recomp runtime only knows iOS, so it is
+# configured as iOS (SDL3, UIKit, no command-line tools); the SDK and compiler target stay tvOS.
+# NFS_TVOS_SHELL: the app shell to build instead of apple/Mobile.mm (a tvOS-patched copy).
+# NFS_LIFTED_OBJECTS: a folder of already-built lifted PPU/SPU objects (.o) to link instead of compiling
+# the lifted sources (for example an iOS build's objects with the platform rewritten).
+set(nfs_tvos OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+    set(nfs_tvos ON)
+    set(CMAKE_SYSTEM_NAME iOS)
+endif()
+set(NFS_TVOS_SHELL "" CACHE FILEPATH "tvOS only: app shell source used instead of apple/Mobile.mm")
+set(NFS_LIFTED_OBJECTS "" CACHE PATH "Prebuilt lifted PPU/SPU objects to link instead of the lifted sources")
 add_subdirectory("${template}" runner EXCLUDE_FROM_ALL)
+if(nfs_tvos)
+    set(CMAKE_SYSTEM_NAME tvOS)
+endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(port_runtime "${CMAKE_CURRENT_BINARY_DIR}/port-runtime")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_runtime.py"
@@ -56,6 +90,10 @@ if(NOT EXISTS "${NFS_VIDEO_PREFIX}/lib/libavcodec.a")
 endif()
 target_sources(ps3recomp_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apple/GameData.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/NativeSpu.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/StackGuard.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/MpegVideo.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/apple/RsxVolume.c" "${CMAKE_CURRENT_SOURCE_DIR}/apple/FrameTiming.m" "${CMAKE_CURRENT_SOURCE_DIR}/apple/FramePace.m" "${CMAKE_CURRENT_SOURCE_DIR}/apple/TemporalUpscaler.m")
+if(NFS_PGO STREQUAL "GEN")
+    # In the app itself: nothing calls PgoDump.c, so the linker would drop it from a static library.
+    target_sources(MyGameRecomp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apple/PgoDump.c")
+endif()
 set_source_files_properties(apple/FrameTiming.m apple/FramePace.m apple/TemporalUpscaler.m TARGET_DIRECTORY ps3recomp_runtime PROPERTIES COMPILE_OPTIONS "-fobjc-arc" LANGUAGE OBJC)
 set_source_files_properties(apple/RsxVolume.c TARGET_DIRECTORY ps3recomp_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/video")
@@ -74,6 +112,9 @@ get_target_property(base_sources MyGameRecomp SOURCES)
 list(FILTER base_sources EXCLUDE REGEX "/ppu_recomp_[0-9]+[.]cpp$|/spu_recomp[.]c$|/spu_workloads[.]c$")
 set_property(TARGET MyGameRecomp PROPERTY SOURCES "${base_sources}")
 option(NFS_FD_TLV "Keep the SPU job offset as a Darwin thread-local (before Build 13)" OFF)
+# Build 88 test: u128 SPU helpers as vector-typed macros in the plain lifted SPU code too, as in inFAMOUS
+# (spu_helpers_vec.h SPU_U128_VECARGS: +3.3% on the iPad there). The rc twins always have it. Same results.
+option(NFS_SPU_VECARGS "Plain lifted SPU sources: u128 helpers as vector-typed macros (arm64)" ON)
 if(NFS_FD_TLV)
     set_property(SOURCE apple/NativeSpu.c TARGET_DIRECTORY ps3recomp_runtime APPEND PROPERTY
         COMPILE_DEFINITIONS NFS_FD_TLV)
@@ -86,6 +127,8 @@ foreach(work IN LISTS PRIVATE_BUILD OTHER_BUILDS)
     endif()
     list(APPEND title_slugs "${slug}")
     file(GLOB ppu CONFIGURE_DEPENDS "${work}/title-ppu/*.cpp")
+    # Skip the "._name" files exFAT drives (the T7) write next to each source.
+    list(FILTER ppu EXCLUDE REGEX "/\\._[^/]*$")
     file(GLOB spu CONFIGURE_DEPENDS "${work}/title-spu/*/spu_recomp.c")
     file(GLOB spu_cached CONFIGURE_DEPENDS "${work}/title-spu/*/spu_recomp_rc.c")
     if(NOT ppu)
@@ -119,11 +162,22 @@ foreach(work IN LISTS PRIVATE_BUILD OTHER_BUILDS)
         list(APPEND renames "${fn}=${slug}_${fn}")
     endforeach()
     set_source_files_properties("${importer}" TARGET_DIRECTORY MyGameRecomp PROPERTIES COMPILE_DEFINITIONS "${renames}")
+    if(nfs_tvos)
+        set_property(SOURCE "${importer}" TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
+            COMPILE_OPTIONS "-include" "${CMAKE_CURRENT_SOURCE_DIR}/apple/TvImportShim.h")
+    endif()
     set_source_files_properties(${ppu} TARGET_DIRECTORY MyGameRecomp PROPERTIES COMPILE_OPTIONS "-w;-ffp-contract=off")
     set_property(SOURCE ${ppu} TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
         COMPILE_OPTIONS "-include" "${work}/title-ppu/ppu_recomp.h" "-include" "${CMAKE_CURRENT_SOURCE_DIR}/apple/PpuMemory.h")
     set_source_files_properties(${spu} ${spu_cached} TARGET_DIRECTORY MyGameRecomp PROPERTIES
         COMPILE_DEFINITIONS SPU_USE_DISPATCH_MT COMPILE_OPTIONS "-O2" INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu")
+    if(NFS_SPU_VECARGS)
+        set_property(SOURCE ${spu} TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY COMPILE_DEFINITIONS SPU_U128_VECARGS)
+    endif()
+    if(NFS_PGO STREQUAL "USE" AND NFS_PGO_TITLES AND NOT slug IN_LIST NFS_PGO_TITLES)
+        set_property(SOURCE ${ppu} ${spu} ${spu_cached} TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
+            COMPILE_OPTIONS -fno-profile-use)
+    endif()
     if(NOT NFS_FD_TLV)
         # Build 13: the job offset g_spu_frag_delta without the Darwin thread-local call (apple/SpuFragDelta.h).
         set_property(SOURCE ${spu} ${spu_cached} TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
@@ -169,8 +223,20 @@ foreach(work IN LISTS PRIVATE_BUILD OTHER_BUILDS)
                 COMPILE_OPTIONS "-include" "${CMAKE_CURRENT_SOURCE_DIR}/apple/SpuOpaqueCompare.h")
         endif()
     endforeach()
-    target_sources(MyGameRecomp PRIVATE ${ppu} ${spu} ${spu_cached} "${importer}")
+    if(NFS_LIFTED_OBJECTS)
+        target_sources(MyGameRecomp PRIVATE "${importer}")
+    else()
+        target_sources(MyGameRecomp PRIVATE ${ppu} ${spu} ${spu_cached} "${importer}")
+    endif()
 endforeach()
+if(NFS_LIFTED_OBJECTS)
+    file(GLOB_RECURSE lifted_objects "${NFS_LIFTED_OBJECTS}/*.o")
+    if(NOT lifted_objects)
+        message(FATAL_ERROR "No .o files in NFS_LIFTED_OBJECTS=${NFS_LIFTED_OBJECTS}")
+    endif()
+    set_source_files_properties(${lifted_objects} TARGET_DIRECTORY MyGameRecomp PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+    target_sources(MyGameRecomp PRIVATE ${lifted_objects})
+endif()
 set(catalog "${CMAKE_CURRENT_BINARY_DIR}/title_catalog.cpp")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_catalog.py"
     "${catalog}" ${title_slugs} COMMAND_ERROR_IS_FATAL ANY)
@@ -187,27 +253,50 @@ set_source_files_properties(apple/GameHost.mm TARGET_DIRECTORY MyGameRecomp PROP
 target_include_directories(MyGameRecomp PRIVATE "${PRIVATE_BUILD}/port-import" "${CMAKE_CURRENT_SOURCE_DIR}/apple")
 target_link_libraries(MyGameRecomp PRIVATE "-framework Foundation" "-framework CoreFoundation" "-framework QuartzCore" "-framework UniformTypeIdentifiers" z)
 add_subdirectory("../RecompGamepad" RecompGamepad)
+# Cross-device saves: iCloud or a folder the player picks (../RecompSaves).
+add_subdirectory("../RecompSaves" RecompSaves)
+set_property(SOURCE apple/GameHost.mm apple/Mobile.mm TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/RecompSaves/include")
+add_dependencies(MyGameRecomp RecompSavesArchive)
+# force_load: the conflict prompt is a Swift extension (an Objective-C category), which a plain static link drops.
+target_link_options(MyGameRecomp PRIVATE "-Wl,-force_load,$<TARGET_FILE:RecompSaves>")  # quoted: the path has spaces
+target_link_libraries(MyGameRecomp PRIVATE "-framework CloudKit")
 set_property(SOURCE apple/Mobile.mm apple/Desktop.mm TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../RecompGamepad/include")
 add_dependencies(MyGameRecomp RecompLauncherArchive)
-target_link_libraries(MyGameRecomp PRIVATE "$<TARGET_LINKER_FILE:RecompLauncherUI>" "-framework WebKit" "-framework SwiftUI" "-framework GameController")
+target_link_libraries(MyGameRecomp PRIVATE "$<TARGET_LINKER_FILE:RecompLauncherUI>" "-framework SwiftUI" "-framework GameController")
+if(NOT nfs_tvos)  # tvOS has no WebKit; its launcher uses the native screen.
+    target_link_libraries(MyGameRecomp PRIVATE "-framework WebKit")
+endif()
 execute_process(COMMAND xcrun --find swiftc OUTPUT_VARIABLE swiftc OUTPUT_STRIP_TRAILING_WHITESPACE)
 get_filename_component(swift_bin "${swiftc}" DIRECTORY)
 get_filename_component(sdk_name "${CMAKE_OSX_SYSROOT}" NAME)
 string(TOLOWER "${sdk_name}" sdk_name)
 string(REGEX REPLACE "[0-9.].*$" "" sdk_name "${sdk_name}")
 target_link_directories(MyGameRecomp PRIVATE "${swift_bin}/../lib/swift/${sdk_name}" "/usr/lib/swift")
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-    target_sources(MyGameRecomp PRIVATE apple/Mobile.mm)
+set(nfs_shell apple/Mobile.mm)
+if(nfs_tvos AND NFS_TVOS_SHELL)
+    set(nfs_shell "${NFS_TVOS_SHELL}")
+    set_property(SOURCE "${nfs_shell}" TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
+        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../RecompGamepad/include")
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR nfs_tvos)
+    target_sources(MyGameRecomp PRIVATE "${nfs_shell}")
     # Only the mobile launcher includes this UI header. Keep UI usage requirements
     # out of the compilation commands for all three titles' generated game code.
-    set_property(SOURCE apple/Mobile.mm TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
+    set_property(SOURCE "${nfs_shell}" TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
         INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:RecompGamepadCore,INTERFACE_INCLUDE_DIRECTORIES>")
     add_dependencies(MyGameRecomp RecompGamepadCore)
     target_link_libraries(MyGameRecomp PRIVATE "$<TARGET_LINKER_FILE:RecompGamepadCore>")
     target_link_libraries(MyGameRecomp PRIVATE "-framework UIKit" "-framework GameController")
     set(plist Mobile)
-    if(CMAKE_OSX_SYSROOT MATCHES "simulator|Simulator")
+    if(nfs_tvos)
+        set(plist TV)
+        set(platform AppleTVSimulator)
+        if(NOT CMAKE_OSX_SYSROOT MATCHES "simulator|Simulator")
+            set(platform AppleTVOS)
+        endif()
+    elseif(CMAKE_OSX_SYSROOT MATCHES "simulator|Simulator")
         set(platform iPhoneSimulator)
     else()
         set(platform iPhoneOS)

@@ -181,6 +181,13 @@ static void vnew_note(ppu_context* ctx, uint32_t target)
             (unsigned)ctx->thread_id, target, (uint32_t)ctx->lr, (uint32_t)ctx->gpr[3]);
 }
 """ + anchor + "    if (__builtin_expect(s_vnew, 0)) vnew_note(ctx, (uint32_t)ctx->ctr);\n")
+    # tvOS has no sbrk: treat the program break as 0 there (no chunk is skipped by the trap).
+    anchor = "uintptr_t brk_now = (uintptr_t)sbrk(0);"
+    loader = replace_one(loader, anchor, """#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
+    uintptr_t brk_now = 0;
+#else
+    """ + anchor + """
+#endif""")
     loader_path = out / "ppu_loader.cpp"
     if not loader_path.exists() or loader_path.read_text() != loader:
         loader_path.write_text(loader)
