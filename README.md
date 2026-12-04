@@ -110,8 +110,19 @@ Known issues:
 | Undercover | iPad Pro M4 | 720p | Spatial | Unlocked | 40.9 |
 | Undercover | iPad Pro M4 | 540p | Spatial | Unlocked | 46.0 |
 | Shift | iPad Pro M4 | 720p | Spatial | Unlocked | 55 |
+| ProStreet | iPhone 16 Pro | 360p | Spatial | Unlocked | 38.3 |
+| ProStreet | iPhone 16 Pro | 540p | Spatial | Unlocked | 45.2 |
+| ProStreet | iPhone 16 Pro | 720p | Spatial | Unlocked | 42.0 |
+| Carbon | iPhone 16 Pro | 360p | Spatial | Unlocked | 57.8 |
+| Carbon | iPhone 16 Pro | 540p | Spatial | Unlocked | 60.0 |
+| Carbon | iPhone 16 Pro | 720p | Spatial | Unlocked | 59.6 |
+| Undercover | iPhone 16 Pro | 360p | Spatial | Unlocked | 26.2 |
+| Undercover | iPhone 16 Pro | 540p | Spatial | Unlocked | 28.8 |
+| Undercover | iPhone 16 Pro | 720p | Spatial | Unlocked | 22.6 |
 
 Measured on 2 December 2026 with build v86, in a race (ProStreet: a quarter-mile drag), over 40 to 110 seconds each. The device was cool.
+
+The iPhone rows were measured on 2 and 3 December 2026 with builds 88 and 90, in a race. ProStreet and Undercover are held back by the phone's CPU and heat, not by the game resolution: the phone was hot in the Undercover runs, and a cooler Undercover run at 720p reached 35.5. Shift has not been measured on the iPhone yet.
 
 ## Build it yourself
 
