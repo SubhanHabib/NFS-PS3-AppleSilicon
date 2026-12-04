@@ -6,6 +6,10 @@
 #include <limits.h>
 #include <atomic>
 #include <mutex>
+#if TARGET_OS_IPHONE
+#import <UIKit/UIKit.h>  // the generated header names UIKit types (the save folder picker)
+#endif
+#import "RecompSaves-Swift.h"
 
 int nfs_guest_main(int, char **);
 static void (^onGuestStop)(NSString *);
@@ -235,8 +239,29 @@ static void *runGame(void *raw) {
     }
     return nullptr;
 }
+// Cross-device saves (RecompSaves): this game's save folder on the PS3's hard disk.
+static NSURL *saveFolder(const Game *game) {
+    NSURL *hdd = [gameLibrary() URLByAppendingPathComponent:[@"UserData" stringByAppendingPathComponent:@(game->id)]];
+    return [hdd URLByAppendingPathComponent:@"home/00000001/savedata" isDirectory:YES];
+}
+static void launchGuest(const Game *game);
+// Brings in newer saves from another device before the game opens them (asking the player when both
+// changed), sends saves out while it plays and when it stops. Without a sync folder or iCloud it starts at once.
 void startGame(const Game *game, void (^stopped)(NSString *)) {
-    onGuestStop = [stopped copy];
+    NSString *slot = [@"ps3." stringByAppendingString:@(game->id)];
+    NSURL *saves = saveFolder(game);
+    RecompSaveSync *sync = RecompSaveSync.shared;
+    if (!sync.isOn) { onGuestStop = [stopped copy]; launchGuest(game); return; }
+    onGuestStop = [^(NSString *reason) { [sync stopWatchingWithSlot:slot directory:saves]; stopped(reason); } copy];
+    [NSFileManager.defaultManager createDirectoryAtURL:saves withIntermediateDirectories:YES attributes:nil error:nil];
+    void (^go)(RecompSaveSyncResult *) = ^(RecompSaveSyncResult *result) {
+        NSLog(@"RecompSaves %@: %@", slot, result.message);
+        launchGuest(game);
+        [sync watchWithSlot:slot directory:saves every:90];
+    };
+    [sync prepareAskingWithSlot:slot directory:saves completion:go];  // asks which saves to keep when both devices changed
+}
+static void launchGuest(const Game *game) {
     nfs_cpu_log_start();
     pthread_attr_t attr;
     pthread_attr_init(&attr);
