@@ -252,19 +252,17 @@ set_source_files_properties(apple/GameHost.mm TARGET_DIRECTORY MyGameRecomp PROP
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/system")
 target_include_directories(MyGameRecomp PRIVATE "${PRIVATE_BUILD}/port-import" "${CMAKE_CURRENT_SOURCE_DIR}/apple")
 target_link_libraries(MyGameRecomp PRIVATE "-framework Foundation" "-framework CoreFoundation" "-framework QuartzCore" "-framework UniformTypeIdentifiers" z)
-add_subdirectory("../RecompGamepad" RecompGamepad)
-# Cross-device saves: iCloud or a folder the player picks (../RecompSaves).
-add_subdirectory("../RecompSaves" RecompSaves)
+add_subdirectory("../PortKit" PortKit)  # controls, launcher and cross-device saves (iCloud or a folder the player picks)
 set_property(SOURCE apple/GameHost.mm apple/Mobile.mm TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
-    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/RecompSaves/include")
-add_dependencies(MyGameRecomp RecompSavesArchive)
+    INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:PortKitSaves,INTERFACE_INCLUDE_DIRECTORIES>")
+add_dependencies(MyGameRecomp PortKitSavesArchive)
 # force_load: the conflict prompt is a Swift extension (an Objective-C category), which a plain static link drops.
-target_link_options(MyGameRecomp PRIVATE "-Wl,-force_load,$<TARGET_FILE:RecompSaves>")  # quoted: the path has spaces
+target_link_options(MyGameRecomp PRIVATE "-Wl,-force_load,$<TARGET_FILE:PortKitSaves>")  # quoted: the path has spaces
 target_link_libraries(MyGameRecomp PRIVATE "-framework CloudKit")
 set_property(SOURCE apple/Mobile.mm apple/Desktop.mm TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
-    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../RecompGamepad/include")
-add_dependencies(MyGameRecomp RecompLauncherArchive)
-target_link_libraries(MyGameRecomp PRIVATE "$<TARGET_LINKER_FILE:RecompLauncherUI>" "-framework SwiftUI" "-framework GameController")
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../PortKit/include")
+add_dependencies(MyGameRecomp PortKitLauncherArchive)
+target_link_libraries(MyGameRecomp PRIVATE "$<TARGET_LINKER_FILE:PortKitLauncher>" "-framework SwiftUI" "-framework GameController")
 if(NOT nfs_tvos)  # tvOS has no WebKit; its launcher uses the native screen.
     target_link_libraries(MyGameRecomp PRIVATE "-framework WebKit")
 endif()
@@ -278,16 +276,16 @@ set(nfs_shell apple/Mobile.mm)
 if(nfs_tvos AND NFS_TVOS_SHELL)
     set(nfs_shell "${NFS_TVOS_SHELL}")
     set_property(SOURCE "${nfs_shell}" TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
-        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../RecompGamepad/include")
+        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../PortKit/include")
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR nfs_tvos)
     target_sources(MyGameRecomp PRIVATE "${nfs_shell}")
     # Only the mobile launcher includes this UI header. Keep UI usage requirements
     # out of the compilation commands for all three titles' generated game code.
     set_property(SOURCE "${nfs_shell}" TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY
-        INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:RecompGamepadCore,INTERFACE_INCLUDE_DIRECTORIES>")
-    add_dependencies(MyGameRecomp RecompGamepadCore)
-    target_link_libraries(MyGameRecomp PRIVATE "$<TARGET_LINKER_FILE:RecompGamepadCore>")
+        INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:PortKitCore,INTERFACE_INCLUDE_DIRECTORIES>")
+    add_dependencies(MyGameRecomp PortKitCore)
+    target_link_libraries(MyGameRecomp PRIVATE "$<TARGET_LINKER_FILE:PortKitCore>")
     target_link_libraries(MyGameRecomp PRIVATE "-framework UIKit" "-framework GameController")
     set(plist Mobile)
     if(nfs_tvos)
@@ -311,7 +309,7 @@ set_target_properties(MyGameRecomp PROPERTIES OUTPUT_NAME NFSPS3 MACOSX_BUNDLE Y
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_BINARY_DIR}/Info.in"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/app")
 
-set(xmb_resources "${CMAKE_CURRENT_SOURCE_DIR}/../RecompGamepad/Sources/RecompLauncherUI/Resources/PS3Dashboard")
+set(xmb_resources "${CMAKE_CURRENT_SOURCE_DIR}/../PortKit/Sources/PortKitLauncher/Resources/PS3Dashboard")
 file(GLOB_RECURSE xmb_files CONFIGURE_DEPENDS "${xmb_resources}/*")
 foreach(resource IN LISTS xmb_files)
     file(RELATIVE_PATH rel "${xmb_resources}" "${resource}")

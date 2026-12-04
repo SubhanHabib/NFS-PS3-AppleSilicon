@@ -144,7 +144,7 @@ The **private IPA** includes ARM64 game logic translated from each included disc
 
 Use a Mac with Xcode, Python 3.10 or later, CMake 3.25 or later, Ninja and RPCS3. The build reads the ps3recomp SDK and disc import sources from the Apple Silicon inFAMOUS fork. Public revision `fe69bea5ce556fff5d6ff834c74575a97e617856` has byte-identical copies of these dependencies to the local reference checkout used for the build. Supply matching static SDL3, glslang, SPIRV-Tools and SPIRV-Cross libraries under the SDK-specific prefixes in the dependency directory. The notice generator reads the corresponding sources from its `src` folder. [Pinned reference checkout](https://github.com/username-promised-to-me-3000-years-ago/inFAMOUSreborn-AppleSilicon/tree/fe69bea5ce556fff5d6ff834c74575a97e617856)
 
-Place the shared `RecompGamepad` package beside this checkout. The iOS CMake target links its Objective-C library for touch input and portrait/Duo layout.
+Place the shared `PortKit` package beside this checkout. The iOS CMake target links its Objective-C library for touch input and portrait/Duo layout.
 
 Set the paths to your local checkouts and private inputs in your shell, then build the dependencies for the target SDK. For iPhone and iPad, the reference checkout includes this command.
 

@@ -14,9 +14,9 @@
 #include <SDL3/SDL_main.h>
 #include "rsx_metal_backend.h"
 
-#import "RecompGamepadCore.h"
-#import "RecompLauncher.h"
-#import "RecompSaves-Swift.h"  // "Sync saves" (after UIKit: the header names UIKit types)
+#import "PortKitCore.h"
+#import "PortKitLauncher.h"
+#import "PortKitSaves-Swift.h"  // "Sync saves" (after UIKit: the header names UIKit types)
 #import <WebKit/WebKit.h>
 // Build 12: the library page loops a background video. A hidden view stays in the window, so WebKit
 // kept decoding and drawing it all through play: on the iPhone its GPU and page processes used about
@@ -45,11 +45,11 @@ static NSString *const scalerKey = @"NFSUpscaler";
 // (as on PS3) or "60".
 static NSString *const rateKey = @"NFSFrameRate";
 #include "FramePace.h"
-// Touch controls layout (RecompGamepad): the library row sets the default for
+// Touch controls layout (PortKit): the library row sets the default for
 // every game; the in-game row sets this game's own choice.
 static NSString *const touchKey = @"touchLayout";
 // Performance stats in the top-left corner (RGPStatsView): "off" (default) or "on".
-// Saved as the shared package's Bool, so every app using RecompGamepad agrees.
+// Saved as the shared package's Bool, so every app using PortKit agrees.
 #define statsKey RGPPerformanceStatsKey
 #define SETTING_KEYS @[sceneKey,outputKey,scalerKey,rateKey,statsKey]
 
@@ -215,9 +215,9 @@ static void migrateRateSetting(void) {
     [rows addObject:@{@"id":touchKey, @"title":RGPTouchLayoutMenuTitle, @"group":game ? @"Controls" : @"Settings",
                       @"detail":RGPTouchLayoutDetail(game ? @(game->id) : nil), @"icon":RGPTouchLayoutMenuIcon}];
     // Saves on other devices: a folder in iCloud Drive (or Google Drive, Dropbox), the same row as PS1 and PS2.
-    if (!game && RecompSaveSync.shared.canChooseFolder)
+    if (!game && PortKitSaveSync.shared.canChooseFolder)
         [rows addObject:@{@"id":@"sync-saves", @"title":@"Sync saves", @"group":@"Settings",
-                          @"detail":RecompSaveSync.shared.settingDetail, @"icon":@"arrow.triangle.2.circlepath"}];
+                          @"detail":PortKitSaveSync.shared.settingDetail, @"icon":@"arrow.triangle.2.circlepath"}];
     return rows;
 }
 // Next value of a setting, saved. Returns the new value.
@@ -242,7 +242,7 @@ static int upscalerMode(NSString *value) {
         if ([key isEqual:@"import"]) { [owner selectOrPlay]; return; }
         if ([key isEqual:touchKey]) { RGPTouchLayoutMenuSelect(nil); [owner reloadEntries]; [owner refreshLauncher]; return; }
         if ([key isEqual:@"sync-saves"]) {
-            [RecompSaveSync.shared chooseFolderWithCompletion:^(BOOL changed) {
+            [PortKitSaveSync.shared chooseFolderWithCompletion:^(BOOL changed) {
                 Library *later = host;
                 if (changed && later) { [later reloadEntries]; [later refreshLauncher]; }
             }];
