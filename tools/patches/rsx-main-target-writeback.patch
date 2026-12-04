@@ -1,0 +1,130 @@
+--- rsx_draw_engine.c
++++ rsx_draw_engine.c
+@@ -113,6 +113,7 @@
+     u32 fb_fp;             /*   that draw's fragment program               */
+     u32 fb_frame;          /*   and its frame                              */
+     u32 used;              /* frame it was last drawn to or sampled (NFS)  */
++    int wb_dirty;          /* NFS RT_WRITEBACK: drawn since its last copy  */
+ } eng_surface;
+ 
+ typedef struct {
+@@ -303,8 +304,83 @@
+     if (!ea) return NULL;
+     if (ppu_vm_size && (u64)ea + min_bytes > ppu_vm_size) return NULL;
+     return vm_base + ea;
++}
++
++/* NFS: RT_WRITEBACK (default 0; 1 = on). A colour target in MAIN memory that
++ * is one row of at most 16 pixels is a value the game reads back on the CPU
++ * side, not a picture. Shift renders a 1x1 FP16 target into main memory on the
++ * Brands Hatch test lap (the end of a 243 -> 81 -> 27 -> 9 -> 3 -> 1 reduction;
++ * io 0x03A16B00 in one run, the address moves between runs). The engine keeps
++ * targets on the GPU only, so the game reads stale memory there. RPCS3 needs
++ * "Write Color Buffers" for this title. With RT_WRITEBACK=1 such targets are
++ * copied back to guest memory once per frame, before the frame is presented:
++ * big-endian, channels in R,G,B,A order, as the RSX stores them.
++ * Off by default: the first Mac test (4 Dec 2026) copied the values back but
++ * the race stayed dark, and the readback waits for the GPU every frame. */
++static int eng_wb_on(void)
++{
++    static int v = -1;
++    if (v < 0) {
++        const char* e = getenv("RT_WRITEBACK");
++        v = (e && *e == '1') ? 1 : 0;
++        fprintf(stderr, "[rsx engine] small main-memory target write-back %s (RT_WRITEBACK)\n",
++                v ? "ON" : "off");
++    }
++    return v;
+ }
+ 
++static int eng_wb_wanted(const eng_surface* s)
++{
++    if (s->location != RSX_LOCATION_MAIN || s->h != 1u || !s->w || s->w > 16u) return 0;
++    return s->fmt == RSX_BE_FMT_R16G16B16A16F || s->fmt == RSX_BE_FMT_R32F ||
++           s->fmt == RSX_BE_FMT_R32G32B32A32F;
++}
++
++static void eng_wb_mark(const u32* targets, u32 n_targets)
++{
++    if (!eng_wb_on()) return;
++    for (u32 i = 0; i < n_targets; i++)
++        if (eng_wb_wanted(&g.surfaces[targets[i]])) g.surfaces[targets[i]].wb_dirty = 1;
++}
++
++static void eng_wb_flush(void)
++{
++    if (!g.be->readback || !eng_wb_on()) return;
++    static unsigned logs;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        eng_surface* s = &g.surfaces[i];
++        if (!s->wb_dirty) continue;
++        s->wb_dirty = 0;
++        if (!s->handle || !eng_wb_wanted(s)) continue;
++        const u32 bpp = s->fmt == RSX_BE_FMT_R16G16B16A16F ? 8u : s->fmt == RSX_BE_FMT_R32F ? 4u : 16u;
++#if defined(__APPLE__)
++        const u32 sw = s->aw ? s->aw : s->w;
++#else
++        const u32 sw = s->w;
++#endif
++        u8 raw[64 * 16];
++        if (sw > 64u) continue;
++        g.be->readback(g.be->user, s->handle, 0, 0, sw, 1, raw, sw * bpp);
++        u8* dst = (u8*)eng_guest_ptr(NULL, s->location, s->offset, s->w * bpp);
++        if (!dst) continue;
++        const u32 word = s->fmt == RSX_BE_FMT_R16G16B16A16F ? 2u : 4u;
++        for (u32 x = 0; x < s->w; x++) {
++            const u8* px = raw + (size_t)(x * sw / s->w) * bpp;
++            u8* out = dst + (size_t)x * bpp;
++            for (u32 b = 0; b < bpp; b += word)
++                for (u32 k = 0; k < word; k++) out[b + k] = px[b + word - 1u - k];
++        }
++        static unsigned nwb; static u32 last_off = 0xFFFFFFFFu;
++        nwb++;
++        if (logs < 8 || (logs < 32 && s->offset != last_off) || (logs < 160 && nwb % 1200u == 0u)) {
++            logs++; last_off = s->offset;
++            fprintf(stderr, "[rsx engine] write-back f%u s%u main off=%08X %ux1 fmt=%d bytes %02X%02X %02X%02X %02X%02X %02X%02X\n",
++                    g.frames, i, s->offset, s->w, (int)s->fmt,
++                    dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7]);
++        }
++    }
++}
++
+ static u64 eng_fnv1a(const void* data, u32 n, u64 hash)
+ {
+     const u8* p = (const u8*)data;
+@@ -826,6 +902,7 @@
+     (void)real_w; (void)real_h;
+     s->handle = handle;
+     s->cwritten = 0;
++    s->wb_dirty = 0;
+ #if defined(__APPLE__)
+     s->ccleared = 0;
+ #endif
+@@ -5345,8 +5422,10 @@
+     if (!pipeline_is_fixed) g.guest_draws++;
+ 
+     /* COLOR_MASK keeps one byte per channel (A R G B, high to low). */
+-    if (rs.color_mask & 0x01010101u)
++    if (rs.color_mask & 0x01010101u) {
+         for (u32 i = 0; i < n_targets; i++) g.surfaces[targets[i]].cwritten = 1;
++        eng_wb_mark(targets, n_targets);
++    }
+ #if defined(__APPLE__)
+     if (zslot != ENG_INVALID && eng_rscale_zfix() &&
+         ((rs.depth_test && rs.depth_write) || (rs.stencil_enable && (rs.s_write_mask & 0xFFu))))
+@@ -5389,6 +5468,7 @@
+         /* Remembered for the ZS_CWRITTEN rule (cleared = written). */
+         for (u32 i = 0; i < n_targets; i++) g.surfaces[targets[i]].ccleared = 1;
+ #endif
++        eng_wb_mark(targets, n_targets);
+     }
+     if (mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) {
+         rsx_dsp_surface sf;
+@@ -5471,6 +5551,7 @@
+                     g.surfaces[i].w, g.surfaces[i].h, g.surfaces[i].handle);
+     }
+     g.last_present_surface = target;
++    eng_wb_flush();
+     g.be->present(g.be->user, g.surfaces[target].handle);
+     if (ENG_TRACING()) { eng_trace_pass_boundary(1); eng_dump_surfaces(); }
+     eng_trace_tick(g.frames);
