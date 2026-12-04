@@ -44,6 +44,9 @@ static void log_core_split(unsigned secs)
         fprintf(stderr, "[nfs-cpu] process %.0f%%: P cores %.0f%% / E cores %.0f%% (100 = one core)\n",
                 100.0 * all / wall, 100.0 * p / wall, 100.0 * (all - p) / wall);
     }
+    /* Memory as iOS/tvOS count it against the app's limit (tvOS: 2 GB per app). */
+    fprintf(stderr, "[nfs-cpu] memory %.0f MB, peak %.0f MB\n",
+            r.ri_phys_footprint / 1048576.0, r.ri_lifetime_max_phys_footprint / 1048576.0);
     prev = r;
     have_prev = 1;
 }
