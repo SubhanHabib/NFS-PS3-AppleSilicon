@@ -16,6 +16,7 @@
 
 #import "RecompGamepadCore.h"
 #import "RecompLauncher.h"
+#import "RecompSaves-Swift.h"  // "Sync saves" (after UIKit: the header names UIKit types)
 #import <WebKit/WebKit.h>
 // Build 12: the library page loops a background video. A hidden view stays in the window, so WebKit
 // kept decoding and drawing it all through play: on the iPhone its GPU and page processes used about
@@ -32,6 +33,7 @@ static BOOL launcherKeep(void) {
 extern "C" void nfs_frame_clock_set_paused(int paused);
 extern "C" int nfs_frame_clock_parked(void);
 extern "C" void cellPad_set_touch_state(int on, unsigned buttons, unsigned lx, unsigned ly, unsigned rx, unsigned ry);
+extern "C" void ps3recomp_pad_set_touch_triggers(unsigned l2, unsigned r2);   // analog racing pedals
 // Graphics settings while the game runs (tools/patches/rsx-live-render-scale.patch,
 // tools/patches/metal-live-upscaler.patch). Both are taken at the next frame.
 extern "C" void rsx_engine_set_render_scale(double percent);
@@ -116,16 +118,28 @@ static void migrateRateSetting(void) {
 @end
 @implementation MetalSurface
 + (Class)layerClass { return CAMetalLayer.class; }
+// The drawable is sized in the screen's pixels. The in-game menu covers the
+// game and takes this view out of the window while it is open. A setting
+// changed there used to size the drawable with no screen, so at 1x: the
+// screen's size in points (874 x 402 on an iPhone 16 Pro), a third of its
+// pixels each way, stretched to fill it. Every game resolution then looked
+// the same. Off the window, wait until the view is back (didMoveToWindow).
 - (void)layoutSubviews {
     [super layoutSubviews];
     CAMetalLayer *layer = (CAMetalLayer *)self.layer;
-    CGFloat scale = self.window.screen.scale ?: self.contentScaleFactor;
+    UIScreen *screen = self.window.windowScene.screen;
+    if (!screen) return;
+    CGFloat scale = screen.scale;
     CGSize size = CGSizeMake(self.bounds.size.width * scale, self.bounds.size.height * scale);
     if (size.width <= 0 || size.height <= 0) return;
     CGFloat gameWidth = MIN(size.width, size.height * 16.0 / 9.0);
     CGFloat ratio = self.outputWidthLimit > 0 ? MIN(1, self.outputWidthLimit / gameWidth) : 1;
     CGSize pixels = CGSizeMake(round(size.width * ratio), round(size.height * ratio));
     if (!CGSizeEqualToSize(layer.drawableSize, pixels)) layer.drawableSize = pixels;
+}
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) [self setNeedsLayout];
 }
 @end
 
@@ -141,7 +155,7 @@ static void migrateRateSetting(void) {
 @property(nonatomic,strong) MetalSurface *surface;
 @property(nonatomic,strong) RGPControllerView *pad;
 @property(nonatomic,strong) RGPStatsView *stats;
-@property(nonatomic) BOOL menuOpen, hasGamepad;
+@property(nonatomic) BOOL menuOpen, hasGamepad, quitArmed;
 @property(nonatomic,copy) NSString *touchOverride;
 @end
 @implementation Library
@@ -200,6 +214,10 @@ static void migrateRateSetting(void) {
     }
     [rows addObject:@{@"id":touchKey, @"title":RGPTouchLayoutMenuTitle, @"group":game ? @"Controls" : @"Settings",
                       @"detail":RGPTouchLayoutDetail(game ? @(game->id) : nil), @"icon":RGPTouchLayoutMenuIcon}];
+    // Saves on other devices: a folder in iCloud Drive (or Google Drive, Dropbox), the same row as PS1 and PS2.
+    if (!game && RecompSaveSync.shared.canChooseFolder)
+        [rows addObject:@{@"id":@"sync-saves", @"title":@"Sync saves", @"group":@"Settings",
+                          @"detail":RecompSaveSync.shared.settingDetail, @"icon":@"arrow.triangle.2.circlepath"}];
     return rows;
 }
 // Next value of a setting, saved. Returns the new value.
@@ -223,6 +241,13 @@ static int upscalerMode(NSString *value) {
         if (!owner || owner.running || owner.fraction || owner.presentedViewController) return;
         if ([key isEqual:@"import"]) { [owner selectOrPlay]; return; }
         if ([key isEqual:touchKey]) { RGPTouchLayoutMenuSelect(nil); [owner reloadEntries]; [owner refreshLauncher]; return; }
+        if ([key isEqual:@"sync-saves"]) {
+            [RecompSaveSync.shared chooseFolderWithCompletion:^(BOOL changed) {
+                Library *later = host;
+                if (changed && later) { [later reloadEntries]; [later refreshLauncher]; }
+            }];
+            return;
+        }
         if ([SETTING_KEYS containsObject:key]) {
             [owner cycleSetting:key];
             [owner reloadEntries]; [owner refreshLauncher]; return;
@@ -313,6 +338,7 @@ static int upscalerMode(NSString *value) {
     self.pad.backgroundColor = layout.separate ? [UIColor colorWithWhite:0.065 alpha:1] : UIColor.clearColor;
     [self updatePadVisibility];
     [self placeStats];
+    [self updateStatsDetail];
 }
 // The stats sit in the top-left corner of the game area, inside the safe area.
 // They take no touches, so the controls under them still work.
@@ -395,6 +421,12 @@ static int upscalerMode(NSString *value) {
                                 RGPPlayStationAxis(lx), RGPPlayStationAxis(ly),
                                 RGPPlayStationAxis(rx), RGPPlayStationAxis(ry));
     };
+    // Racing pedals are analog: L2/R2 follow how high the finger is.
+    self.pad.onPressure = ^(const uint8_t *libretro) {
+        uint8_t ps[16];
+        RGPPlayStationPressure(libretro, ps);
+        ps3recomp_pad_set_touch_triggers(ps[8], ps[9]);
+    };
     // The pad shows this game's saved layout and follows the menus.
     [self.pad followSavedLayoutForTitle:self.selected ? @(self.selected->id) : nil];
     __weak Library *host = self;
@@ -462,6 +494,7 @@ static int upscalerMode(NSString *value) {
 - (void)showGameMenu {
     if (self.menuOpen || self.presentedViewController) return;
     self.menuOpen = YES;
+    self.quitArmed = NO;
     [self updatePadVisibility];
     __weak Library *host = self;
     __block __weak UIViewController *shown = nil;
@@ -469,8 +502,27 @@ static int upscalerMode(NSString *value) {
     void (^action)(NSString *) = ^(NSString *key) {
         Library *owner = host;
         if (!owner) return;
+        // Quit asks for a second tap within 4 seconds. GameHost cannot stop a running game,
+        // so quitting closes the app; opening it again shows the library.
+        if ([key isEqual:@"quit"]) {
+            if (owner.quitArmed) {
+                [NSUserDefaults.standardUserDefaults synchronize];
+                _exit(0);
+            }
+            owner.quitArmed = YES;
+            void (^again)(NSString *) = weakAction;
+            if (shown && again) RGPUpdateLauncher((__bridge void *)shown, [owner gameMenuModel], again);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                Library *later = host;
+                if (!later.quitArmed) return;
+                later.quitArmed = NO;
+                void (^next)(NSString *) = weakAction;
+                if (shown && next) RGPUpdateLauncher((__bridge void *)shown, [later gameMenuModel], next);
+            });
+            return;
+        }
         if (![SETTING_KEYS containsObject:key] && ![key isEqual:touchKey]) {
-            [owner dismissViewControllerAnimated:NO completion:^{ host.menuOpen = NO; [host updatePadVisibility]; }];
+            [owner closeGameMenu];
             return;
         }
         [owner applyNextSetting:key];
@@ -482,6 +534,15 @@ static int upscalerMode(NSString *value) {
     shown = menu;
     menu.modalPresentationStyle = UIModalPresentationFullScreen;
     [self presentViewController:menu animated:NO completion:nil];
+}
+- (void)closeGameMenu {
+    if (!self.presentedViewController) return;
+    __weak Library *host = self;
+    [self dismissViewControllerAnimated:NO completion:^{
+        host.menuOpen = NO;
+        [host updatePadVisibility];
+        [host updateStatsDetail];
+    }];
 }
 // Each change is saved and applied to the running game at its next frame.
 - (void)applyNextSetting:(NSString *)key {
@@ -512,23 +573,39 @@ static int upscalerMode(NSString *value) {
 // NFS_GFX_TEST_SECS=<n> (automated tests only): every n seconds, step one
 // graphics setting through the same path as the in-game menu. With
 // NFS_GFX_TEST_FILE=<path>, the steps wait until that file exists.
+// NFS_GFX_TEST_MENU=1: each step opens the in-game menu, changes the setting
+// there and closes the menu, as a player does. The menu covers the game, which
+// takes the game view out of the window while it is open. These steps leave
+// every setting as it was.
 - (void)startSettingsTest {
     NSDictionary *env = NSProcessInfo.processInfo.environment;
     double every = [env[@"NFS_GFX_TEST_SECS"] doubleValue];
     if (every <= 0) return;
     NSString *trigger = env[@"NFS_GFX_TEST_FILE"];
-    NSArray *steps = @[sceneKey, sceneKey, sceneKey, sceneKey, scalerKey, scalerKey, scalerKey, outputKey, outputKey];
+    BOOL viaMenu = [env[@"NFS_GFX_TEST_MENU"] isEqual:@"1"];
+    NSArray *steps = viaMenu ? @[outputKey, outputKey, sceneKey, sceneKey, sceneKey, sceneKey, scalerKey, scalerKey]
+                             : @[sceneKey, sceneKey, sceneKey, sceneKey, scalerKey, scalerKey, scalerKey, outputKey, outputKey];
     __block NSUInteger step = 0;
     __weak Library *host = self;
     [NSTimer scheduledTimerWithTimeInterval:every repeats:YES block:^(NSTimer *timer) {
         if (!host || step >= steps.count) { [timer invalidate]; return; }
         if (trigger.length && ![NSFileManager.defaultManager fileExistsAtPath:trigger]) return;
-        [host applyNextSetting:steps[step++]];
+        NSString *key = steps[step++];
+        if (!viaMenu) { [host applyNextSetting:key]; return; }
+        [host showGameMenu];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [host applyNextSetting:key];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [host closeGameMenu];
+            });
+        });
     }];
 }
 - (NSDictionary *)gameMenuModel {
     NSMutableArray *items = [NSMutableArray arrayWithObject:@{@"id":@"resume", @"title":@"Return to game", @"icon":@"play.fill"}];
     [items addObjectsFromArray:[self settingRows:self.selected]];
+    [items addObject:@{@"id":@"quit", @"title":self.quitArmed ? @"Tap again to quit" : @"Quit game",
+                       @"detail":@"Closes the app. Open it again for the library.", @"icon":@"xmark.circle"}];
     return @{@"title":@(self.selected->title), @"menu":@YES, @"items":items};
 }
 @end
