@@ -1401,6 +1401,37 @@ spu_lifted_fn spu_plug_lookup(spu_context *ctx, uint32_t pc) {
     return nfs_plug_lookup_body(ctx, pc);
 }
 
+/* Rivals: the SPU job kernel's start-up code (LS 0x80..0x228) sits where it later loads its jobs (LS 0x80).
+   A job's computed jump into its own code (turboScatter's store run: bi to 0x218) found the kernel's function
+   at that address first and restarted the kernel, which then sent its "ready" event to port 0 and the PPU
+   waited forever. tools/hint_lookups.py registers this guard at those addresses before the kernel's own
+   entries (the registry serves the first entry), with the kernel's functions: it runs the job whose code is
+   loaded there (spu_plug_lookup compares the bytes) and else the kernel's function. One guarded image. */
+#define NFS_GUARD_MAX 64
+extern void spu_register_function(uint32_t addr, spu_lifted_fn fn);
+extern spu_lifted_fn spu_rc_select(spu_lifted_fn);
+static uint32_t nfs_guard_addr[NFS_GUARD_MAX];
+static spu_lifted_fn nfs_guard_fn[NFS_GUARD_MAX];
+static int nfs_guard_n;
+static void nfs_image_guard(spu_context *ctx) {
+    const uint32_t pc = ctx->pc & 0x3fffc;
+    spu_lifted_fn fn = spu_plug_lookup(ctx, pc);
+    if (!fn) {
+        for (int i = 0; i < nfs_guard_n; i++)
+            if (nfs_guard_addr[i] == pc) { fn = spu_rc_select(nfs_guard_fn[i]); break; }
+        if (!fn) { spu_interp_run(ctx, pc); return; }
+    }
+    __attribute__((musttail)) return fn(ctx);
+}
+void nfs_guard_image_fns(const uint32_t *addr, spu_lifted_fn const *fn, int n) {
+    for (int i = 0; i < n && nfs_guard_n < NFS_GUARD_MAX; i++) {
+        nfs_guard_addr[nfs_guard_n] = addr[i];
+        nfs_guard_fn[nfs_guard_n++] = fn[i];
+        spu_register_function(addr[i], nfs_image_guard);
+    }
+    fprintf(stderr, "[nfs] SPU job area guard on %d image functions (a loaded job wins there)\n", nfs_guard_n);
+}
+
 void spu_dispatch(spu_context *ctx, uint32_t target) {
     target &= 0x3fffc;
     spu_lifted_fn fn = spu_lifted_lookup(ctx, target);
