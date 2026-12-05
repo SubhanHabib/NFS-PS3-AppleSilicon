@@ -146,7 +146,8 @@ foreach(work IN LISTS PRIVATE_BUILD OTHER_BUILDS)
         endif()
     endforeach()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/spin_hints.py"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tools/guest_sjlj.py" "${CMAKE_CURRENT_SOURCE_DIR}/apple/GuestSjlj.h")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/guest_sjlj.py" "${CMAKE_CURRENT_SOURCE_DIR}/tools/title_fixes.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/apple/GuestSjlj.h")
     set(ppu ${ppu_hinted})
     # The same file, with its SPU job lookups also passed as a table (tools/hint_lookups.py, apple/NativeSpu.c).
     set(workloads "${CMAKE_CURRENT_BINARY_DIR}/title-spu-${slug}/spu_workloads.c")

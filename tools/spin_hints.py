@@ -7,7 +7,8 @@ PS3 wait loops pause with long blocks of "or 31,31,31" (db8cyc: hold this hardwa
 other thread on the core runs). The lifter emits each as "ctx->gpr[31] = ctx->gpr[31] | ctx->gpr[31];",
 a no-op on the host, so the loop spins a whole core. Each block of 8 or more becomes
 nfs_ppu_spin_hint(), which backs off (spin, then yield, then short sleeps).
-The same copies also get the guest setjmp/longjmp rewrite (tools/guest_sjlj.py, apple/GuestSjlj.cpp).
+The same copies also get the guest setjmp/longjmp rewrite (tools/guest_sjlj.py, apple/GuestSjlj.cpp)
+and the per-title fixes in tools/title_fixes.py.
 Files with such a block are copied to OUTDIR with the change; the others are used as they are.
 Prints the source list to build (CMake list). The private inputs are only read. A copy is
 rewritten only when its text changes, so builds stay incremental.
@@ -17,6 +18,7 @@ import sys
 from pathlib import Path
 
 import guest_sjlj
+import title_fixes
 
 out_dir = Path(sys.argv[1])
 HINT = b'ctx->gpr[31] = ctx->gpr[31] | ctx->gpr[31];'
@@ -44,6 +46,9 @@ for name in sys.argv[2:]:
     if HINT in new and BLOCK.search(new):
         new = BLOCK.sub(lambda m: m.group(1) + b'nfs_ppu_spin_hint(); /* %d x "or 31,31,31" */\n' % m.group(0).count(HINT), new)
         decl += b'extern "C" void nfs_ppu_spin_hint(void);\n'
+    new, fixed = title_fixes.apply(new)
+    if fixed:
+        decl += title_fixes.DECL
     if any(n in new for n in names):
         new, s, w = guest_sjlj.rewrite(new, callees, longjmps)
         sites += s
