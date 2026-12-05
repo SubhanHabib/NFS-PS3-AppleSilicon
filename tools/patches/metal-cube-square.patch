@@ -1,0 +1,29 @@
+--- source
++++ source
+@@ -1193,6 +1193,14 @@
+     td.pixelFormat       = bc ? MTLPixelFormatRGBA8Unorm : texfmt_to_metal(lv[0].tl.fmt);
+     td.width             = w;
+     td.height            = h;
++    /* A cube must be square. Rivals sets the cube bit on a non-square texture
++     * once a level loads; Metal aborts on it, so size it to the longer side
++     * (faces are uploaded at w x h into the corner). */
++    if (cube && w != h) {
++        static int _ns = 0;
++        if (_ns++ < 4) fprintf(stderr, "[rsx metal] non-square cube %ux%u fmt=0x%02X: made square\n", w, h, fmt);
++        td.width = td.height = (w > h ? w : h);
++    }
+     td.mipmapLevelCount  = nlv;
+     td.usage             = MTLTextureUsageShaderRead;
+     /* The crossbar's selectors arrive in its own field order A,R,G,B; the
+@@ -3290,6 +3298,11 @@
+     td.pixelFormat      = bc ? MTLPixelFormatRGBA8Unorm : eng_pixel_format(fmt);
+     td.width            = w;
+     td.height           = h;
++    if (type == MTLTextureTypeCube && w != h) {   /* a cube must be square */
++        static int _ns = 0;
++        if (_ns++ < 4) fprintf(stderr, "[rsx metal] engine non-square cube %ux%u: made square\n", w, h);
++        td.width = td.height = (w > h ? w : h);
++    }
+     td.depth            = depth;
+     td.mipmapLevelCount = mips ? mips : 1;
+     td.usage            = MTLTextureUsageShaderRead;

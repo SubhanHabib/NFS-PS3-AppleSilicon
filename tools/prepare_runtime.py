@@ -238,7 +238,7 @@ static int gstack_oob(uint32_t a, uint32_t n)
         ("rsx_draw_engine.h", "libs/video/rsx_draw_engine.h", "rsx-volume-interface.patch"),
         ("rsx_draw_engine.c", "libs/video/rsx_draw_engine.c", "rsx-volume-engine.patch", "rsx-scanout-timing.patch", "rsx-sampled-textures.patch", "rsx-live-render-scale.patch", "rsx-rscale-zfix.patch", "rsx-fp-gamma.patch", "rsx-surface-recycle.patch", "rsx-main-target-writeback.patch", "rsx-trace-arm.patch"),
         ("rsx_fp_decompiler.c", "libs/video/rsx_fp_decompiler.c", "rsx-volume-shader.patch"),
-        ("rsx_metal_backend.m", "libs/video/rsx_metal_backend.m", "rsx-volume-metal.patch", "metal-ordered-scanout.patch", "metal-surface-views.patch", "metal-stencil-view.patch", "metal-temporal.patch", "metal-shader-cache.patch", "metal-live-upscaler.patch", "metal-frame-pace.patch", "metal-present-diag.patch", "metal-gpu-errors.patch"),
+        ("rsx_metal_backend.m", "libs/video/rsx_metal_backend.m", "rsx-volume-metal.patch", "metal-ordered-scanout.patch", "metal-surface-views.patch", "metal-stencil-view.patch", "metal-temporal.patch", "metal-shader-cache.patch", "metal-live-upscaler.patch", "metal-frame-pace.patch", "metal-present-diag.patch", "metal-gpu-errors.patch", "metal-cube-square.patch"),
         ("rsx_dispatch.c", "libs/video/rsx_dispatch.c", "rsx-multisample-surface.patch"),
         ("rsx_texture_layout.c", "libs/video/rsx_texture_layout.c", "rsx-y16x16-float-remap.patch"),
         ("cellGcmSys.c", "libs/video/cellGcmSys.c", "gcm-flip-ring.patch", "gcm-explicit-address.patch",
@@ -421,6 +421,41 @@ void spu_mfc_release_stack_below(const void* top) { (void)top; }
             text = replace_one(text, anchor, anchor.replace("{\n", "{\n              " + fence + "\n"))
             anchor = "memcpy(ls, mem, MFC_ATOMIC_LINE);              /* line -> local store */"
             text = replace_one(text, anchor, anchor + "\n        " + fence)
+            # A CRT exit builds its `stop` on the stack, in high local store. A branch into the first
+            # 0x200 bytes lands on data (Rivals' job kernel keeps its 128-byte parameter block at LS 0),
+            # so it is a bad branch, not an exit: name where it came from before the thread ends.
+            anchor = "            if ((w >> 21) == 0u) {                 /* stop / stopd */\n"
+            text = replace_one(text, anchor, anchor + """                if (p0 < 0x200u) {
+                    static int _nb = 0;
+                    if (_nb++ < 4) {
+                        extern unsigned spu_recent_pcs(uint32_t*, unsigned);
+                        uint32_t rp[32]; unsigned rn = spu_recent_pcs(rp, 32);
+                        fprintf(stderr, "[spu] img=%d low-LS branch to 0x%05X (word 0x%08X) lr=0x%05X r10=0x%05X r3=0x%08X\\n      recent:",
+                                ctx->image_id, p0, w, ctx->gpr[0]._u32[0] & SPU_LS_MASK, ctx->gpr[10]._u32[0] & SPU_LS_MASK,
+                                ctx->gpr[3]._u32[0]);
+                        for (unsigned q = 0; q < rn; q++) fprintf(stderr, " 0x%05X", rp[q]);
+                        fprintf(stderr, "\\n      gpr:");
+                        for (int r = 1; r < 16; r++) fprintf(stderr, " r%d=%08X", r, ctx->gpr[r]._u32[0]);
+                        for (int r = 16; r < 128; r++)
+                            if (ctx->gpr[r]._u32[0]) fprintf(stderr, " r%d=%08X", r, ctx->gpr[r]._u32[0]);
+                        fprintf(stderr, "\\n      resident_ovl=%d", (int)ctx->resident_ovl);
+                        { static const uint32_t at[] = { 0x00000u, 0x00080u, 0x3EF80u, 0x3EF90u, 0x3EFD0u };
+                          for (unsigned k = 0; k < sizeof at / sizeof at[0]; k++) {
+                              fprintf(stderr, "\\n      LS[0x%05X]:", at[k]);
+                              for (uint32_t o = 0; o < 32; o += 4)
+                                  fprintf(stderr, " %02X%02X%02X%02X", ctx->ls[at[k]+o], ctx->ls[at[k]+o+1],
+                                          ctx->ls[at[k]+o+2], ctx->ls[at[k]+o+3]);
+                          } }
+                        fprintf(stderr, "\\n");
+                        { const char* d = getenv("SPU_LOWBR_DUMP");   /* <dir>: write the whole LS */
+                          if (d) { char pth[1024]; snprintf(pth, sizeof pth, "%s/lowbr-ls-%d.bin", d, _nb);
+                                   FILE* f = fopen(pth, "wb");
+                                   if (f) { fwrite(ctx->ls, 1, SPU_LS_SIZE, f); fclose(f);
+                                            fprintf(stderr, "      LS written to %s\\n", pth); } } }
+                        fflush(stderr);
+                    }
+                }
+""")
             # The guest observes elapsed decrementer ticks. Darwin's continuous
             # raw clock advances through sleep and avoids a wall-clock conversion
             # on each SPU channel poll. SDK checkpoint timestamps use POSIX time.

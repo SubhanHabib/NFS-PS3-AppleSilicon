@@ -30,10 +30,75 @@ CACHED_JOB_OFFSETS = {
 # These twins go through nfs_snd_rc_select (apple/NativeSpu.c): default on (Build 15, exact check passed with apple/SpuOpaqueCompare.h), NFS_SND_RC=0 off.
 SND_RC_OFFSETS = {"undercover": SND_RC}
 
+# Source fixes for single lifted jobs, keyed by the job's EBOOT offset: (old line, new lines).
+# Rivals' MeshScatteringJob (0x1725C00) sometimes DMAs in a mesh object whose array count is
+# garbage (~0x30000000, with a null pointer). It then sizes a GET by that count and loops 16 KB
+# DMAs round local store, wiping its own stack, and the worker dies. A count whose array cannot
+# fit in local store is treated as empty, and the object is logged.
+_RV_SCATTER_COUNT = "        ctx->gpr[6] = spu_rotqby(ctx->gpr[42], ctx->gpr[43]);\n        ctx->gpr[41] = spu_clgti(ctx->gpr[6], 1);\n"
+JOB_SOURCE_FIXES = {
+    "rivals": {0x1725C00: [(_RV_SCATTER_COUNT, _RV_SCATTER_COUNT.replace(
+        "        ctx->gpr[41]",
+        """        if (ctx->gpr[6]._u32[0] > 0x10000u) {   /* JOB_SOURCE_FIXES: no room for this array */
+            static int _n = 0;
+            if (_n++ < 4) {
+                const uint32_t o = ctx->gpr[44]._u32[0] & 0x3FFF0u;
+                fprintf(stderr, "[nfs] MeshScatteringJob: object at LS 0x%05X has count 0x%08X; skipped\\n     ",
+                        ctx->gpr[44]._u32[0] & 0x3FFFFu, ctx->gpr[6]._u32[0]);
+                for (uint32_t k = 0; k < 208; k += 4)
+                    fprintf(stderr, " %02X%02X%02X%02X%s", ctx->ls[(o+k)&0x3FFFFu], ctx->ls[(o+k+1)&0x3FFFFu],
+                            ctx->ls[(o+k+2)&0x3FFFFu], ctx->ls[(o+k+3)&0x3FFFFu], (k % 64) == 60 ? "\\n     " : "");
+                fprintf(stderr, "\\n");
+            }
+            ctx->gpr[6]._u32[0] = 0;
+        }
+        ctx->gpr[41]""", 1)),
+        # Skipping the bad object only moves the failure: the job then halts on the next one, so its
+        # input list itself is wrong (root cause still open). Until that is found, main (job offset
+        # 0x2D58) returns at once and nothing is scattered (no grass or rocks). NFS_MESH_SCATTER=1 runs it.
+        ("        ctx->gpr[0] = spu_link((0x2D68u + _rd)); { int32_t _si = (int32_t)ctx->image_id; ctx->host_depth++; g_spu_frag_delta = _rd; rivals_job51_spu_func_000025E0(ctx);",
+         "        { static int _on = -1; if (_on < 0) { const char* e = getenv(\"NFS_MESH_SCATTER\"); _on = e && *e == '1'; }\n"
+         "          if (!_on) { ctx->pc = (0x2D68u + _rd); g_spu_frag_delta = _rd; SPU_XFER(ctx, rivals_job51_spu_func_00002D68); } }   /* JOB_SOURCE_FIXES */\n"
+         "        ctx->gpr[0] = spu_link((0x2D68u + _rd)); { int32_t _si = (int32_t)ctx->image_id; ctx->host_depth++; g_spu_frag_delta = _rd; rivals_job51_spu_func_000025E0(ctx);")]},
+}
+
 # Titles whose FMOD mixer (an SPU thread) copies codec and DSP plugins into its own local store at run time
 # and calls them there. Shift's mixer puts PS3_codec_mpeg_init at LS 0x21C00, not at its link address 0x80.
 FMOD_PLUGIN_TITLES = {"shift"}
 SPU_MACHINE = 23
+
+# Header-less SPU code blobs that a job DMAs into its local store and calls through a function pointer,
+# listed in the EBOOT by a table of (guest address, size) pairs: (table offset, count).
+# Rivals' LightTileJob loads one of eight light kernels at LS 0x1AF00 and calls it (bisl at LS 0x67C4).
+CODE_TABLES = {"rivals": [(0x1876180, 8)]}
+
+# Titles whose job manager also loads jobs on 16-byte boundaries: it takes space for a second job from a
+# 16-byte bump allocator (Rivals job 0 at LS 0x2B0). Rivals loaded "dctcodec_deltatrajectorynode"
+# (0x175CA00) at LS 0x3F70, after job 0, and the 128-byte buckets missed its entry at 0x3FC0.
+SMALL_ALIGN_TITLES = {"rivals": 16}
+
+
+def code_tables(elf, slug):
+    """The blobs of CODE_TABLES as relocatable jobs: code at 0, checked from 0, loaded on any 16-byte boundary."""
+    found = []
+    for table, count in CODE_TABLES.get(slug, ()):
+        for k in range(count):
+            va, size = struct.unpack_from(">II", elf, table + 8 * k)
+            offset = file_offset(elf, va, size)
+            if not size or size % 4 or offset % 16:
+                raise ValueError(f"Unexpected code blob 0x{va:x} in table 0x{table:x}.")
+            found.append((offset, None, size, 0, 0, 0, 16))
+    return found
+
+
+def file_offset(elf, va, size):
+    table = struct.unpack_from(">Q",elf,32)[0]
+    stride, count = struct.unpack_from(">HH",elf,54)
+    for i in range(count):
+        kind, _, file, base, _, n, _, _ = struct.unpack_from(">II6Q",elf,table+i*stride)
+        if kind == 1 and base <= va and va + size <= base + n:
+            return file + va - base
+    raise ValueError("SPU code blob outside the PPU load segments.")
 
 
 def fmod_plugins(elf):
@@ -538,17 +603,30 @@ def lift_job_manager(work, sdk, slug):
     cached_sources = {}
     jobs = jobs_for(slug, elf)
     plugins = fmod_plugins(elf) if slug in FMOD_PLUGIN_TITLES else []
-    for i, job in enumerate(jobs + plugins):
+    blobs = code_tables(elf, slug)
+    for i, job in enumerate(jobs + plugins + blobs):
         offset, origin, size, entry = job[:4]
         # Retain the name of the initial target across incremental builds.
-        name = slug+"_job" + (str(i) if i else "") if i < len(jobs) else f"{slug}_fmod{i - len(jobs)}"
+        if i < len(jobs):
+            name = slug+"_job" + (str(i) if i else "")
+        elif i < len(jobs) + len(plugins):
+            name = f"{slug}_fmod{i - len(jobs)}"
+        else:
+            name = f"{slug}_code{i - len(jobs) - len(plugins)}"
         dest = work/"title-spu"/name
         dest.mkdir(exist_ok=True)
         code = elf[offset:offset+size]
         base = origin or 0
         first = base + (job[4] if len(job) > 4 else code_start(elf, offset))
         check = job[5] if len(job) > 5 else first - base
-        align = job[6] if len(job) > 6 else 128
+        if slug in RELATIVE_SWITCH_TITLES and len(job) <= 5 and any(
+                code[a:a + 16] == bytes(16) for a in range(check & ~15, min(check + 128, entry), 16)):
+            # The job manager job (Rivals: job 0) keeps a table of service pointers between its header
+            # and its entry, zero in the ELF and filled in at run time. Checking those bytes made the
+            # lookup miss once the table was filled (Rivals: "Missing native SPU code at 0x2b0",
+            # reached through the table). Check from the entry instead.
+            check = entry & ~15
+        align = job[6] if len(job) > 6 else SMALL_ALIGN_TITLES.get(slug, 128)
         va = guest_address(elf, offset, size)
         detected, _ = detect_functions(code, base_override=base, raw=True, verbose=False)
         insns = disassemble_spu(code,base)
@@ -583,6 +661,10 @@ def lift_job_manager(work, sdk, slug):
         (dest/"spu_recomp.h").write_text(lifter.emit_header())
         src = lifter.emit_source("spu_recomp.h")
         src = '#include <stdint.h>\nextern _Thread_local uint32_t g_spu_frag_delta;\n' + src
+        for old, new in JOB_SOURCE_FIXES.get(slug, {}).get(offset, ()):
+            if src.count(old) != 1:
+                raise SystemExit(f"{name}: source fix does not match exactly once ({src.count(old)})")
+            src = '#include <stdio.h>\n#include <stdlib.h>\n' + src.replace(old, new)
         selected = offset in CACHED_JOB_OFFSETS.get(slug, ())
         if selected:
             cached_sources[name] = src
