@@ -14,6 +14,7 @@
 int nfs_guest_main(int, char **);
 static void (^onGuestStop)(NSString *);
 extern "C" void nfs_cpu_log_start(void);
+extern "C" volatile int64_t g_ss_clock_off_ns;   // ps3recomp sys_timer.c: offset of every guest clock
 static std::atomic<bool> didStop;
 static std::mutex frameQosLock;
 static pthread_t frameThread;
@@ -168,8 +169,19 @@ static void *runGame(void *raw) {
             setenv("NFS_FRAME_QOS", "1", 0);
         }
         // Hot Pursuit, Most Wanted (2012) and Rivals wait for a frame in a usleep loop; their vblank handlers release the RSX.
-        if (strcmp(game->id, "BLES00950") == 0 || strcmp(game->id, "BLES01660") == 0 || strcmp(game->id, "BLES01894") == 0)
+        // Their rings also hold JUMPs to themselves that the title patches later, while it keeps writing past them.
+        // Resyncing to PUT skipped the commands up to PUT, including the frame fence, and Hot Pursuit froze before
+        // its races (5 Dec). Wait for the patch, as for Shift and Undercover.
+        if (strcmp(game->id, "BLES00950") == 0 || strcmp(game->id, "BLES01660") == 0 || strcmp(game->id, "BLES01894") == 0) {
             setenv("GCM_PUMP_USLEEP", "1", 0);
+            setenv("GCM_WAIT_FOR_JUMP_PATCH", "1", 0);
+        }
+        // Rivals caps itself at 30 fps: it waits for the RSX to set label 0x40 to 2, and its vblank
+        // handler counts that label down. A vblank could count it down before the PPU looked, and the
+        // game waited forever (5 Dec). Hold vblanks until the PPU has seen it (tools/patches/gcm-vblank-hold.patch).
+        if (strcmp(game->id, "BLES01894") == 0) {
+            setenv("GCM_VBLANK_HOLD_LABEL", "0x40", 0);
+        }
         // Shift: some ring CALLs point into a draw list that a later list has overwritten.
         // Wait briefly at such a CALL, then skip it, and never walk a stale return address
         // (GCM_CALL_GUARD, tools/patches/gcm-call-guard.patch). Each draw list ends in a JUMP
@@ -217,6 +229,17 @@ static void *runGame(void *raw) {
         // Carbon's audio jobs and Undercover's intro wait for real SPU signals.
         if (strcmp(game->id, "BLUS30016") == 0 || strcmp(game->id, "BLES00449") == 0)
             setenv("SPU_CH_BLOCK", "1", 1);
+        // Carbon waits for its file requests with a deadline of 4294967295 ms, its "forever", read from
+        // sys_time_get_system_time. The guest clocks count from when the Mac booted, so after 49.7 days
+        // of Mac uptime that deadline had already passed: each wait returned before the file was open,
+        // a read went out on a null file, and loading hung (5 Dec, Mac up 60 days). A PS3's clock counts
+        // from when the console booted, so start the guest clocks at NFS_CLOCK_BASE_S seconds instead.
+        // NFS_CLOCK_BASE_S=0 keeps the Mac's uptime.
+        if (strcmp(game->id, "BLUS30016") == 0)
+            setenv("NFS_CLOCK_BASE_S", "60", 0);
+        const char *clockBase = getenv("NFS_CLOCK_BASE_S");
+        if (clockBase && atof(clockBase) > 0)
+            g_ss_clock_off_ns = (int64_t)(atof(clockBase) * 1e9) - (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC);
         NSURL *sfo = [disc URLByAppendingPathComponent:@"PS3_GAME/PARAM.SFO"];
         cellGame_init_from_paramsfo(sfo.fileSystemRepresentation);
         if (strcmp(cellGame_get_title_id(), game->id) != 0) {
