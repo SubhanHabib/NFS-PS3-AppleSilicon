@@ -1,0 +1,84 @@
+--- rsx_draw_engine.c
++++ rsx_draw_engine.c
+@@ -25,6 +25,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
++#include <unistd.h>
+ 
+ #define XXH_INLINE_ALL
+ #define XXH_STATIC_LINKING_ONLY
+@@ -4454,8 +4455,27 @@
+     }
+     return s_trace_at;
+ }
++/* NFS: a present can carry no draws (the host presents the last flip again,
++ * so about half the presents in a 3D scene are empty), and a trace that
++ * starts at the next present often logs nothing. The time trigger and
++ * PS3RECOMP_ENGINE_TRACE_FILE=<path> (trace once each time that file appears;
++ * it is removed) only arm the trace; the first draw or clear after the arm
++ * picks the frame. */
++static int s_trace_armed;
+ static void eng_trace_tick(u32 frame)
+ {
++    static int tf_read;
++    static const char* tf;
++    if (!tf_read) {
++        tf_read = 1;
++        tf = getenv("PS3RECOMP_ENGINE_TRACE_FILE");
++        if (tf && !*tf) tf = NULL;
++    }
++    if (tf && (frame & 15u) == 0u && access(tf, F_OK) == 0) {
++        unlink(tf);
++        s_trace_armed = 1;
++        fprintf(stderr, "[eng-trace] armed by %s at present %u\n", tf, frame);
++    }
+     if (eng_trace_at() >= 0 || s_trace_at_sec < 0.0) return;
+     static double t0 = -1.0;
+     struct timespec ts;
+@@ -4463,8 +4483,9 @@
+     const double now = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+     if (t0 < 0.0) t0 = now;
+     if (now - t0 >= s_trace_at_sec) {
+-        s_trace_at = (long)frame + 1;
+-        fprintf(stderr, "[eng-trace] tracing frame %ld (%.1fs)\n", s_trace_at, now - t0);
++        s_trace_armed = 1;
++        s_trace_at_sec = -1.0;
++        fprintf(stderr, "[eng-trace] armed at present %u (%.1fs)\n", frame, now - t0);
+     }
+ }
+ #define ENG_TRACING() (eng_trace_at() >= 0 && (long)g.frames == eng_trace_at())
+@@ -4617,6 +4638,17 @@
+     s_trace_prev = ENG_INVALID;
+     if (frame_end) return;
+     s_trace_prev_off = off; s_trace_prev_w = sf.clip_w; s_trace_prev_h = sf.clip_h;
++}
++
++/* NFS: start an armed trace at this frame (see eng_trace_tick). */
++static void eng_trace_take_arm(void)
++{
++    if (__builtin_expect(!s_trace_armed, 1)) return;
++    s_trace_armed = 0;
++    s_trace_at = (long)g.frames;
++    s_trace_pass = 0;
++    s_trace_prev = ENG_INVALID;
++    fprintf(stderr, "[eng-trace] tracing frame %ld\n", s_trace_at);
+ }
+ 
+ /* ---- sink ---------------------------------------------------------------- */
+@@ -5016,6 +5048,7 @@
+     if (__builtin_expect(s_sh_lim != -1, 0) && eng_shadow_skip()) return;
+     if (__builtin_expect(s_fx_mask != 0, 0) && eng_fx_skip()) return;
+ #endif
++    eng_trace_take_arm();
+     if (ENG_TRACING()) eng_trace_pass_boundary(0);
+ 
+     const u32 prim = g.rsx.current_primitive;
+@@ -5446,6 +5479,7 @@
+ {
+     (void)user; (void)r;
+     if (!g.ready) return;
++    eng_trace_take_arm();
+     u32 targets[RSX_BE_MAX_COLOR_TARGETS];
+     const u32 n_targets = eng_current_target_set(targets);
+     if (!n_targets) return;

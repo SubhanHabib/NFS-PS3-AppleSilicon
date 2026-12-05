@@ -208,7 +208,7 @@ static void vnew_note(ppu_context* ctx, uint32_t target)
         ("sys_ppu_thread.c", "runtime/syscalls/sys_ppu_thread.c", "ppu-thread-qos.patch", "ppu-stack-guard.patch",
          "freeze-dump-file.patch"),
         ("rsx_draw_engine.h", "libs/video/rsx_draw_engine.h", "rsx-volume-interface.patch"),
-        ("rsx_draw_engine.c", "libs/video/rsx_draw_engine.c", "rsx-volume-engine.patch", "rsx-scanout-timing.patch", "rsx-sampled-textures.patch", "rsx-live-render-scale.patch", "rsx-rscale-zfix.patch", "rsx-fp-gamma.patch", "rsx-surface-recycle.patch", "rsx-main-target-writeback.patch"),
+        ("rsx_draw_engine.c", "libs/video/rsx_draw_engine.c", "rsx-volume-engine.patch", "rsx-scanout-timing.patch", "rsx-sampled-textures.patch", "rsx-live-render-scale.patch", "rsx-rscale-zfix.patch", "rsx-fp-gamma.patch", "rsx-surface-recycle.patch", "rsx-main-target-writeback.patch", "rsx-trace-arm.patch"),
         ("rsx_fp_decompiler.c", "libs/video/rsx_fp_decompiler.c", "rsx-volume-shader.patch"),
         ("rsx_metal_backend.m", "libs/video/rsx_metal_backend.m", "rsx-volume-metal.patch", "metal-ordered-scanout.patch", "metal-surface-views.patch", "metal-stencil-view.patch", "metal-temporal.patch", "metal-shader-cache.patch", "metal-live-upscaler.patch", "metal-frame-pace.patch", "metal-present-diag.patch", "metal-gpu-errors.patch"),
         ("rsx_dispatch.c", "libs/video/rsx_dispatch.c", "rsx-multisample-surface.patch"),
