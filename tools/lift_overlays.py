@@ -182,8 +182,12 @@ def switch_targets(code, base, insns):
     return targets
 
 
-def absolute_switch_targets(code, base, insns):
-    """Recognize EA's inline table of linked SPU local-store addresses."""
+def absolute_switch_targets(code, base, insns, window=12, need_ila=False):
+    """Recognize EA's inline table of linked SPU local-store addresses.
+
+    window is how far before the BI the clgti guard may sit. Most Wanted job 14 saves 20
+    registers between its guard and the BI (26 instructions, its ila 40), so RELATIVE_SWITCH_TITLES use 48
+    with need_ila, which also asks for an ila naming the table."""
     if len(code) < 32:
         return set()
     descriptor = struct.unpack_from(">8I", code)
@@ -210,7 +214,10 @@ def absolute_switch_targets(code, base, insns):
     for index, ins in enumerate(insns[:-1]):
         if ins.mnemonic != "bi":
             continue
-        local = insns[max(0, index - 12):index]
+        local = insns[max(0, index - window):index]
+        if need_ila and not any(op.mnemonic == "ila" and int(op.operands.split(",")[1], 0) == preferred_origin + ins.addr + 4 - base
+                                for op in local):
+            continue
         guards = []
         for i, guard in enumerate(local):
             if guard.mnemonic == "clgti":
@@ -234,17 +241,61 @@ def absolute_switch_targets(code, base, insns):
     return targets
 
 
+# Titles whose jobs use guarded_relative_switch_targets. Older titles keep their verified lifts.
+RELATIVE_SWITCH_TITLES = {"hotpursuit", "mostwanted", "rivals"}
+
+
+def guarded_relative_switch_targets(code, base, insns, origin=None):
+    """Cases of a bounded switch whose table of offsets follows the BI, and the code after that table.
+
+    Hot Pursuit's jobs load the table's linked address with ila, add the job's load delta, read entry i,
+    add the table's address to it and branch: "clgti rG, rI, N; ...; binz rG, $0; bi rT". The N+1 words
+    after the BI are signed offsets from the table's start, so a case can lie before or after the switch.
+    The code right after the table is often a case of another switch, and no other branch names it."""
+    if origin is None:
+        origin = struct.unpack_from(">I", code, 28)[0] & 0x3ffff if len(code) >= 32 else 0
+    targets = set()
+    for index, ins in enumerate(insns[:-1]):
+        if ins.mnemonic != "bi":
+            continue
+        table = ins.addr + 4
+        local = insns[max(0, index - 24):index]
+        # The table's own linked address must be loaded nearby: only then are the entries relative to it.
+        if not any(op.mnemonic == "ila" and int(op.operands.split(",")[1], 0) - table in {0, 0x80, origin}
+                   for op in local):
+            continue
+        for i, guard in enumerate(local):
+            if guard.mnemonic != "clgti":
+                continue
+            result = guard.operands.split(",")[0].strip()
+            if not any(op.mnemonic in {"binz", "brnz"} and op.operands.split(",")[0].strip() == result
+                       for op in local[i+1:]):
+                continue
+            count = int(guard.operands.split(",")[2], 0) + 1
+            end = table + 4 * count
+            if not 2 <= count <= 256 or end - base > len(code):
+                continue
+            cases = {table + delta for delta in struct.unpack_from(f">{count}i", code, table - base)}
+            if all(case % 4 == 0 and base + 0x20 <= case < base + len(code) and not table <= case < end
+                   for case in cases):
+                targets.update(cases)
+                if end < base + len(code):
+                    targets.add(end)
+                break
+    return targets
+
+
 INDIRECT_BRANCHES = {"bi", "biz", "binz", "bihz", "bihnz", "bisl", "bisled"}
 
 
-def linked_branch_targets(code, base, insns):
+def linked_branch_targets(code, base, insns, origin=None):
     """Targets of indirect branches through a register loaded with ila (a linked address).
 
     EA jobs branch with "ila $2, ADDR; bi $2" or the conditional "ila $2, ADDR; bihz $80, $2",
     often to the next instruction. ADDR is linked at the job's preferred origin."""
     if len(code) < 32:
         return set()
-    preferred_origin = struct.unpack_from(">I", code, 28)[0] & 0x3ffff
+    preferred_origin = struct.unpack_from(">I", code, 28)[0] & 0x3ffff if origin is None else origin
     targets = set()
     for index, ins in enumerate(insns):
         if ins.mnemonic not in INDIRECT_BRANCHES:
@@ -262,7 +313,41 @@ def linked_branch_targets(code, base, insns):
     return targets
 
 
-def unrolled_store_targets(code, base, insns):
+def selected_linked_branch_targets(code, base, insns, origin=None):
+    """Targets of indirect branches whose register comes from selb over ila'd linked addresses.
+
+    Later EA jobs pick a branch target with "ila $9, ADDR; ...; selb $10, $0, $9, $10; hbr; ...;
+    bi $27" (after a register move such as "shlqbyi $27, $10, 0"): the return address or a linked
+    address, often the next instruction. The ila can sit 40+ instructions before the bi, so
+    linked_branch_targets misses it."""
+    if len(code) < 32:
+        return set()
+    preferred_origin = struct.unpack_from(">I", code, 28)[0] & 0x3ffff if origin is None else origin
+    targets = set()
+    for index, ins in enumerate(insns):
+        if ins.mnemonic not in INDIRECT_BRANCHES:
+            continue
+        window = insns[max(0, index - 64):index]
+        regs = {ins.operands.split(",")[-1].strip()}
+        for prev in reversed(window):
+            parts = [p.strip() for p in prev.operands.split(",")]
+            if not parts or parts[0] not in regs or prev.mnemonic.startswith(("st", "h", "wrch", "br", "bi", "nop", "lnop")):
+                continue
+            regs.discard(parts[0])
+            if prev.mnemonic == "selb":
+                regs.update(parts[1:3])
+            elif prev.mnemonic in {"shlqbyi", "rotqbyi", "ori", "ai"} and int(parts[2], 0) == 0:
+                regs.add(parts[1])
+            elif prev.mnemonic == "ila":
+                target = base + int(parts[1], 0) - preferred_origin
+                if target % 4 == 0 and base + 0x20 <= target < base + len(code):
+                    targets.add(target)
+            if not regs:
+                break
+    return targets
+
+
+def unrolled_store_targets(code, base, insns, origin=None):
     """Entries of computed jumps into an unrolled store run (Duff's device).
 
     EA's job start-up clears its BSS with "ila rN, END; sf rN, rCount, rN; bi rN" (binz with a
@@ -270,7 +355,7 @@ def unrolled_store_targets(code, base, insns):
     store of the run. Every one of those stores needs a native entry."""
     if len(code) < 32:
         return set()
-    preferred_origin = struct.unpack_from(">I", code, 28)[0] & 0x3ffff
+    preferred_origin = struct.unpack_from(">I", code, 28)[0] & 0x3ffff if origin is None else origin
     by_addr = {ins.addr: ins for ins in insns}
     targets = set()
     for index, ins in enumerate(insns):
@@ -293,6 +378,14 @@ def unrolled_store_targets(code, base, insns):
                     targets.update(run)
             break
     return targets
+
+
+def computed_entries(code, base, insns, origin=None):
+    """Entries only a computed branch reaches: relative switch cases, ila'd branch targets
+    (direct or through selb) and unrolled store runs. origin is the linked address of code[0]
+    (the job header's word 7 unless given); pass base for code linked where it runs."""
+    return (guarded_relative_switch_targets(code, base, insns, origin) | linked_branch_targets(code, base, insns, origin)
+            | selected_linked_branch_targets(code, base, insns, origin) | unrolled_store_targets(code, base, insns, origin))
 
 
 def overlay_candidates(offsets, align=128):
@@ -463,6 +556,10 @@ def lift_job_manager(work, sdk, slug):
         candidates = (set(starts) | switch_targets(code, base, insns) | absolute_switch_targets(code, base, insns)
                       | {a for a in unrolled_store_targets(code, base, insns) | linked_branch_targets(code, base, insns)
                          if first <= a < base + size})
+        if slug in RELATIVE_SWITCH_TITLES:
+            candidates |= {a for a in guarded_relative_switch_targets(code, base, insns)
+                           | absolute_switch_targets(code, base, insns, window=48, need_ila=True)
+                           | selected_linked_branch_targets(code, base, insns) if first <= a < base + size}
         # Indirect returns from a different overlay resolve through the native
         # registry. Include call continuations and code following tail branches.
         for index, ins in enumerate(insns[:-1]):

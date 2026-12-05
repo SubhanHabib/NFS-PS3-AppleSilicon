@@ -8,6 +8,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from lift_overlays import RELATIVE_SWITCH_TITLES  # these titles also get computed_entries
+
 
 def register_dma_regions(work, images, registry):
     """Recognize an embedded SPU ELF when a resident job DMA-loads its code."""
@@ -63,6 +65,19 @@ def indirect_entries(by_addr):
     return {a for a, ins in by_addr.items() if ins.mnemonic not in PADDING and follows_exit(a, by_addr)}
 
 
+def image_computed_entries(data, headers):
+    """computed_entries for each executable segment of an SPU image. Image code is linked where
+    it runs, so an ila'd address is the target itself. Hot Pursuit's image 1 clears its BSS by
+    jumping into an unrolled store run (0x11c) that nothing else reaches."""
+    from lift_overlays import computed_entries
+    from spu_disasm import disassemble_spu
+    targets = set()
+    for ph in headers:
+        code = data[ph["off"]:ph["off"] + ph["filesz"]]
+        targets |= computed_entries(code, ph["vaddr"], disassemble_spu(code, ph["vaddr"]), origin=ph["vaddr"])
+    return targets
+
+
 def lift(work, sdk, slug):
     sys.path.insert(0, str(sdk / "tools"))
     from find_spu_functions import parse_elf, detect_functions
@@ -89,6 +104,8 @@ def lift(work, sdk, slug):
             if slug in INDIRECT_ENTRY_TITLES:
                 targets = indirect_entries({ins.addr: ins for ph in headers
                                             for ins in disassemble_spu(data[ph["off"]:ph["off"] + ph["filesz"]], ph["vaddr"])})
+                if slug in RELATIVE_SWITCH_TITLES:
+                    targets |= image_computed_entries(data, headers)
                 if targets:
                     extra[image.stem] = ",".join(f"0x{a:x}" for a in sorted(targets))
             continue
@@ -118,6 +135,8 @@ def lift(work, sdk, slug):
         pointers = set()
         if slug in INDIRECT_ENTRY_TITLES:
             pointers = indirect_entries({ins.addr: ins for listing in listings.values() for ins in listing})
+        if slug in RELATIVE_SWITCH_TITLES:
+            pointers |= image_computed_entries(data, headers)
         bounded = []
         for lo, hi in limits:
             # Jobs can return to the resident image through a saved guest link

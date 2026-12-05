@@ -167,8 +167,8 @@ static void *runGame(void *raw) {
             // Raise the PPU thread that makes each frame once the six job workers run.
             setenv("NFS_FRAME_QOS", "1", 0);
         }
-        // Most Wanted (2012) and Rivals wait for a frame in a usleep loop; their vblank handlers release the RSX.
-        if (strcmp(game->id, "BLES01660") == 0 || strcmp(game->id, "BLES01894") == 0)
+        // Hot Pursuit, Most Wanted (2012) and Rivals wait for a frame in a usleep loop; their vblank handlers release the RSX.
+        if (strcmp(game->id, "BLES00950") == 0 || strcmp(game->id, "BLES01660") == 0 || strcmp(game->id, "BLES01894") == 0)
             setenv("GCM_PUMP_USLEEP", "1", 0);
         // Shift: some ring CALLs point into a draw list that a later list has overwritten.
         // Wait briefly at such a CALL, then skip it, and never walk a stale return address

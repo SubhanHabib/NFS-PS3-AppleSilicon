@@ -117,6 +117,169 @@ def lr_inline_switch(instructions, read_u32, toc, low, high):
     return None
 
 
+_READS_ONLY = ("st", "cmp", "b", "lf", "mt", "tw", "td", "dcb", "icb", "sync", "isync", "eieio")
+
+
+def _defines(op, reg):
+    """True when op writes GPR reg (stores, compares, branches and FPR loads only read it)."""
+    args = [operand.strip() for operand in op.operands.split(",")]
+    return bool(args) and args[0] == reg and not op.mnemonic.startswith(_READS_ONLY)
+
+
+def _imm(text):
+    try:
+        return int(text, 0)
+    except ValueError:
+        return None
+
+
+def inline_table_switch(instructions, read_u32, toc, low, high):
+    """Recognize a relative switch table placed right after its bctr.
+
+    SN emits `rldic rS,rX,2,30` (or rlwinm/rldicr), `lwzx rV,rB,rS`,
+    `extsw rV,rV`, `add rD,rV,rB`, `mtctr rD`, `bctr`, and puts the table
+    of offsets from rB right after the bctr. rB is built with `lis/addi`
+    (often hoisted above a loop or the prologue), or loaded through r2 or
+    a GOT register (`lwz r30,d(r2)` ... `lwz r11,d2(r30)`). The SDK only
+    resolves bases loaded straight from the TOC, so the rest lifted as
+    unresolved indirect calls. The base must resolve to the address right
+    after the bctr, which is what makes the long backward scans safe.
+    """
+    jump = instructions[-1]
+    if jump.mnemonic != "bctr" or len(instructions) < 8:
+        return None
+    tocs = [t for t in (toc if isinstance(toc, (list, tuple)) else [toc]) if t]
+    def regs(op):
+        return [operand.strip() for operand in op.operands.split(",")]
+    def nearest(index, reg):
+        for k in range(index - 1, -1, -1):
+            if _defines(instructions[k], reg):
+                return k, instructions[k]
+        return None, None
+    def resolve(index, reg, depth=0):
+        """Possible 32-bit values of reg just before instructions[index]."""
+        if reg == "r2":
+            return set(tocs)
+        if depth > 4:
+            return set()
+        k, op = nearest(index, reg)
+        # A callee-saved restore from the frame belongs to an epilogue on
+        # another path; the value the body uses was set further back.
+        while op is not None and op.mnemonic in ("lwz", "ld") and regs(op)[-1].replace(" ", "").endswith("(r1)"):
+            k, op = nearest(k, reg)
+        if op is None:
+            return set()
+        args, m = regs(op), op.mnemonic
+        if m in ("lis", "li") and len(args) == 2 and _imm(args[1]) is not None:
+            value = _imm(args[1])
+            return {((value & 0xffff) << 16 if m == "lis" else value) & 0xffffffff}
+        if m in ("addi", "addis", "ori") and len(args) == 3 and _imm(args[2]) is not None:
+            value = _imm(args[2])
+            if m == "addis":
+                value <<= 16
+            if m != "ori" and args[1] == "r0":
+                return {value & 0xffffffff}
+            return {((v | value) if m == "ori" else (v + value)) & 0xffffffff
+                    for v in resolve(k, args[1], depth + 1)}
+        if m == "or" and len(args) == 3 and args[1] == args[2]:
+            return resolve(k, args[1], depth + 1)
+        if m == "rldicl" and len(args) == 4 and [_imm(x) for x in args[2:]] == [0, 32]:
+            return resolve(k, args[1], depth + 1)
+        if m in ("lwz", "ld") and len(args) == 2 and "(" in args[1]:
+            disp = _imm(args[1].split("(")[0].strip())
+            inner = args[1].split("(")[1].rstrip(")").strip()
+            if disp is None or inner == "r1":
+                return set()
+            out = set()
+            for v in resolve(k, inner, depth + 1):
+                ea = (v + disp) & 0xffffffff
+                if m == "ld":
+                    if read_u32(ea) != 0:
+                        continue
+                    ea += 4
+                word = read_u32(ea)
+                if word is not None:
+                    out.add(word)
+            return out
+        return set()
+    table = jump.addr + 4
+    k = len(instructions) - 2
+    if instructions[k].mnemonic != "mtctr":
+        return None
+    k_add, add = nearest(k, instructions[k].operands.strip())
+    if add is None or add.mnemonic != "add" or len(regs(add)) != 3:
+        return None
+    _, a, b = regs(add)
+    for value, base in ((a, b), (b, a)):
+        k_ext, ext = nearest(k_add, value)
+        if ext is None or ext.mnemonic != "extsw":
+            continue
+        k_load, load = nearest(k_ext, regs(ext)[1])
+        if load is None or load.mnemonic != "lwzx" or len(regs(load)) != 3:
+            continue
+        _, left, right = regs(load)
+        if base not in (left, right):
+            continue
+        k_shift, shift = nearest(k_load, right if left == base else left)
+        if shift is None:
+            continue
+        sargs = regs(shift)
+        nums = [_imm(x) for x in sargs[2:]]
+        mask_count = None
+        if shift.mnemonic == "rldic" and len(nums) == 2 and nums[0] == 2 and nums[1] is not None and 30 <= nums[1] <= 60:
+            mask_count = 1 << (62 - nums[1]) if nums[1] > 30 else None
+        elif shift.mnemonic == "rldicr" and nums == [2, 61]:
+            pass
+        elif shift.mnemonic == "rlwinm" and len(nums) == 3 and nums[0] == 2 and nums[2] == 29 and nums[1] is not None:
+            mask_count = 1 << (30 - nums[1]) if nums[1] > 0 else None
+        else:
+            continue
+        if table not in resolve(k_load, base):
+            continue
+        # The raw index, through any zero-extension, carries the `cmplwi` bound.
+        index, k_index = sargs[1], k_shift
+        chain = {index}
+        for _ in range(3):
+            k_index, src = nearest(k_index, index)
+            if src is None or src.mnemonic != "rldicl" or [_imm(x) for x in regs(src)[2:]] != [0, 32]:
+                break
+            index = regs(src)[1]
+            chain.add(index)
+        limit = None
+        for op in reversed(instructions[:k_load]):
+            if op.mnemonic == "cmplwi":
+                cargs = regs(op)
+                if cargs and cargs[0].startswith("cr"):
+                    cargs = cargs[1:]
+                if len(cargs) == 2 and cargs[0] in chain and _imm(cargs[1]) is not None:
+                    limit = _imm(cargs[1])
+                    break
+        counts = [c for c in (None if limit is None else limit + 1, mask_count) if c]
+        count = min(counts) if counts else 1024
+        if count > 1024:
+            count = 1024
+        cases = []
+        for i in range(count):
+            cursor = table + i * 4
+            ahead = [c for c in cases if c > table]
+            if ahead and cursor >= min(ahead):
+                break                       # the cases start where the table ends
+            word = read_u32(cursor)
+            if word is None:
+                break
+            offset = word - (1 << 32) if word & 0x80000000 else word
+            address = (table + offset) & 0xffffffff
+            if address & 3 or not low <= address < high or table <= address <= cursor:
+                break
+            cases.append(address)
+        # A table ends at its first bad entry; the base check above already
+        # proved this is the table, and a stale compare can over-count it.
+        if len(cases) < 2:
+            return None
+        return sorted(set(cases))
+    return None
+
+
 def lift(work, sdk, elf, jobs):
     imports = work / "imports.json"
     image = elf.read_bytes()
@@ -138,6 +301,26 @@ def lift(work, sdk, elf, jobs):
     anchor = '        _dbg(all_insns[i].addr, "bctr found")'
     if source.count(anchor) != 1:
         raise ValueError("The SDK PPU jump-table discovery changed.")
+    # Tables the SDK misses are filled in after its own pass, so every table
+    # it already decodes keeps its case list.
+    passes = "\n# ---------------------------------------------------------------------------\n# Parallel lifting"
+    if source.count(passes) != 1:
+        raise ValueError("The SDK PPU lifter layout changed.")
+    source = source.replace(passes, """
+
+_sdk_discover_jump_tables = discover_jump_tables
+
+
+def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts=None):
+    from lift_ppu import inline_table_switch
+    tables = _sdk_discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts=func_starts)
+    for i, insn in enumerate(all_insns):
+        if insn.mnemonic == "bctr" and insn.addr not in tables:
+            cases = inline_table_switch(all_insns[max(0, i - 1024):i + 1], read_u32, toc, text_lo, text_hi)
+            if cases:
+                tables[insn.addr] = cases
+    return tables
+""" + passes)
     source = source.replace(anchor, """        from lift_ppu import lr_inline_switch
         anchored = lr_inline_switch(all_insns[max(0, i-64):i+1], read_u32, toc, text_lo, text_hi)
         if anchored:
