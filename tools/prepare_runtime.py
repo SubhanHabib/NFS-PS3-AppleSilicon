@@ -188,6 +188,34 @@ static void vnew_note(ppu_context* ctx, uint32_t target)
 #else
     """ + anchor + """
 #endif""")
+    # The guest stack dump reads up to 2.8 KB above sp. With the stack guard, the page above a thread's
+    # stack can be the next stack's uncommitted guard, and the dump itself crashed Carbon on its first
+    # null call (5 Dec). Check each page it reads first.
+    anchor = 'extern "C" void ppu_dump_guest_stack(ppu_context* ctx, const char* tag)\n{'
+    start = loader.index(anchor)
+    end = loader.index("\n}\n", start)
+    body = loader[start:end].replace("vm_oob(", "gstack_oob(")
+    loader = loader[:start] + """#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+static int gstack_oob(uint32_t a, uint32_t n)
+{
+    if (vm_oob(a, n)) return 1;
+#if defined(__APPLE__)
+    static __thread uint32_t ok_page = 0xFFFFFFFFu;
+    for (uint32_t p = a & ~0xFFFu, last = (a + n - 1) & ~0xFFFu; ; p += 0x1000u) {
+        if (p != ok_page) {
+            uint8_t b; vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)(vm_base + p), 1, (vm_address_t)&b, &got) != KERN_SUCCESS || got != 1)
+                return 1;
+            ok_page = p;
+        }
+        if (p == last) break;
+    }
+#endif
+    return 0;
+}
+""" + body + loader[end:]
     loader_path = out / "ppu_loader.cpp"
     if not loader_path.exists() or loader_path.read_text() != loader:
         loader_path.write_text(loader)
@@ -216,15 +244,16 @@ static void vnew_note(ppu_context* ctx, uint32_t target)
         ("cellGcmSys.c", "libs/video/cellGcmSys.c", "gcm-flip-ring.patch", "gcm-explicit-address.patch",
          "gcm-default-fragments.patch", "gcm-memory-transfer.patch", "gcm-ordered-scanout.patch", "gcm-live-offset-tables.patch", "gcm-deferred-scanout.patch", "gcm-flip-pace.patch",
          "gcm-fence-backlog.patch", "gcm-io-remap.patch", "gcm-local-before-init.patch", "gcm-flip-watch.patch",
-         "gcm-stall-backtrace.patch", "gcm-call-guard.patch", "gcm-inline-width.patch"),
+         "gcm-stall-backtrace.patch", "gcm-call-guard.patch", "gcm-inline-width.patch",
+         "gcm-vblank-hold.patch"),
         ("ppu_sysprx.cpp", "runtime/ppu/ppu_sysprx.cpp", "gcm-reserve-callback.patch", "mmapper-map-memory.patch",
          "lwcond-guest-timeout.patch"),
         ("cellVdec.c", "libs/codec/cellVdec.c", "vdec-native-mpeg.patch"),
         ("cellSpurs.c", "libs/spurs/cellSpurs.c", "spurs-task-claim.patch", "spurs-jobchain-resume.patch",
          "spurs-chain-done-task-queues.patch", "spurs-guard-kick.patch", "spurs-joblist.patch",
-         "spurs-job-batch.patch"),
+         "spurs-job-batch.patch", "spurs-task-add-lock.patch"),
         ("spu_workload.c", "runtime/spu/spu_workload.c", "spu-task-claim.patch", "spu-job-fingerprint-cache.patch",
-         "spu-task-mfc-release.patch"),
+         "spu-task-mfc-release.patch", "spu-taskset-lock.patch"),
         ("spurs_job.c", "runtime/spu/spurs_job.c", "spurs-job-staging.patch", "spurs-job-mfc-release.patch"),
         ("cellMsgDialog.c", "libs/system/cellMsgDialog.c", "msgdialog-drawing-events.patch", "msgdialog-drawing-pace.patch"),
         ("ppu_hle.cpp", "runtime/ppu/ppu_hle.cpp", "hle-trace-filter.patch", "hle-bt-nid.patch"),

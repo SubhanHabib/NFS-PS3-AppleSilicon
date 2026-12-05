@@ -1,0 +1,29 @@
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -16,6 +16,7 @@
+ #include "spu_workload.h"   /* SPU image -> lifted-entry dispatch (runtime/spu) */
+ #include "spurs_taskset.h"  /* REAL BE CellSpursTaskset layout builders (fork Option-B) */
+ void nfs_spu_taskset_claim(uint32_t taskset_ea, uint32_t task, int on);   /* NFS: spu_workload.c */
++void nfs_spu_taskset_lock(int on);   /* NFS: spu_workload.c */
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_base (guest mem) */
+ #include "ps3emu/hz_stats.h"   /* v225A hitch attribution (FIOS_HLE inflate time) */
+ #include <stdio.h>
+@@ -1415,8 +1416,18 @@
+             /* Register the task in the REAL BE taskset: writes task_info[slot]
+              * (args/elf/context/ls_pattern) + sets enabled+ready bits so the PM's
+              * SELECT_TASK picks it. Slot index i = the SPURS taskId (bitset bit). */
++            /* NFS: add_task sets the enabled and ready bits with a plain
++             * read-modify-write of the 32-bit word. A task of the same taskset
++             * that exits meanwhile clears its own bits in that word, and the
++             * write put them back: the finished task looked enabled and ready
++             * again and its exit scan ran it a second time. In Shift's race
++             * the extra run ate a frame's input, the next task never pushed
++             * its result, and the PPU waited in cellSpursQueuePop forever.
++             * Hold the exit scan's lock across the update. */
++            nfs_spu_taskset_lock(1);
+             spurs_taskset_add_task(taskset_ea, i, (uint64_t)elf_ea,
+                                    (uint64_t)context_ea, task_arg, task_lsp);
++            nfs_spu_taskset_lock(0);
+             /* Bridge to the image-22 dispatch so build_context uses this taskset+task. */
+             g_ydkj_real_taskset_ea = taskset_ea;
+             g_ydkj_real_taskid     = i;

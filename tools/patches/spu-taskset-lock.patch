@@ -1,0 +1,16 @@
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -452,6 +452,13 @@
+     spu_taskset_mark(taskset_ea, task, on);
+ }
+ 
++/* NFS: lets cellSpursCreateTask update a taskset's bitsets under the same lock
++ * the exit scan uses (see spurs-task-add-lock.patch). */
++void nfs_spu_taskset_lock(int on)
++{
++    if (on) ts_lock(); else ts_unlock();
++}
++
+ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
+ {
+     extern uint8_t* vm_base;
