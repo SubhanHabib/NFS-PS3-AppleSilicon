@@ -1,0 +1,12 @@
+--- a/runtime/spu/spurs_job.c
++++ b/runtime/spu/spurs_job.c
+@@ -413,5 +413,9 @@
+     }
+ 
+     spu_coh_unregister(&ctx);   /* stack local: out of the reserver set */
++    /* NFS: and give its MFC slot back. Every job left its slot taken, so the
++     * table filled within seconds and from then on all jobs shared one
++     * fallback engine, behind the claim lock on every channel op. */
++    { extern void spu_mfc_release(spu_context*); spu_mfc_release(&ctx); }
+     return 0;
+ }

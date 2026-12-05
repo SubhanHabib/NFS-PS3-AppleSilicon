@@ -223,8 +223,9 @@ static void vnew_note(ppu_context* ctx, uint32_t target)
         ("cellSpurs.c", "libs/spurs/cellSpurs.c", "spurs-task-claim.patch", "spurs-jobchain-resume.patch",
          "spurs-chain-done-task-queues.patch", "spurs-guard-kick.patch", "spurs-joblist.patch",
          "spurs-job-batch.patch"),
-        ("spu_workload.c", "runtime/spu/spu_workload.c", "spu-task-claim.patch", "spu-job-fingerprint-cache.patch"),
-        ("spurs_job.c", "runtime/spu/spurs_job.c", "spurs-job-staging.patch"),
+        ("spu_workload.c", "runtime/spu/spu_workload.c", "spu-task-claim.patch", "spu-job-fingerprint-cache.patch",
+         "spu-task-mfc-release.patch"),
+        ("spurs_job.c", "runtime/spu/spurs_job.c", "spurs-job-staging.patch", "spurs-job-mfc-release.patch"),
         ("cellMsgDialog.c", "libs/system/cellMsgDialog.c", "msgdialog-drawing-events.patch", "msgdialog-drawing-pace.patch"),
         ("ppu_hle.cpp", "runtime/ppu/ppu_hle.cpp", "hle-trace-filter.patch", "hle-bt-nid.patch"),
         # Unchanged; built from here so it finds the spu_context.h below (Build 18).
@@ -352,6 +353,37 @@ static void pad_memcmd_poll(void)
             anchor = "void dep_note(uint32_t ea, uint32_t oldv, uint32_t newv, uint32_t kind, uint32_t pc, uint32_t who)\n{"
             text = replace_one(text, anchor, anchor + """
     if (kind == 4u && g_nfs_sg_on > 0) nfs_sg_cas_note(ea, pc, who);""")
+            # Jobs and tasks run on a stack-local spu_context and never gave their MFC slot back, so the
+            # 256 slots were all taken within seconds. After that every context shared the fallback
+            # engine, and each channel op scanned the table and took the claim lock (Shift's race: a
+            # quarter of a core blocked on that lock). spurs_job.c releases its context's slot
+            # (spurs-job-mfc-release.patch); a task thread or a sync dispatch, which does not see the
+            # context, releases every slot held by a context below a frame of its own stack.
+            anchor = "        s_mfc_slots[i].ctx = NULL;\n        break;\n    }\n    ReleaseSRWLockExclusive(&s_mfc_claim_lock);\n}\n"
+            text = replace_one(text, anchor, anchor + """
+#if defined(__APPLE__)
+#include <pthread.h>
+/* Release the slots of every context on this thread's stack below `top` (a
+ * frame of the caller's, called once the jobs it ran have returned). A `top`
+ * that is not on the thread's own pthread stack releases nothing. */
+void spu_mfc_release_stack_below(const void* top)
+{
+    pthread_t self = pthread_self();
+    uintptr_t hi = (uintptr_t)pthread_get_stackaddr_np(self);
+    uintptr_t lo = hi - (uintptr_t)pthread_get_stacksize_np(self);
+    uintptr_t t = (uintptr_t)top;
+    if (t <= lo || t > hi) return;
+    AcquireSRWLockExclusive(&s_mfc_claim_lock);
+    for (int i = 0; i < SPU_MAX_CONTEXTS; i++) {
+        uintptr_t c = (uintptr_t)s_mfc_slots[i].ctx;
+        if (c >= lo && c < t) s_mfc_slots[i].ctx = NULL;
+    }
+    ReleaseSRWLockExclusive(&s_mfc_claim_lock);
+}
+#else
+void spu_mfc_release_stack_below(const void* top) { (void)top; }
+#endif
+""")
             # NFS_LLAR_ACQ (default on; apple/StackGuard.h): an acquire fence right after GETLLAR reads the lock line,
             # on the re-poll fast path (after the compare) and on the full path (after the copy), so the SPU's next
             # reads (the job descriptor) cannot be served before the line it just read.

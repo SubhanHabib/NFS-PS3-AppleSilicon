@@ -1,0 +1,25 @@
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -231,6 +231,10 @@
+         (unsigned long long)fp, entry, args_ea, image_id);
+ 
+     spu_run_lifted_job_img(fn, ls, args_ea, image_id);
++    /* NFS: the job's context (a stack local of the call above) is gone; give
++     * its MFC slot back (spu_channels.c). */
++    { extern void spu_mfc_release_stack_below(const void*);
++      spu_mfc_release_stack_below(__builtin_frame_address(0)); }
+ 
+     free(ls);
+     return 1;
+@@ -883,6 +887,11 @@
+     ss_task_claim((const spu_async_job*)p);   /* copies the job: spu_async_run frees it */
+ #endif
+     spu_async_run((spu_async_job*)p);
++    /* NFS: the task ran on contexts on this thread's stack, and the thread
++     * ends here: give their MFC slots back (spu_channels.c). Leaked, Shift's
++     * race tasks filled the table within seconds. */
++    { extern void spu_mfc_release_stack_below(const void*);
++      spu_mfc_release_stack_below(__builtin_frame_address(0)); }
+ #if defined(__APPLE__)
+     ss_task_release();
+ #endif
