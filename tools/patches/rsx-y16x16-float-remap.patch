@@ -1,0 +1,22 @@
+--- a/rsx_texture_layout.c	2026-12-05 10:14:40
++++ b/rsx_texture_layout.c	2026-12-05 10:14:40
+@@ -342,8 +342,19 @@
+     static const u8 lanes_b8[4] = {RSX_REMAP_ONE, 0, 0, 0};
+     static int b8_on = -1;
+     if (b8_on < 0) { const char* e = getenv("B8_REMAP"); b8_on = (e && *e == '0') ? 0 : 1; }
++    /* NFS Y16_X16_FLOAT (0x9F): RPCS3 uploads it to an RG16F resource with a per-halfword swap
++     * (component 0 = the FIRST halfword = Y, 1 = X) and presents it as {R,G,R,G} in ARGB order:
++     * A,G <- 0 (Y), R,B <- 1 (X). lanes_argb sent R to Y, G to X and forced A = 1, B = 0. Shift
++     * reads its per-frame lighting LUTs (256x1 / 256x2 RG16F in main memory) this way.
++     * Y16F_REMAP=0 keeps the old lanes, =2 tries the opposite halfword order (diagnostic). */
++    static const u8 lanes_y16x16f[4] = {0, 1, 0, 1};
++    static const u8 lanes_y16x16f_alt[4] = {1, 0, 1, 0};
++    static int y16f = -1;
++    if (y16f < 0) { const char* e = getenv("Y16F_REMAP"); y16f = (e && *e) ? (*e - '0') : 1; }
+     const u8* src2res = ((rsx_fmt & 0x9Fu) == 0x8Bu) ? lanes_g8b8
+                       : ((rsx_fmt & 0x9Fu) == 0x95u) ? lanes_y16x16
++                      : ((rsx_fmt & 0x9Fu) == 0x9Fu && y16f == 1) ? lanes_y16x16f
++                      : ((rsx_fmt & 0x9Fu) == 0x9Fu && y16f == 2) ? lanes_y16x16f_alt
+                       : ((rsx_fmt & 0x9Fu) == 0x81u && b8_on) ? lanes_b8 : lanes_argb;
+ 
+     if (!(control1 & 0xFFFFu)) control1 = 0xAAE4u;   /* unset -> identity */
