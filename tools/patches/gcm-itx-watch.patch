@@ -1,0 +1,20 @@
+--- source
++++ source
+@@ -1582,6 +1582,17 @@
+                   printf("[GCM2D] inline write dst=0x%08X (off=0x%X dma=0x%X pt=%u,%u pitch=%u) = 0x%08X\n",
+                          base + py * dst_pitch + px * 4, s_gcm2d.dst_offset,
+                          s_gcm2d.dst_dma, px, py, dst_pitch, data); }
++            /* GCM_ITX_WATCH=lo:hi (hex EAs): log every inline write landing in
++             * [lo, hi) with the FIFO position, old and new word. Titles that
++             * commit job-queue entries with inline transfers (Rivals) can then
++             * be checked for commits that never arrive. */
++            { static int on = -1; static unsigned lo, hi;
++              if (on < 0) { const char* e = getenv("GCM_ITX_WATCH"); on = 0;
++                  if (e && sscanf(e, "%x:%x", &lo, &hi) == 2) on = 1; }
++              if (on) { u32 wea = base + py * dst_pitch + px * 4;
++                  if (wea >= lo && wea < hi)
++                      printf("[ITX] get=0x%08X ea=0x%08X old=0x%08X new=0x%08X off=0x%X pt=%u,%u\n",
++                             s_fifo_getoff, wea, vm_read32(wea), data, s_gcm2d.dst_offset, px, py); } }
+             vm_write32(base + py * dst_pitch + px * 4, data);
+ #if defined(__APPLE__)
+             rsx_draw_engine_data_epoch();   /* draw engine TEXCS: the RSX wrote guest memory */

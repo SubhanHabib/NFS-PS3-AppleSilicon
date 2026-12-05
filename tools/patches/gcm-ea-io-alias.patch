@@ -1,0 +1,69 @@
+--- source
++++ source
+@@ -1742,6 +1742,20 @@
+ /* EA -> IO through the mapping list (range lookup; the by-ea helper is exact). */
+ static u32 gcm_ea2io_range(u32 ea, u32* room)
+ {
++    /* NFS: an ea mapped twice (MapEaIoAddress at a second io range) answers with the io the
++     * offset table holds, the one the title's own offsets use. */
++    u32 tp = ea >> 20;
++    if (tp < 65536 && s_io_address_table[tp] != 0xFFFF) {
++        u32 tio = ((u32)s_io_address_table[tp] << 20) | (ea & 0xFFFFFu);
++        for (int i = 0; i < CELL_GCM_MAX_IO_MAPPINGS; i++) {
++            IoMapping* m = &s_io_mappings[i];
++            if (!m->active || !m->size) continue;
++            if (tio >= m->io && tio < m->io + m->size && ea >= m->ea && ea - m->ea == tio - m->io) {
++                if (room) *room = m->io + m->size - tio;
++                return tio;
++            }
++        }
++    }
+     for (int i = 0; i < CELL_GCM_MAX_IO_MAPPINGS; i++) {
+         IoMapping* m = &s_io_mappings[i];
+         if (!m->active || !m->size) continue;
+@@ -4454,6 +4468,18 @@
+     if (s_io_alloc_next == 0)
+         s_io_alloc_next = (s_config.ioSize + 0xFFFFFu) & ~0xFFFFFu;
+     if (s_io_alloc_next < 0x100000u) s_io_alloc_next = 0x100000u;
++    /* NFS: step past io ranges a title placed itself with MapEaIoAddress. */
++    u32 need = (size + 0xFFFFFu) & ~0xFFFFFu;
++    for (int again = 1; again; ) {
++        again = 0;
++        for (int i = 0; i < CELL_GCM_MAX_IO_MAPPINGS; i++) {
++            IoMapping* m = &s_io_mappings[i];
++            if (m->active && m->size && s_io_alloc_next < m->io + m->size && m->io < s_io_alloc_next + need) {
++                s_io_alloc_next = (m->io + m->size + 0xFFFFFu) & ~0xFFFFFu;
++                again = 1;
++            }
++        }
++    }
+     u32 io = s_io_alloc_next;
+     s_io_alloc_next += (size + 0xFFFFFu) & ~0xFFFFFu;
+     return io;
+@@ -4536,10 +4562,23 @@
+         printf("[cellGcmSys] MapEaIoAddress REFUSED: size 0x%X is not a non-zero multiple of 1MB\n", size);
+         return CELL_GCM_ERROR_INVALID_ALIGNMENT;
+     }
+-    if (find_mapping_by_ea(ea) != NULL) {
+-        printf("[cellGcmSys] MapEaIoAddress REFUSED: ea 0x%08X is already mapped\n", ea);
+-        return CELL_GCM_ERROR_ADDRESS_OVERWRAP;
++    /* NFS: an ea that is already mapped may be mapped again at a second io range, as on the real
++     * RSX (and RPCS3's sys_rsx_context_iomap): the new io range points at the same ea, the ea's
++     * offset becomes the new io, and the old io range keeps working. Only an io range that is
++     * already in use is refused. Rivals maps its 0xB0000000 heap with cellGcmMapMainMemory and then
++     * again with MapEaIoAddress(ea, 0x08000000 + n MB) in a loop of 512 tries; refusing every try
++     * left it using io 0x28000000, which nothing maps, and its GPU job commits never landed
++     * (render hang on label 0x45). */
++    for (int i = 0; i < CELL_GCM_MAX_IO_MAPPINGS; i++) {
++        IoMapping* m = &s_io_mappings[i];
++        if (m->active && m->size && io < m->io + m->size && m->io < io + size) {
++            printf("[cellGcmSys] MapEaIoAddress REFUSED: io 0x%08X..0x%08X overlaps io 0x%08X (ea 0x%08X)\n",
++                   io, io + size, m->io, m->ea);
++            return CELL_GCM_ERROR_ADDRESS_OVERWRAP;
++        }
+     }
++    if (find_mapping_by_ea(ea) != NULL)
++        printf("[cellGcmSys] MapEaIoAddress: ea 0x%08X already mapped, adding io 0x%08X as a second range\n", ea, io);
+ 
+     IoMapping* mapping = find_free_mapping();
+     if (!mapping) {

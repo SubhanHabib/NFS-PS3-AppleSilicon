@@ -181,6 +181,11 @@ static void *runGame(void *raw) {
         // game waited forever (5 Dec). Hold vblanks until the PPU has seen it (tools/patches/gcm-vblank-hold.patch).
         if (strcmp(game->id, "BLES01894") == 0) {
             setenv("GCM_VBLANK_HOLD_LABEL", "0x40", 0);
+            // Rivals lets its PPU run 3 frames ahead of the RSX but has only 2 command halves.
+            // When the RSX waited on the SPU's MLAA job, the PPU rebuilt the half the RSX was
+            // still in, so job commits were lost and the job queue filled until the game hung (5 Dec).
+            // Allow 2 frames ahead, as the halves need (tools/patches/gcm-guest-poke.patch).
+            setenv("GCM_GUEST_POKE", "0184C444:2:1", 0);
         }
         // Shift: some ring CALLs point into a draw list that a later list has overwritten.
         // Wait briefly at such a CALL, then skip it, and never walk a stale return address

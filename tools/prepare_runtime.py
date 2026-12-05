@@ -245,7 +245,7 @@ static int gstack_oob(uint32_t a, uint32_t n)
          "gcm-default-fragments.patch", "gcm-memory-transfer.patch", "gcm-ordered-scanout.patch", "gcm-live-offset-tables.patch", "gcm-deferred-scanout.patch", "gcm-flip-pace.patch",
          "gcm-fence-backlog.patch", "gcm-io-remap.patch", "gcm-local-before-init.patch", "gcm-flip-watch.patch",
          "gcm-stall-backtrace.patch", "gcm-call-guard.patch", "gcm-inline-width.patch",
-         "gcm-vblank-hold.patch"),
+         "gcm-vblank-hold.patch", "gcm-ea-io-alias.patch", "gcm-itx-watch.patch", "gcm-guest-poke.patch"),
         ("ppu_sysprx.cpp", "runtime/ppu/ppu_sysprx.cpp", "gcm-reserve-callback.patch", "mmapper-map-memory.patch",
          "lwcond-guest-timeout.patch"),
         ("cellVdec.c", "libs/codec/cellVdec.c", "vdec-native-mpeg.patch"),

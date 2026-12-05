@@ -1,0 +1,25 @@
+--- source
++++ source
+@@ -4073,6 +4073,22 @@
+ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
+ {
+     s_fw_req++;
++    /* GCM_GUEST_POKE=addr:old:new[,...] (hex): at each flip, set a guest word that
++     * still holds `old` to `new`. Checking `old` keeps it from touching another
++     * disc revision. Rivals lets its PPU get 3 frames ahead of the RSX (frames in
++     * flight = 2 at 0x0184C444) with only 2 command halves, so it rebuilt a half the
++     * walker was still in and leaked job slots until it hung (5 Dec). */
++    { static int n = -1; static u32 pa[8], po[8], pn[8];
++      if (n < 0) { const char* e = getenv("GCM_GUEST_POKE"); n = 0;
++          while (e && *e && n < 8) {
++              unsigned a, o, v; int used = 0;
++              if (sscanf(e, "%x:%x:%x%n", &a, &o, &v, &used) != 3) break;
++              pa[n] = a; po[n] = o; pn[n] = v; n++; e += used; if (*e == ',') e++; } }
++      for (int i = 0; i < n; i++)
++          if (pa[i] && vm_read32(pa[i]) == po[i]) {
++              vm_write32(pa[i], pn[i]);
++              fprintf(stderr, "[GCM] guest poke 0x%08X: 0x%X -> 0x%X%c", pa[i], po[i], pn[i], 10);
++              pa[i] = 0; } }
+     hz_guest_flip();   /* v225A */
+     if (bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[bufferId])
+         g_gcm_last_flip_off = s_display_buffers[bufferId].offset;
