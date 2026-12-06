@@ -11,6 +11,12 @@
  * Shift's fiber entry ends with ReturnToThread(0) before it returns, so an
  * entry that returns is treated the same way and the fiber finishes.
  *
+ * Host threads are kept (NFS_FIBER_KEEP=1, set for Shift in GameHost.mm). Shift
+ * initializes and runs short fibers all through a race, and each run made a new
+ * 64 MB host thread: about 300 a second, most of the "new host threads" its SPU
+ * jobs counted (job queue pushes run their jobs on the fiber). A host thread
+ * whose fiber finished now waits up to 2 s to run the next fiber that starts.
+ *
  * What is not covered: the fiber scheduler (cellFiberPpuSchedulerAttribute and
  * friends; Shift only imports the context calls), context attributes and the
  * stack checks. */
@@ -20,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "ppu_context.h"
 
@@ -69,6 +76,25 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static fiber fibers[FIBER_MAX];
 static __thread fiber *self;
 
+/* A host thread with no fiber, waiting for one (NFS_FIBER_KEEP). */
+typedef struct host {
+    pthread_cond_t cv;
+    fiber *job;
+    struct host *next;
+} host;
+static host *idle_hosts; /* lock */
+
+static int keep_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NFS_FIBER_KEEP");
+        on = e && atoi(e) ? 1 : 0;
+        if (on) fprintf(stderr, "[Fiber] NFS_FIBER_KEEP: host threads wait for the next fiber\n");
+    }
+    return on;
+}
+
 static void write32(uint32_t ea, uint32_t value)
 {
     uint8_t *p = vm_base + ea;
@@ -98,9 +124,8 @@ static void finish(fiber *f)
     pthread_mutex_unlock(&lock);
 }
 
-static void *fiber_main(void *arg)
+static void run_fiber(fiber *f)
 {
-    fiber *f = arg;
     self = f;
     char name[32];
     snprintf(name, sizeof name, "ppu fiber %08X", f->ea);
@@ -109,6 +134,36 @@ static void *fiber_main(void *arg)
 #endif
     if (!setjmp(f->unwind)) g_ppu_thread_entry_trampoline(&f->ctx);
     finish(f);
+    self = NULL;
+}
+
+static void *fiber_main(void *arg)
+{
+    fiber *f = arg;
+    host h = {.job = NULL, .next = NULL};
+    pthread_cond_init(&h.cv, NULL);
+    for (;;) {
+        run_fiber(f);
+        if (!keep_on()) break;
+        pthread_mutex_lock(&lock);
+        h.job = NULL;
+        h.next = idle_hosts;
+        idle_hosts = &h;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 2;
+        while (!h.job)
+            if (pthread_cond_timedwait(&h.cv, &lock, &ts)) break;
+        if (!h.job) { /* 2 s with no fiber to run: leave the list and exit */
+            for (host **p = &idle_hosts; *p; p = &(*p)->next)
+                if (*p == &h) { *p = h.next; break; }
+            pthread_mutex_unlock(&lock);
+            break;
+        }
+        f = h.job; /* resume() took h off the list */
+        pthread_mutex_unlock(&lock);
+    }
+    pthread_cond_destroy(&h.cv);
     return NULL;
 }
 
@@ -118,6 +173,14 @@ static int resume(fiber *f, owner *o, uint32_t from)
     f->owner = o;
     f->from = from;
     f->ctx.thread_id = o->thread_id;
+    if (f->state == READY && keep_on() && idle_hosts) {
+        host *h = idle_hosts;
+        idle_hosts = h->next;
+        f->state = RUNNING;
+        h->job = f;
+        pthread_cond_signal(&h->cv);
+        return 1;
+    }
     if (f->state == READY) {
         pthread_attr_t attr;
         pthread_t thread;

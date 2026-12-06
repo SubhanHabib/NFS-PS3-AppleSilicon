@@ -1,0 +1,114 @@
+--- rsx_draw_engine.c
++++ rsx_draw_engine.c
+@@ -157,7 +157,7 @@
+ /* cuse: the vertex constants the pipeline's vertex shader reads (bit per
+  * vp_c[i]); cpart: cuse is complete (no relatively indexed read), so only
+  * those need staging (D3D12 VCB_PARTIAL, rsx_d3d12_backend.c:3360). */
+-typedef struct { u64 key; u32 handle; u8 fixed; u8 cpart; u64 ps_hash; u32 cuse[16]; } eng_pipeline;
++typedef struct { u64 key; u32 handle; u8 fixed; u8 cpart; u64 ps_hash; u32 cuse[16]; u64 vs_hash; } eng_pipeline;
+ 
+ typedef struct { u32 first, count; } eng_batch;
+ 
+@@ -191,6 +191,8 @@
+     u32 dbt;
+     /* The bound pipeline's pixel-shader HLSL hash (the shader-dump name). */
+     u64 ps_hash;
++    /* NFS: the bound pipeline's vertex-shader HLSL hash (the vp_ dump name). */
++    u64 vs_hash;
+     /* The bound pipeline's used vertex constants, NULL = all (VCB_PARTIAL). */
+     const u32* vs_cuse;
+     eng_texture textures[ENG_MAX_TEXTURES];
+@@ -2888,6 +2890,7 @@
+         if (g.pipelines[n - 1u].key == key) {
+             *out_fixed = g.pipelines[n - 1u].fixed;
+             g.ps_hash = g.pipelines[n - 1u].ps_hash;
++            g.vs_hash = g.pipelines[n - 1u].vs_hash;
+             g.vs_cuse = g.pipelines[n - 1u].cpart ? g.pipelines[n - 1u].cuse : NULL;
+             return g.pipelines[n - 1u].handle;
+         }
+@@ -2988,6 +2991,8 @@
+         p->cpart = (u8)(!rel && eng_env_flag("VCB_PARTIAL", 1));
+         g.vs_cuse = p->cpart ? p->cuse : NULL;
+     }
++    g.pipelines[g.n_pipelines].vs_hash = g.vs_hash =
++        eng_fnv1a(s_vs_hlsl, (u32)strlen(s_vs_hlsl), 1469598103934665603ull);
+     g.pipelines[g.n_pipelines].ps_hash = g.ps_hash =
+         eng_fnv1a(s_ps_hlsl, (u32)strlen(s_ps_hlsl), 1469598103934665603ull);
+     g.n_pipelines++;
+@@ -5195,6 +5200,32 @@
+                     g.frames, prim, n_draw, target);
+         return;
+     }
++#if defined(__APPLE__)
++    /* NFS ENG_SKIP_VS / ENG_SKIP_PS=<hex>[,<hex>...] (debug, default off):
++     * drop every draw through these shader-dump hashes, to find which
++     * program draws a broken object. */
++    {
++        static int init;
++        static u64 skv[16], skp[16];
++        static u32 nv, np;
++        if (!init) {
++            init = 1;
++            const char* e = getenv("ENG_SKIP_VS");
++            for (char* q = (char*)e; q && *q && nv < 16u; ) {
++                skv[nv++] = strtoull(q, &q, 16);
++                while (q && *q == ',') q++;
++            }
++            e = getenv("ENG_SKIP_PS");
++            for (char* q = (char*)e; q && *q && np < 16u; ) {
++                skp[np++] = strtoull(q, &q, 16);
++                while (q && *q == ',') q++;
++            }
++            if (nv || np) fprintf(stderr, "[rsx engine] ENG_SKIP: %u vertex, %u pixel programs\n", nv, np);
++        }
++        for (u32 k = 0; k < nv; k++) if (skv[k] == g.vs_hash) return;
++        for (u32 k = 0; k < np; k++) if (skp[k] == g.ps_hash) return;
++    }
++#endif
+ 
+     if (indexed && !geo_hit) {
+         if (!dc_reserve_indices(n_draw)) return;
+@@ -5351,14 +5382,14 @@
+             }
+         }
+         fprintf(stderr, "[eng-trace] f%u draw prim=%u n=%u tgt=s%u(%08X %ux%u fmt%d)x%u z=%s%s"
+-                        " blend=%d dt=%d dw=%d cmask=%X fixed=%d sh=%X db=%u[%.5f,%.5f] st=%u pk=%X ps=%016llx%s\n",
++                        " blend=%d dt=%d dw=%d cmask=%X fixed=%d sh=%X db=%u[%.5f,%.5f] st=%u pk=%X ps=%016llx vs=%016llx%s\n",
+                 g.frames, prim, n_draw, target, g.surfaces[target].offset,
+                 g.surfaces[target].w, g.surfaces[target].h, (int)g.surfaces[target].fmt,
+                 n_targets, depth_handle ? "y" : "n", zbuf,
+                 (int)rs.blend_enable, (int)rs.depth_test, (int)rs.depth_write,
+                 (unsigned)rs.color_mask, pipeline_is_fixed, g.shkey,
+                 rsx_dsp_reg(&g.rsx, 0x0380u) & 1u, eng_reg_f32(0x0384u), eng_reg_f32(0x0388u),
+-                (unsigned)rs.stencil_enable, rsx_dsp_reg(&g.rsx, 0x1FECu), (unsigned long long)g.ps_hash, tx);
++                (unsigned)rs.stencil_enable, rsx_dsp_reg(&g.rsx, 0x1FECu), (unsigned long long)g.ps_hash, (unsigned long long)g.vs_hash, tx);
+     }
+ #if defined(__APPLE__)
+     /* FP_CONST_WATCH=1 (test): a full-screen pass into a display-size target
+@@ -5453,6 +5484,26 @@
+      * the test hook means: a draw through the built-in pair is a draw, not
+      * evidence that the decompile-translate-compile path worked. */
+     if (!pipeline_is_fixed) g.guest_draws++;
++#if defined(__APPLE__)
++    /* NFS ENG_TRACE_STEP=<n> with PS3RECOMP_ENGINE_SURFACE_DUMP (debug): in
++     * the traced frame, write the target after every n-th draw into a
++     * 1280x720 or larger surface, so the draw that breaks it can be seen. */
++    if (ENG_TRACING() && eng_dump_dir()) {
++        static int step = -1;
++        static u32 count;
++        if (step < 0) { const char* e = getenv("ENG_TRACE_STEP"); step = (e && *e) ? atoi(e) : 0; }
++        if (step > 0 && g.surfaces[target].w >= 1280u) {
++            count++;
++            if ((count % (u32)step) == 0u) {
++                char tag[32];
++                snprintf(tag, sizeof tag, "d%05u", count);
++                if (g.be->submit_and_wait) g.be->submit_and_wait(g.be->user, 0);
++                eng_dump_one(eng_dump_dir(), target, tag);
++                fprintf(stderr, "[eng-trace] step dump %s s%u\n", tag, target);
++            }
++        }
++    }
++#endif
+ 
+     /* COLOR_MASK keeps one byte per channel (A R G B, high to low). */
+     if (rs.color_mask & 0x01010101u) {

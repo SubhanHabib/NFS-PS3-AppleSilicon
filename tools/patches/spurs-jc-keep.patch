@@ -1,0 +1,96 @@
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -6117,9 +6117,30 @@
+ #undef JC_STOP_AT
+ }
+ 
+-static DWORD WINAPI jc_thread(LPVOID p)
++/* NFS spurs-jc-keep.patch: SPURS_JC_KEEP=1 keeps one walker thread per chain
++ * slot. A Run/Kick that finds the chain idle used to make a new host thread
++ * for one walk; Shift kicks its chains 700-900 times a second in a race, and
++ * on the phones that thread churn costs real time. The walker now waits up to
++ * 2 s for the next kick and only exits when none comes. */
++static int jc_keep_on(void)
+ {
+-    int slot = (int)(intptr_t)p;
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("SPURS_JC_KEEP");
++        on = e && atoi(e);
++        if (on) fprintf(stderr, "[cellSpurs] SPURS_JC_KEEP: one walker thread per job chain\n");
++    }
++    return on;
++}
++#ifndef _WIN32
++static pthread_mutex_t jck_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t  jck_cond[MAX_JOBCHAINS] = { [0 ... MAX_JOBCHAINS - 1] = PTHREAD_COND_INITIALIZER };
++static int jck_alive[MAX_JOBCHAINS];   /* jck_lock: a walker thread exists for the slot */
++static int jck_go[MAX_JOBCHAINS];      /* jck_lock: a kick for that walker            */
++#endif
++
++static void jc_walk(int slot)
++{
+     /* TIMING PROBE (SPURS_JC_DELAY=ms): the real jm2 chain walker is async and
+      * picks up jobs as the PPU appends them + fills their descriptors. Our walk
+      * is one-shot; if it reads descriptors before the PPU populates the I/O
+@@ -6146,6 +6167,31 @@
+     /* Tell the application the chain is done. Without this the walk finishes
+      * in silence and a thread waiting on the attached queue never runs again. */
+     jc_signal_done(s_jobchains[slot].jc_ea);
++}
++
++static DWORD WINAPI jc_thread(LPVOID p)
++{
++    int slot = (int)(intptr_t)p;
++    jc_walk(slot);
++#ifndef _WIN32
++    if (jc_keep_on()) {
++        pthread_mutex_lock(&jck_lock);
++        for (;;) {
++            struct timespec ts;
++            clock_gettime(CLOCK_REALTIME, &ts);
++            ts.tv_sec += 2;
++            while (!jck_go[slot])
++                if (pthread_cond_timedwait(&jck_cond[slot], &jck_lock, &ts) != 0) break;
++            if (!jck_go[slot]) break;            /* 2 s with no kick: exit */
++            jck_go[slot] = 0;
++            pthread_mutex_unlock(&jck_lock);
++            jc_walk(slot);
++            pthread_mutex_lock(&jck_lock);
++        }
++        jck_alive[slot] = 0;                     /* still under jck_lock */
++        pthread_mutex_unlock(&jck_lock);
++    }
++#endif
+     return 0;
+ }
+ 
+@@ -6179,9 +6225,27 @@
+         s_jobchains[i].kick = 1;   /* NFS SPURS_JC_RESUME: the walker re-checks */
+         /* Coalesce: a chain already being walked must not start twice. */
+         if (_InterlockedCompareExchange(&s_jobchains[i].running, 1, 0) == 0) {
++#ifndef _WIN32
++            if (jc_keep_on()) {                  /* spurs-jc-keep.patch */
++                pthread_mutex_lock(&jck_lock);
++                if (jck_alive[i]) {
++                    jck_go[i] = 1;
++                    pthread_cond_signal(&jck_cond[i]);
++                    pthread_mutex_unlock(&jck_lock);
++                    return CELL_OK;
++                }
++                jck_alive[i] = 1;
++                pthread_mutex_unlock(&jck_lock);
++            }
++#endif
+             HANDLE th = CreateThread(NULL, 1u << 20, jc_thread, (LPVOID)(intptr_t)i, 0, NULL);
+             if (th) CloseHandle(th);
+-            else s_jobchains[i].running = 0;
++            else {
++                s_jobchains[i].running = 0;
++#ifndef _WIN32
++                if (jc_keep_on()) { pthread_mutex_lock(&jck_lock); jck_alive[i] = 0; pthread_mutex_unlock(&jck_lock); }
++#endif
++            }
+         }
+         return CELL_OK;
+     }

@@ -1,0 +1,284 @@
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -5264,6 +5264,9 @@
+     u32 pc;                  /* NFS SPURS_JC_RESUME: where the last walk stopped (0 = entry) */
+     volatile long kick;      /* NFS SPURS_JC_RESUME: a Run/Kick arrived; walk again */
+ } s_jobchains[MAX_JOBCHAINS];
++/* spurs-job-async.patch: set by Shutdown (async only), cleared when the slot is
++ * registered again: a walker still inside the chain stops at once. */
++static volatile int ja_dead[MAX_JOBCHAINS];
+ 
+ /* NFS: SPURS_JC_RESUME=1. The real job manager keeps the chain's PC: a chain
+  * stops AT its END command, and the next Run/Kick resumes there. A title that
+@@ -5353,6 +5356,7 @@
+             s_jobchains[i].max_grab  = max_grab;
+             s_jobchains[i].run_count = 0;
+             s_jobchains[i].pc        = 0;
++            ja_dead[i]               = 0;   /* spurs-job-async.patch */
+             return CELL_OK;
+         }
+     }
+@@ -5486,7 +5490,8 @@
+ #ifndef _WIN32
+     static const char* const what[] = { "job binary", "chain pass", "job list",
+         /* spurs-chain-stats.patch: how a chain's JOB commands ran */
+-        "chain job alone (one JOB)", "chain job alone (pools busy)", "chain job alone (no batching)", "chain batch" };
++        "chain job alone (one JOB)", "chain job alone (pools busy)", "chain job alone (no batching)", "chain batch",
++        "chain job async" /* spurs-job-async.patch */ };
+     pthread_mutex_lock(&s_js_lock);
+     const u64 now = js_now_us();
+     if (!s_js_t0) s_js_t0 = now;
+@@ -5500,7 +5505,7 @@
+         const double secs = (double)(now - s_js_t0) / 1e6;
+         for (int k = 0; k < JS_MAX && s_js[k].n; k++)
+             printf("[cellSpurs] job stats %.0f s: %s 0x%08X n=%llu (%.0f/s) %.1f ms/s, avg %llu us, worst %llu us\n",
+-                   secs, what[s_js[k].kind % 7], s_js[k].key, (unsigned long long)s_js[k].n,
++                   secs, what[s_js[k].kind % 8], s_js[k].key, (unsigned long long)s_js[k].n,
+                    (double)s_js[k].n / secs, (double)s_js[k].us / 1000.0 / secs,
+                    (unsigned long long)(s_js[k].us / s_js[k].n), (unsigned long long)s_js[k].worst);
+         memset(s_js, 0, sizeof s_js);
+@@ -6017,16 +6022,133 @@
+                        atomic_load(&jx_walkers_made), atomic_load(&jx_list_threads_made));
+             sum = 0; worst = 0;
+         }
++    }
++}
++
++/* NFS spurs-job-async.patch: SPURS_JOB_ASYNC=N runs a chain's JOB commands on
++ * N pool threads without waiting for each one, up to the chain's maxContention
++ * at once, as jm2 hands them to its SPUs. The walker goes on to the next
++ * command; a SYNC/LWSYNC (or a JOBLIST, ABORT or a malformed stream) waits for
++ * the chain's jobs first, so the order the chain asks for is kept. Each job
++ * signals its own completion with its own mailbox answer when it ends.
++ * Shift's "Fragment Patcher" chain is fed a few jobs per kick and the main
++ * thread yield-spins on their slots (half its wall time); run one after
++ * another on the walker they took ~650 ms/s at speed on the iPad and held the
++ * race near 30 fps. 0 (default) = off. */
++#ifndef _WIN32
++#define JA_QMAX 256
++typedef struct { u32 jc_ea, ea, size_desc; int idx, slot; } ja_item;
++static pthread_mutex_t ja_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t  ja_post = PTHREAD_COND_INITIALIZER;   /* a job was queued */
++static pthread_cond_t  ja_end  = PTHREAD_COND_INITIALIZER;   /* a job ended      */
++static ja_item  ja_q[JA_QMAX];
++static unsigned ja_head, ja_tail;              /* ja_lock */
++static int      ja_inflight[MAX_JOBCHAINS];    /* ja_lock: queued or running, per chain slot */
++static int      ja_started;
++static atomic_int ja_walk[MAX_JOBCHAINS];      /* walkers inside jc_walk, per slot */
++
++static int ja_threads(void)
++{
++    static int n = -1;
++    if (n < 0) {
++        const char* e = getenv("SPURS_JOB_ASYNC");
++        const int v = (e && *e) ? atoi(e) : 0;
++        n = v < 0 ? 0 : v > 8 ? 8 : v;
++    }
++    return n;
++}
++
++static void* ja_worker(void* arg)
++{
++    (void)arg;
++    pthread_mutex_lock(&ja_lock);
++    for (;;) {
++        while (ja_head == ja_tail) pthread_cond_wait(&ja_post, &ja_lock);
++        const ja_item it = ja_q[ja_head++ % JA_QMAX];
++        pthread_mutex_unlock(&ja_lock);
++        { extern u32 g_spurs_job_ls_handle; g_spurs_job_ls_handle = it.jc_ea; }
++        g_spurs_job_mbox_valid = 0;
++        const u64 t0 = js_on() ? js_now_us() : 0;
++        jc_run_one_job(it.ea, it.idx, it.size_desc);
++        if (t0) js_add(7, it.jc_ea, js_now_us() - t0);
++        jc_signal_done(it.jc_ea);
++        pthread_mutex_lock(&ja_lock);
++        ja_inflight[it.slot]--;
++        pthread_cond_broadcast(&ja_end);
+     }
++    return NULL;
+ }
+ 
++static void ja_start(void)
++{
++    pthread_attr_t a;
++    pthread_attr_init(&a);
++    pthread_attr_setstacksize(&a, 4u << 20);   /* a job's context is ~260 KB */
++    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
++    for (int i = 0; i < ja_threads(); i++) {
++        pthread_t th;
++        if (pthread_create(&th, &a, ja_worker, NULL) == 0) ja_started++;
++    }
++    pthread_attr_destroy(&a);
++    fprintf(stderr, "[cellSpurs] SPURS_JOB_ASYNC: chain jobs run on %d pool thread(s) without waiting\n",
++            ja_started);
++}
++
++/* Queue one JOB; 0 if async is off (the caller runs it). Waits while the chain
++ * already has maxContention jobs out. */
++static int ja_submit(int slot, int max_cont, u32 jc_ea, u32 ea, int idx, u32 size_desc)
++{
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    if (slot < 0 || max_cont < 2 || !ja_threads()) return 0;
++    pthread_once(&once, ja_start);
++    if (!ja_started) return 0;
++    pthread_mutex_lock(&ja_lock);
++    while (ja_inflight[slot] >= max_cont || ja_tail - ja_head >= JA_QMAX)
++        pthread_cond_wait(&ja_end, &ja_lock);
++    ja_q[ja_tail++ % JA_QMAX] = (ja_item){ jc_ea, ea, size_desc, idx, slot };
++    ja_inflight[slot]++;
++    pthread_cond_signal(&ja_post);
++    pthread_mutex_unlock(&ja_lock);
++    return 1;
++}
++
++/* Wait for every job the chain has out. */
++static void ja_wait(int slot)
++{
++    if (slot < 0 || !ja_started) return;
++    pthread_mutex_lock(&ja_lock);
++    while (ja_inflight[slot] > 0) pthread_cond_wait(&ja_end, &ja_lock);
++    pthread_mutex_unlock(&ja_lock);
++}
++
++/* Shutdown + Join. Shutdown only cleared `running`, so Join returned while the
++ * walker was still inside the chain (waiting at a SYNC for its jobs); the game
++ * then freed the chain and the walker went on through the freed memory, about
++ * 120,000 garbage "jobs" a second for the rest of the run (Shift's short-lived
++ * "Rigid body" chains). With async on, Shutdown stops the walker and Join waits
++ * for it and for the chain's jobs. */
++static void ja_shutdown(int slot) { if (slot >= 0 && ja_threads()) ja_dead[slot] = 1; }
++static void ja_join(int slot)
++{
++    if (slot < 0 || !ja_threads()) return;
++    while (atomic_load(&ja_walk[slot]) > 0) usleep(50);
++    ja_wait(slot);
++}
++#else
++static int  ja_submit(int s, int m, u32 j, u32 e, int i, u32 z) { (void)s; (void)m; (void)j; (void)e; (void)i; (void)z; return 0; }
++static void ja_wait(int s) { (void)s; }
++static void ja_shutdown(int s) { (void)s; }
++static void ja_join(int s) { (void)s; }
++#endif
++
+ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc)
+ {
+     u32 pc = entry_ea, ret_pc = 0;
+     int jobs = 0;
+     u64 pass_t0 = 0;   /* SPURS_JOB_STATS: when the guard last opened */
+     int max_cont = 1, max_grab = 0;   /* spurs-job-batch.patch */
+-    { const int s = jc_slot_of(jc_ea);
++    const int aslot = jc_slot_of(jc_ea);   /* spurs-job-async.patch */
++    { const int s = aslot;
+       if (s >= 0) { max_cont = s_jobchains[s].max_cont; max_grab = s_jobchains[s].max_grab; } }
+     if (js_on()) {   /* spurs-chain-stats.patch: each chain's limits, once */
+         static u32 seen[16]; static int nseen;
+@@ -6040,6 +6162,16 @@
+     const int resume = jc_resume_on();
+     const int slot = resume ? jc_slot_of(jc_ea) : -1;
+     if (slot >= 0 && s_jobchains[slot].pc) pc = s_jobchains[slot].pc;
++    {   /* spurs-job-async.patch: SPURS_JC_DUMP=<chain hex>: the first walks' commands */
++        static int dumps = 0;
++        const char* d = getenv("SPURS_JC_DUMP");
++        if (d && *d && (u32)strtoul(d, NULL, 16) == jc_ea && dumps < 12) {
++            dumps++;
++            fprintf(stderr, "[cellSpurs] chain 0x%08X walk from 0x%08X:", jc_ea, pc);
++            for (u32 k = 0; k < 10; k++) fprintf(stderr, " %llx", (unsigned long long)vm_read64(pc + 8u * k));
++            fprintf(stderr, "\n");
++        }
++    }
+ #define JC_STOP_AT(at) do { if (slot >= 0) s_jobchains[slot].pc = (at); } while (0)
+     /* Bound IDLE steps, not total steps. A SPURS job chain is frequently a
+      * SERVICE LOOP -- guard, job, sync, next, repeat -- and is meant to run for
+@@ -6050,6 +6182,7 @@
+      * count that instead and reset it whenever real work happens. */
+     int idle = 0;
+     for (;; idle++) {
++        if (aslot >= 0 && ja_dead[aslot]) { ja_wait(aslot); return; }   /* spurs-job-async.patch: shut down */
+         if (idle > 4096) break;
+         u64 cmd = vm_read64(pc);
+         u32 op  = (u32)(cmd & 7);
+@@ -6057,6 +6190,11 @@
+ 
+         if (cmd != 0 && op == 0) {                    /* JOB */
+             u32 why = 5;   /* spurs-chain-stats.patch: kind for js_add when it runs alone */
++            if (ja_submit(aslot, max_cont, jc_ea, (u32)(cmd & ~7ull), jobs, size_desc)) {
++                jobs++;                  /* spurs-job-async.patch: it signals when it ends */
++                idle = 0;
++                pc += 8; continue;
++            }
+             /* NFS spurs-job-batch.patch: the JOB commands that follow, up to
+              * maxGrab, may run at once on up to maxContention SPUs. */
+             if (max_cont > 1 && max_grab > 1 && jb_helpers()) {
+@@ -6071,6 +6209,7 @@
+                     r.ea[m] = (u32)(c2 & ~7ull);
+                 }
+                 r.jc_ea = jc_ea; r.size_desc = size_desc; r.n = m; r.first = jobs;
++                why = m > 1 ? 4 : 3;
+                 const u64 b_t0 = js_on() ? js_now_us() : 0;
+                 if (m > 1 && jb_go(&r, (int)(m < (u32)max_cont ? m : (u32)max_cont) - 1)) {
+                     if (b_t0) js_add(6, jc_ea, js_now_us() - b_t0);
+@@ -6123,6 +6262,7 @@
+                   printf("[cellSpurs] chain 0x%08X: JOBLIST at 0x%08X -> %u job(s) of %u B at 0x%08X%s\n",
+                          jc_ea, jl, n, stride, base, ok ? "" : " -- implausible, skipped"); } }
+             if (ok) {
++                ja_wait(aslot);          /* spurs-job-async.patch */
+                 jl_run(jc_ea, base, stride, n);
+                 jobs += (int)n;
+                 idle = 0;
+@@ -6145,6 +6285,7 @@
+                 pc = ret_pc; ret_pc = 0; continue;
+             }
+             if (ext == (7 | (0 << 3))) {                      /* ABORT */
++                ja_wait(aslot);          /* spurs-job-async.patch */
+                 printf("[cellSpurs] chain 0x%08X: ABORT\n", jc_ea);
+                 return;
+             }
+@@ -6158,9 +6299,11 @@
+         }
+         /* NOP(0) / SYNC+LWSYNC(2, one virtual SPU: nothing to wait for) /
+          * FLUSH(5) / SET_LABEL (JOBLIST is handled above) */
++        if (op == 2) ja_wait(aslot);    /* spurs-job-async.patch: jobs out, SYNC waits */
+         pc += 8;
+     }
+     JC_STOP_AT(pc);
++    ja_wait(aslot);                      /* spurs-job-async.patch */
+     printf("[cellSpurs] chain 0x%08X: 4096 commands with no job run after %d "
+            "job(s) -- malformed?\n",
+            jc_ea, jobs);
+@@ -6189,7 +6332,19 @@
+ static int jck_go[MAX_JOBCHAINS];      /* jck_lock: a kick for that walker            */
+ #endif
+ 
+-static void jc_walk(int slot)
++static void jc_walk_body(int slot);
++static void jc_walk(int slot)   /* spurs-job-async.patch: counts walkers for Join */
++{
++#ifndef _WIN32
++    atomic_fetch_add(&ja_walk[slot], 1);
++    jc_walk_body(slot);
++    atomic_fetch_sub(&ja_walk[slot], 1);
++#else
++    jc_walk_body(slot);
++#endif
++}
++
++static void jc_walk_body(int slot)
+ {
+     /* TIMING PROBE (SPURS_JC_DELAY=ms): the real jm2 chain walker is async and
+      * picks up jobs as the PPU appends them + fills their descriptors. Our walk
+@@ -6329,6 +6484,7 @@
+     for (int i = 0; i < MAX_JOBCHAINS; i++) {
+         if (s_jobchains[i].jc_ea == (u32)jc_ea) {
+             s_jobchains[i].running = 0;   /* stop the walker; Join can now succeed */
++            ja_shutdown(i);               /* spurs-job-async.patch */
+             return CELL_OK;
+         }
+     }
+@@ -6358,6 +6514,7 @@
+             usleep(0);
+ #endif
+         }
++        ja_join(i);   /* spurs-job-async.patch: the walker and its jobs too */
+     }
+     return CELL_OK;
+ }

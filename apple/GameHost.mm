@@ -202,6 +202,34 @@ static void *runGame(void *raw) {
             // dialog. Send them when a message dialog opens and closes
             // (tools/patches/msgdialog-drawing-events.patch). NFS_DRAWING_EVENTS=0 turns it off.
             setenv("NFS_DRAWING_EVENTS", "1", 0);
+            // Phone speed: the FMOD sound thread finds each SPU job's code with a linear scan.
+            // Try the code it found last time first (checked byte for byte, as the scan does):
+            // 0 differences in 21 million lookups, and the thread took 26 % less CPU on the Mac
+            // (470 -> 347 ms/s). NFS_JOB_HINT=0 turns it off (apple/NativeSpu.c nfs_lookup).
+            setenv("NFS_JOB_HINT", "1", 0);
+            // Phone speed: keep one walker thread per SPU job chain instead of making a new host
+            // thread for each Run/Kick (about 200 a second in a race). SPURS_JC_KEEP=0 turns it off
+            // (tools/patches/spurs-jc-keep.patch).
+            setenv("SPURS_JC_KEEP", "1", 0);
+            // Phone speed: a second set of job helper threads, so a JOBLIST that finds the first
+            // set busy does not make 3 new threads (tools/patches/spurs-job-pools.patch).
+            // SPURS_JOB_POOLS=1 turns it off.
+            setenv("SPURS_JOB_POOLS", "2", 0);
+            // Phone speed: a finished fiber's host thread waits for the next fiber instead of
+            // exiting; each fiber run made a new 64 MB host thread, about 300 a second in a race
+            // (apple/Fiber.c). NFS_FIBER_KEEP=0 turns it off.
+            setenv("NFS_FIBER_KEEP", "1", 0);
+            // Phone speed: on the iPad the race's main PPU thread ran two thirds of its time on
+            // the efficiency cores. Boost it from the start (Shift has no resident job workers to
+            // wait for). NFS_FRAME_QOS=0 turns it off.
+            setenv("NFS_FRAME_QOS", "1", 0);
+            // Phone speed: run each job chain's JOB commands on 4 pool threads without waiting
+            // for each one (up to the chain's maxContention; a SYNC waits for them). The
+            // "Fragment Patcher" chain's jobs ran one after another and the main thread spun on
+            // them for half its time. iPad Pro M4 race at speed, same build, cool iPad:
+            // 34-54 fps off, 58-60 fps on; 6 threads was slower than 4
+            // (tools/patches/spurs-job-async.patch). SPURS_JOB_ASYNC=0 turns it off.
+            setenv("SPURS_JOB_ASYNC", "4", 0);
         }
         if (strcmp(game->id, "BLES00449") == 0) {
             setenv("GCM_WAIT_FOR_JUMP_PATCH", "1", 0);
@@ -256,10 +284,16 @@ static void *runGame(void *raw) {
         char *argv[] = {title, elf, nullptr};
         const char *frameQos = getenv("NFS_FRAME_QOS");
         const unsigned qosWorkers = strcmp(game->id, "BLES00175") == 0 ? 6 : strcmp(game->id, "BLES00449") == 0 ? 5 : 0;
-        if (qosWorkers && frameQos && strcmp(frameQos, "1") == 0) {
+        const bool qosNow = strcmp(game->id, "BLES00682") == 0;   // Shift: boost at once
+        if ((qosWorkers || qosNow) && frameQos && strcmp(frameQos, "1") == 0) {
             std::lock_guard<std::mutex> guard(frameQosLock);
             frameThread = pthread_self();
             frameWorkersNeeded = qosWorkers;
+            if (!qosWorkers) {
+                frameQosOverride = pthread_override_qos_class_start_np(frameThread, QOS_CLASS_USER_INTERACTIVE, 0);
+                fprintf(stderr, "[NFS frame QoS] primary PPU override %s at start\n",
+                        frameQosOverride ? "active" : "failed");
+            }
         }
         int code = nfs_guest_main(2, argv);
         endFrameQos();

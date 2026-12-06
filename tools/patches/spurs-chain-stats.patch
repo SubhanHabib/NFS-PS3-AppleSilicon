@@ -1,0 +1,66 @@
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -5484,7 +5484,9 @@
+ static void js_add(u32 kind, u32 key, u64 us)
+ {
+ #ifndef _WIN32
+-    static const char* const what[] = { "job binary", "chain pass", "job list" };
++    static const char* const what[] = { "job binary", "chain pass", "job list",
++        /* spurs-chain-stats.patch: how a chain's JOB commands ran */
++        "chain job alone (one JOB)", "chain job alone (pools busy)", "chain job alone (no batching)", "chain batch" };
+     pthread_mutex_lock(&s_js_lock);
+     const u64 now = js_now_us();
+     if (!s_js_t0) s_js_t0 = now;
+@@ -5498,7 +5500,7 @@
+         const double secs = (double)(now - s_js_t0) / 1e6;
+         for (int k = 0; k < JS_MAX && s_js[k].n; k++)
+             printf("[cellSpurs] job stats %.0f s: %s 0x%08X n=%llu (%.0f/s) %.1f ms/s, avg %llu us, worst %llu us\n",
+-                   secs, what[s_js[k].kind % 3], s_js[k].key, (unsigned long long)s_js[k].n,
++                   secs, what[s_js[k].kind % 7], s_js[k].key, (unsigned long long)s_js[k].n,
+                    (double)s_js[k].n / secs, (double)s_js[k].us / 1000.0 / secs,
+                    (unsigned long long)(s_js[k].us / s_js[k].n), (unsigned long long)s_js[k].worst);
+         memset(s_js, 0, sizeof s_js);
+@@ -6026,6 +6028,15 @@
+     int max_cont = 1, max_grab = 0;   /* spurs-job-batch.patch */
+     { const int s = jc_slot_of(jc_ea);
+       if (s >= 0) { max_cont = s_jobchains[s].max_cont; max_grab = s_jobchains[s].max_grab; } }
++    if (js_on()) {   /* spurs-chain-stats.patch: each chain's limits, once */
++        static u32 seen[16]; static int nseen;
++        int k = 0;
++        while (k < nseen && seen[k] != jc_ea) k++;
++        if (k == nseen && nseen < 16) {
++            seen[nseen++] = jc_ea;
++            fprintf(stderr, "[cellSpurs] chain 0x%08X: maxContention %d, maxGrab %d\n", jc_ea, max_cont, max_grab);
++        }
++    }
+     const int resume = jc_resume_on();
+     const int slot = resume ? jc_slot_of(jc_ea) : -1;
+     if (slot >= 0 && s_jobchains[slot].pc) pc = s_jobchains[slot].pc;
+@@ -6045,6 +6056,7 @@
+         u32 ext = (u32)(cmd & 127);
+ 
+         if (cmd != 0 && op == 0) {                    /* JOB */
++            u32 why = 5;   /* spurs-chain-stats.patch: kind for js_add when it runs alone */
+             /* NFS spurs-job-batch.patch: the JOB commands that follow, up to
+              * maxGrab, may run at once on up to maxContention SPUs. */
+             if (max_cont > 1 && max_grab > 1 && jb_helpers()) {
+@@ -6059,7 +6071,9 @@
+                     r.ea[m] = (u32)(c2 & ~7ull);
+                 }
+                 r.jc_ea = jc_ea; r.size_desc = size_desc; r.n = m; r.first = jobs;
++                const u64 b_t0 = js_on() ? js_now_us() : 0;
+                 if (m > 1 && jb_go(&r, (int)(m < (u32)max_cont ? m : (u32)max_cont) - 1)) {
++                    if (b_t0) js_add(6, jc_ea, js_now_us() - b_t0);
+                     for (u32 k = 0; k < m; k++) {   /* in order, each with its answer */
+                         g_spurs_job_mbox_valid = r.valid[k];
+                         g_spurs_job_mbox       = r.mbox[k];
+@@ -6074,7 +6088,9 @@
+                 }
+             }
+             { extern u32 g_spurs_job_ls_handle; g_spurs_job_ls_handle = jc_ea; }
++            const u64 a_t0 = js_on() ? js_now_us() : 0;
+             jc_run_one_job((u32)(cmd & ~7ull), jobs++, size_desc);
++            if (a_t0) js_add(why, jc_ea, js_now_us() - a_t0);
+             idle = 0;                    /* real work: the chain is healthy */
+             /* Signal per JOB, not per lap. The application waits once for each
+              * unit of work it queued -- this title notified the guard 7 times

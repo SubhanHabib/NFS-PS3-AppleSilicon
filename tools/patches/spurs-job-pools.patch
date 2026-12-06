@@ -1,0 +1,195 @@
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -5795,9 +5795,10 @@
+     u32 ea[JB_MAX];                  /* a run of JOB commands (stride == 0)  */
+     u32 mbox[JB_MAX], intr[JB_MAX], cmd[JB_MAX];
+     int valid[JB_MAX];
+-    int slots;                       /* helpers that may still join (jb_lock) */
++    int slots;                       /* helpers that may still join (pool lock) */
+     atomic_uint next, done;
+     atomic_int  refs;                /* helpers inside this run              */
++    struct jb_pool* pool;            /* spurs-job-pools.patch: the pool running it */
+ } jb_run;
+ 
+ static int jb_helpers(void)
+@@ -5812,13 +5813,34 @@
+ }
+ 
+ #ifndef _WIN32
+-static pthread_mutex_t jb_lock = PTHREAD_MUTEX_INITIALIZER;
+-static pthread_cond_t  jb_post = PTHREAD_COND_INITIALIZER;   /* a run was posted    */
+-static pthread_cond_t  jb_end  = PTHREAD_COND_INITIALIZER;   /* a run's last job ended */
+-static pthread_mutex_t jb_busy = PTHREAD_MUTEX_INITIALIZER;  /* held for one run    */
+-static jb_run*  jb_cur;      /* jb_lock */
+-static unsigned jb_gen;      /* jb_lock */
+-static int      jb_started;  /* jb_busy: helpers made, -1 if none could be */
++/* NFS spurs-job-pools.patch: SPURS_JOB_POOLS=2 adds a second helper pool. With
++ * one, a walker that found the pool busy ran a run of JOBs alone, and jl_run
++ * made 3 new threads for each JOBLIST (Shift: hundreds of threads a second in
++ * a race, which the phones pay for). A second walker now takes the next free
++ * pool; only when every pool is busy does it fall back as before. */
++typedef struct jb_pool {
++    pthread_mutex_t lock;
++    pthread_cond_t  post;    /* a run was posted       */
++    pthread_cond_t  end;     /* a run's last job ended */
++    pthread_mutex_t busy;    /* held for one run       */
++    jb_run*  cur;            /* lock */
++    unsigned gen;            /* lock */
++    int      started;        /* busy: helpers made, -1 if none could be */
++} jb_pool;
++#define JB_POOL_INIT { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, \
++                       PTHREAD_COND_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 }
++static jb_pool jb_pools[2] = { JB_POOL_INIT, JB_POOL_INIT };
++static int jb_npools(void)
++{
++    static int n = 0;
++    if (!n) {
++        const char* e = getenv("SPURS_JOB_POOLS");
++        const int v = (e && *e) ? atoi(e) : 1;
++        n = v < 1 ? 1 : v > 2 ? 2 : v;
++        if (n > 1) fprintf(stderr, "[cellSpurs] SPURS_JOB_POOLS: %d job helper pools\n", n);
++    }
++    return n;
++}
+ 
+ static void jb_take(jb_run* r)
+ {
+@@ -5838,29 +5860,29 @@
+             g_spurs_job_mbox_valid = 0;
+         }
+         if (atomic_fetch_add(&r->done, 1u) + 1u == r->n) {
+-            pthread_mutex_lock(&jb_lock);
+-            pthread_cond_broadcast(&jb_end);
+-            pthread_mutex_unlock(&jb_lock);
++            pthread_mutex_lock(&r->pool->lock);
++            pthread_cond_broadcast(&r->pool->end);
++            pthread_mutex_unlock(&r->pool->lock);
+         }
+     }
+ }
+ 
+ static void* jb_helper(void* arg)
+ {
+-    (void)arg;
++    jb_pool* P = (jb_pool*)arg;
+     unsigned seen = 0;
+-    pthread_mutex_lock(&jb_lock);
++    pthread_mutex_lock(&P->lock);
+     for (;;) {
+-        while (jb_gen == seen) pthread_cond_wait(&jb_post, &jb_lock);
+-        seen = jb_gen;
+-        jb_run* r = jb_cur;
++        while (P->gen == seen) pthread_cond_wait(&P->post, &P->lock);
++        seen = P->gen;
++        jb_run* r = P->cur;
+         if (!r || r->slots <= 0) continue;
+         r->slots--;
+         atomic_fetch_add(&r->refs, 1);
+-        pthread_mutex_unlock(&jb_lock);
++        pthread_mutex_unlock(&P->lock);
+         jb_take(r);
+         atomic_fetch_sub(&r->refs, 1);
+-        pthread_mutex_lock(&jb_lock);
++        pthread_mutex_lock(&P->lock);
+     }
+     return NULL;
+ }
+@@ -5869,37 +5891,43 @@
+  * all have ended. 0 when the pool is off or busy: the caller runs them. */
+ static int jb_go(jb_run* r, int helpers)
+ {
+-    if (!jb_helpers() || helpers <= 0 || pthread_mutex_trylock(&jb_busy) != 0) return 0;
+-    if (!jb_started) {
++    if (!jb_helpers() || helpers <= 0) return 0;
++    jb_pool* P = NULL;
++    for (int i = 0; i < jb_npools(); i++)
++        if (pthread_mutex_trylock(&jb_pools[i].busy) == 0) { P = &jb_pools[i]; break; }
++    if (!P) return 0;
++    if (!P->started) {
+         pthread_attr_t a;
+         pthread_attr_init(&a);
+         pthread_attr_setstacksize(&a, 4u << 20);   /* a job's context is ~260 KB */
+         pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+         for (int i = 0; i < jb_helpers(); i++) {
+             pthread_t th;
+-            if (pthread_create(&th, &a, jb_helper, NULL) == 0) jb_started++;
++            if (pthread_create(&th, &a, jb_helper, P) == 0) P->started++;
+         }
+         pthread_attr_destroy(&a);
+-        printf("[cellSpurs] job pool: %d helper thread(s) (SPURS_JOB_POOL)\n", jb_started);
+-        if (!jb_started) jb_started = -1;
++        printf("[cellSpurs] job pool %d: %d helper thread(s) (SPURS_JOB_POOL)\n",
++               (int)(P - jb_pools), P->started);
++        if (!P->started) P->started = -1;
+     }
+-    if (jb_started < 0) { pthread_mutex_unlock(&jb_busy); return 0; }
++    if (P->started < 0) { pthread_mutex_unlock(&P->busy); return 0; }
+     atomic_init(&r->next, 0u);
+     atomic_init(&r->done, 0u);
+     atomic_init(&r->refs, 0);
+-    pthread_mutex_lock(&jb_lock);
++    r->pool = P;
++    pthread_mutex_lock(&P->lock);
+     r->slots = helpers;
+-    jb_cur = r;
+-    jb_gen++;
+-    pthread_cond_broadcast(&jb_post);
+-    pthread_mutex_unlock(&jb_lock);
++    P->cur = r;
++    P->gen++;
++    pthread_cond_broadcast(&P->post);
++    pthread_mutex_unlock(&P->lock);
+     jb_take(r);
+-    pthread_mutex_lock(&jb_lock);
+-    while (atomic_load(&r->done) < r->n) pthread_cond_wait(&jb_end, &jb_lock);
+-    jb_cur = NULL;                                   /* no helper joins now */
+-    pthread_mutex_unlock(&jb_lock);
++    pthread_mutex_lock(&P->lock);
++    while (atomic_load(&r->done) < r->n) pthread_cond_wait(&P->end, &P->lock);
++    P->cur = NULL;                                   /* no helper joins now */
++    pthread_mutex_unlock(&P->lock);
+     while (atomic_load(&r->refs) > 0) sched_yield(); /* r lives on our stack */
+-    pthread_mutex_unlock(&jb_busy);
++    pthread_mutex_unlock(&P->busy);
+     return 1;
+ }
+ #else
+@@ -5911,6 +5939,9 @@
+  * SPURS_JOBLIST_THREADS host threads (default 4, 1 = in order on the walker)
+  * take them from a shared counter. Shift's PhysX lists hold 11 jobs, and run
+  * one at a time they cost the race most of its frame rate. */
++/* spurs-job-pools.patch: host threads made for job work, shown on the JOBLIST line. */
++static atomic_ulong jx_walkers_made, jx_list_threads_made;
++
+ static int jl_threads(void)
+ {
+     static int n = 0;
+@@ -5960,6 +5991,7 @@
+         pthread_attr_setstacksize(&a, 4u << 20);   /* jc_thread runs jobs on 1 MB */
+         for (int i = 1; i < t; i++)
+             if (pthread_create(&th[started], &a, jl_worker, &w) == 0) started++;
++        atomic_fetch_add(&jx_list_threads_made, (unsigned long)started);
+         pthread_attr_destroy(&a);
+     }
+ #endif
+@@ -5977,8 +6009,10 @@
+         if ((++lists & 255) == 0) {
+             const char* e = getenv("SPURS_JOBLIST_STATS");
+             if (!e || *e != '0')
+-                printf("[cellSpurs] JOBLIST %lu lists: avg %llu us, worst %llu us (%u jobs, %d threads)\n",
+-                       lists, sum / 256, worst, n, t);
++                printf("[cellSpurs] JOBLIST %lu lists: avg %llu us, worst %llu us (%u jobs, %d threads)"
++                       " | threads made so far: %lu chain walkers, %lu list workers\n",
++                       lists, sum / 256, worst, n, t,
++                       atomic_load(&jx_walkers_made), atomic_load(&jx_list_threads_made));
+             sum = 0; worst = 0;
+         }
+     }
+@@ -6239,6 +6273,7 @@
+             }
+ #endif
+             HANDLE th = CreateThread(NULL, 1u << 20, jc_thread, (LPVOID)(intptr_t)i, 0, NULL);
++            if (th) atomic_fetch_add(&jx_walkers_made, 1ul);
+             if (th) CloseHandle(th);
+             else {
+                 s_jobchains[i].running = 0;

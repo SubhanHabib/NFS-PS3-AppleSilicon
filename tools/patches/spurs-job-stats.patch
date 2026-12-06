@@ -1,0 +1,121 @@
+--- a/runtime/spu/spurs_job.c
++++ b/runtime/spu/spurs_job.c
+@@ -42,6 +42,76 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#ifndef _WIN32
++#include <time.h>
++#include <pthread.h>
++#ifdef __APPLE__
++#include <execinfo.h>
++#include <dlfcn.h>
++#endif
++/* NFS_JOB_STATS=1: every 10 s, jobs per second and where a job's host time goes
++ * (context clear, staging, the run), with the job's size and how many host threads ran jobs. */
++static int job_stats_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("NFS_JOB_STATS"); on = (e && *e == '1') ? 1 : 0; }
++    return on;
++}
++static uint64_t js_now(void)
++{
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
++}
++static uint64_t js_n, js_bin, js_end, js_io, js_init, js_stage, js_run, js_thr, js_t0;
++static __thread int js_seen;
++static void js_note(uint32_t bin, uint32_t end, uint32_t io_b, uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3)
++{
++    __atomic_add_fetch(&js_n, 1, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&js_bin, bin, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&js_end, end, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&js_io, io_b, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&js_init, t1 - t0, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&js_stage, t2 - t1, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&js_run, t3 - t2, __ATOMIC_RELAXED);
++    if (!js_seen) {
++        js_seen = 1;
++        __atomic_add_fetch(&js_thr, 1, __ATOMIC_RELAXED);
++        static uint64_t total;   /* who runs jobs: every 100th new thread, up to 60 lines */
++        const uint64_t tn = __atomic_add_fetch(&total, 1, __ATOMIC_RELAXED);
++        if (tn <= 20 || (tn % 100 == 0 && tn <= 4000)) {
++            char nm[64] = "";
++            pthread_getname_np(pthread_self(), nm, sizeof nm);
++            fprintf(stderr, "[job-stats] new job thread #%llu \"%s\"", (unsigned long long)tn, nm);
++#ifdef __APPLE__
++            {   /* raw return addresses; atos -o <binary> -l <base> turns them into names */
++                void* fr[14];
++                const int nf = backtrace(fr, 14);
++                Dl_info di;
++                if (dladdr((void*)js_note, &di)) fprintf(stderr, " base %p:", di.dli_fbase);
++                for (int i = 2; i < nf; i++) fprintf(stderr, " %p", fr[i]);
++            }
++#endif
++            fprintf(stderr, "\n");
++        }
++    }
++    uint64_t start = __atomic_load_n(&js_t0, __ATOMIC_RELAXED);
++    if (!start) { __atomic_compare_exchange_n(&js_t0, &start, t3, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED); return; }
++    if (t3 - start < 10000000000ull) return;
++    if (!__atomic_compare_exchange_n(&js_t0, &start, t3, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
++    uint64_t n = __atomic_exchange_n(&js_n, 0, __ATOMIC_RELAXED);
++    uint64_t b = __atomic_exchange_n(&js_bin, 0, __ATOMIC_RELAXED), e = __atomic_exchange_n(&js_end, 0, __ATOMIC_RELAXED);
++    uint64_t io = __atomic_exchange_n(&js_io, 0, __ATOMIC_RELAXED), ti = __atomic_exchange_n(&js_init, 0, __ATOMIC_RELAXED);
++    uint64_t ts = __atomic_exchange_n(&js_stage, 0, __ATOMIC_RELAXED), tr = __atomic_exchange_n(&js_run, 0, __ATOMIC_RELAXED);
++    uint64_t th = __atomic_exchange_n(&js_thr, 0, __ATOMIC_RELAXED);
++    double s = (double)(t3 - start) / 1e9;
++    if (!n) return;
++    fprintf(stderr, "[job-stats] %.1f jobs/s | avg bin %llu B, regions end %llu B, io %llu B | avg us: clear %.1f, stage %.1f, run %.1f"
++                    " | host ms/s: clear %.0f, stage %.0f, run %.0f | new host threads %.1f/s\n",
++            n / s, (unsigned long long)(b / n), (unsigned long long)(e / n), (unsigned long long)(io / n),
++            ti / 1e3 / n, ts / 1e3 / n, tr / 1e3 / n, ti / 1e6 / s, ts / 1e6 / s, tr / 1e6 / s, th / s);
++}
++#endif
+ 
+ extern uint8_t* vm_base;
+ extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
+@@ -185,8 +255,15 @@
+     /* NFS: stage the job straight into the context's store. It was staged in
+      * a calloc'd copy, then copied in whole: two more 256 KB passes per job.
+      * spu_context_init zeroes the store, as the calloc did. */
++#ifndef _WIN32
++    const int js_on = job_stats_on();
++    const uint64_t js_a = js_on ? js_now() : 0;
++#endif
+     spu_context ctx;
+     spu_context_init(&ctx, 0);
++#ifndef _WIN32
++    const uint64_t js_b = js_on ? js_now() : 0;
++#endif
+     uint8_t* ls = ctx.ls;
+ 
+     /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
+@@ -283,8 +360,9 @@
+     /* SPURS_JOB_DESCDUMP=1: hexdump the guest job descriptor. The SPU derives
+      * its DMA and atomic EAs from these words, so when a job spins on a
+      * lock-line address that is not backed, this is what to read first. */
+-    { static int _d = 0;
+-      if (_d < 4 && getenv("SPURS_JOB_DESCDUMP") && _d++ < 4) {
++    { static int _d = 0, _on = -1;   /* NFS: getenv once, not once per job (30k/s) */
++      if (_on < 0) _on = getenv("SPURS_JOB_DESCDUMP") ? 1 : 0;
++      if (_on && _d < 4 && _d++ < 4) {
+           fprintf(stderr, "[spurs-job] desc @0x%08X (%u bytes):", job_ea, dsz);
+           for (uint32_t o = 0; o < dsz && o < 128; o += 4) {
+               if ((o & 31) == 0) fprintf(stderr, "\n    +%02X:", o);
+@@ -369,7 +447,13 @@
+      * and trips its parameter guard, which HALTS -- ending the run. So the
+      * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
+      * noise, not a failure: the job's real work finished before the jump. */
++#ifndef _WIN32
++    const uint64_t js_c = js_on ? js_now() : 0;
++#endif
+     spu_run_with_halt(entry, &ctx);
++#ifndef _WIN32
++    if (js_on) js_note(size_bin, p, io_used, js_a, js_b, js_c, js_now());
++#endif
+ 
+     /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
+      * the SPU printf service, NOT query results -- value 0x83C0 from the sound

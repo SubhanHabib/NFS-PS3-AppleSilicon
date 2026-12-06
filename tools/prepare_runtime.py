@@ -54,6 +54,47 @@ struct NfsAudioWait {
         nfs_audio_wait_note(num, obj, (uint32_t)c->lr, (int64_t)(int32_t)c->gpr[3], on == 1 ? t0 : 0, t1, c0, c1);
     }
 };
+/* NFS_MAIN_SC=1: wall time of each lv2 call the main PPU thread (tid 1) makes, by call number
+ * and the lifted function that made it, every 10 s as [main-sc]. Shows what a frame waits on. */
+static void nfs_main_sc_note(uint32_t num, void* ra, uint64_t ns, uint64_t now)
+{
+    enum { N = 256 };
+    static struct { uint32_t num; void* ra; uint64_t n, ns; } t[N];
+    static uint64_t t0;
+    if (!t0) t0 = now;
+    unsigned h = (unsigned)((((uintptr_t)ra >> 2) * 2654435761u) ^ num) & (N - 1);
+    for (int k = 0; k < N; k++, h = (h + 1) & (N - 1))
+        if ((t[h].ra == ra && t[h].num == num) || !t[h].ra) { t[h].ra = ra; t[h].num = num; t[h].n++; t[h].ns += ns; break; }
+    if (now - t0 < 10000000000ull) return;
+    const double win = (double)(now - t0) / 1e9;
+    uint64_t all = 0;
+    for (int i = 0; i < N; i++) all += t[i].ns;
+    fprintf(stderr, "[main-sc] %.1f s: %.1f%% of the main thread's wall time in lv2 calls\\n", win, 100.0 * (double)all / 1e9 / win);
+    for (int shown = 0; shown < 12; shown++) {
+        int b = -1;
+        for (int i = 0; i < N; i++) if (t[i].n && (b < 0 || t[i].ns > t[b].ns)) b = i;
+        if (b < 0) break;
+        fprintf(stderr, "[main-sc]   sys %3u from func_%08X: %7.0f/s, avg %7.1f us, %5.1f%% of wall\\n", t[b].num,
+                ppu_prof_resolve_host(t[b].ra), (double)t[b].n / win, (double)t[b].ns / 1e3 / (double)t[b].n,
+                100.0 * (double)t[b].ns / 1e9 / win);
+        t[b].n = 0;
+    }
+    memset(t, 0, sizeof t);
+    t0 = now;
+}
+struct NfsMainSc {
+    uint32_t num; void* ra; uint64_t t0;
+    NfsMainSc(ppu_context* ctx, void* r) : num((uint32_t)ctx->gpr[11]), ra(r), t0(0) {
+        static int on = -1;
+        if (on < 0) { const char* e = getenv("NFS_MAIN_SC"); on = e && *e == '1'; }
+        if (on && ctx->thread_id == 1) t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    }
+    ~NfsMainSc() {
+        if (!t0) return;
+        const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        nfs_main_sc_note(num, ra, t1 - t0, t1);
+    }
+};
 #endif
 /* GCM_PUMP_USLEEP=1: deliver pending vblank/flip handlers when a guest thread polls with
  * sys_timer_usleep. They are otherwise delivered only at HLE import calls. Most Wanted (2012)
@@ -69,6 +110,7 @@ static inline void nfs_usleep_gcm_pump(void)
 """ + anchor + """
 #if defined(__APPLE__)
     NfsAudioWait _nfs_aw{ ctx };
+    NfsMainSc _nfs_ms{ ctx, __builtin_return_address(0) };
 #endif
     if ((uint32_t)ctx->gpr[11] == 141) nfs_usleep_gcm_pump();""")
     # sys_mmapper_allocate_address bumped from 0x11000000 with nothing in its way. Rivals
@@ -236,7 +278,7 @@ static int gstack_oob(uint32_t a, uint32_t n)
         ("sys_ppu_thread.c", "runtime/syscalls/sys_ppu_thread.c", "ppu-thread-qos.patch", "ppu-stack-guard.patch",
          "freeze-dump-file.patch"),
         ("rsx_draw_engine.h", "libs/video/rsx_draw_engine.h", "rsx-volume-interface.patch"),
-        ("rsx_draw_engine.c", "libs/video/rsx_draw_engine.c", "rsx-volume-engine.patch", "rsx-scanout-timing.patch", "rsx-sampled-textures.patch", "rsx-live-render-scale.patch", "rsx-rscale-zfix.patch", "rsx-fp-gamma.patch", "rsx-surface-recycle.patch", "rsx-main-target-writeback.patch", "rsx-trace-arm.patch"),
+        ("rsx_draw_engine.c", "libs/video/rsx_draw_engine.c", "rsx-volume-engine.patch", "rsx-scanout-timing.patch", "rsx-sampled-textures.patch", "rsx-live-render-scale.patch", "rsx-rscale-zfix.patch", "rsx-fp-gamma.patch", "rsx-surface-recycle.patch", "rsx-main-target-writeback.patch", "rsx-trace-arm.patch", "rsx-draw-debug.patch"),
         ("rsx_fp_decompiler.c", "libs/video/rsx_fp_decompiler.c", "rsx-volume-shader.patch"),
         ("rsx_metal_backend.m", "libs/video/rsx_metal_backend.m", "rsx-volume-metal.patch", "metal-ordered-scanout.patch", "metal-surface-views.patch", "metal-stencil-view.patch", "metal-temporal.patch", "metal-shader-cache.patch", "metal-live-upscaler.patch", "metal-frame-pace.patch", "metal-present-diag.patch", "metal-gpu-errors.patch", "metal-cube-square.patch"),
         ("rsx_dispatch.c", "libs/video/rsx_dispatch.c", "rsx-multisample-surface.patch"),
@@ -251,10 +293,12 @@ static int gstack_oob(uint32_t a, uint32_t n)
         ("cellVdec.c", "libs/codec/cellVdec.c", "vdec-native-mpeg.patch"),
         ("cellSpurs.c", "libs/spurs/cellSpurs.c", "spurs-task-claim.patch", "spurs-jobchain-resume.patch",
          "spurs-chain-done-task-queues.patch", "spurs-guard-kick.patch", "spurs-joblist.patch",
-         "spurs-job-batch.patch", "spurs-task-add-lock.patch"),
+         "spurs-job-batch.patch", "spurs-task-add-lock.patch", "spurs-jc-keep.patch",
+         "spurs-job-pools.patch", "spurs-chain-stats.patch", "spurs-job-async.patch"),
         ("spu_workload.c", "runtime/spu/spu_workload.c", "spu-task-claim.patch", "spu-job-fingerprint-cache.patch",
-         "spu-task-mfc-release.patch", "spu-taskset-lock.patch"),
-        ("spurs_job.c", "runtime/spu/spurs_job.c", "spurs-job-staging.patch", "spurs-job-mfc-release.patch"),
+         "spu-task-mfc-release.patch", "spu-taskset-lock.patch", "spu-task-quiet.patch"),
+        ("spurs_job.c", "runtime/spu/spurs_job.c", "spurs-job-staging.patch", "spurs-job-mfc-release.patch",
+         "spurs-job-stats.patch"),
         ("cellMsgDialog.c", "libs/system/cellMsgDialog.c", "msgdialog-drawing-events.patch", "msgdialog-drawing-pace.patch"),
         ("ppu_hle.cpp", "runtime/ppu/ppu_hle.cpp", "hle-trace-filter.patch", "hle-bt-nid.patch"),
         # Unchanged; built from here so it finds the spu_context.h below (Build 18).
