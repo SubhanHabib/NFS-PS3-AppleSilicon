@@ -320,6 +320,20 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
             if cases:
                 tables[insn.addr] = cases
     return tables
+
+
+# Vector lanes are big-endian in ctx->vr; vmx_lanes lowers the ops the SDK
+# reads through host-order pointers (Rivals' collision tree walk among them).
+_sdk_translate_op = PPULifter._translate_op
+
+
+def _translate_op_big_endian(self, insn, func):
+    from vmx_lanes import lower
+    text = lower(insn.mnemonic, _parse_operands(insn.operands))
+    return _sdk_translate_op(self, insn, func) if text is None else text
+
+
+PPULifter._translate_op = _translate_op_big_endian
 """ + passes)
     source = source.replace(anchor, """        from lift_ppu import lr_inline_switch
         anchored = lr_inline_switch(all_insns[max(0, i-64):i+1], read_u32, toc, text_lo, text_hi)
