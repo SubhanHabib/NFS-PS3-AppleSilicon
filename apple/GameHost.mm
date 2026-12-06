@@ -186,6 +186,13 @@ static void *runGame(void *raw) {
             // still in, so job commits were lost and the job queue filled until the game hung (5 Dec).
             // Allow 2 frames ahead, as the halves need (tools/patches/gcm-guest-poke.patch).
             setenv("GCM_GUEST_POKE", "0184C444:2:1", 0);
+            // Rivals' car revved but stayed at 0 mph: its wheel raycasts and terrain heightfield
+            // use async/RSX paths that never return a hit here (6 Dec, runs rv46-rv58). Frostbite
+            // reads "-Table.Member value" settings only if allowCommandlineSettings is "true", and
+            // the EBOOT hard-codes "false" at 0x13092E4 (patching EBOOT.elf breaks its SHA check),
+            // so poke "true\0" there and pass the two physics settings as process args.
+            setenv("PPU_POKE", "13092e4:74727565,13092e8:0", 0);
+            setenv("PS3_ARGV", "-Physics.EnableASyncWheelRaycasts;false;-Physics.HeightfieldRSXStreaming;false", 0);
         }
         // Shift: some ring CALLs point into a draw list that a later list has overwritten.
         // Wait briefly at such a CALL, then skip it, and never walk a stale return address
