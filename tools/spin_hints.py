@@ -46,9 +46,9 @@ for name in sys.argv[2:]:
     if HINT in new and BLOCK.search(new):
         new = BLOCK.sub(lambda m: m.group(1) + b'nfs_ppu_spin_hint(); /* %d x "or 31,31,31" */\n' % m.group(0).count(HINT), new)
         decl += b'extern "C" void nfs_ppu_spin_hint(void);\n'
-    new, fixed = title_fixes.apply(new)
+    new, fixed, fix_decl = title_fixes.apply(new)
     if fixed:
-        decl += title_fixes.DECL
+        decl += title_fixes.DECL + fix_decl
     if any(n in new for n in names):
         new, s, w = guest_sjlj.rewrite(new, callees, longjmps)
         sites += s

@@ -1,0 +1,60 @@
+--- source
++++ source
+@@ -1210,6 +1210,21 @@
+ 
+ static u32 s_object[8];
+ static NfsRsxTransfer s_m2mf[8];
++
++/* NFS: before an RSX copy reads guest memory, let the draw engine store any
++ * target it drew there (RT_COPY_WRITEBACK=1, rsx_draw_engine.c). GCM_COPY_LOG=N
++ * logs the first N copies (NV0039 and NV3089) with where they read and write. */
++#if defined(__APPLE__)
++void rsx_draw_engine_copy_source(int local, u32 offset, u32 bytes);
++#else
++static inline void rsx_draw_engine_copy_source(int local, u32 offset, u32 bytes) { (void)local; (void)offset; (void)bytes; }
++#endif
++static int gcm_copy_log_left(void)
++{
++    static int left = -1;
++    if (left < 0) { const char* e = getenv("GCM_COPY_LOG"); left = e ? atoi(e) : 0; if (left < 0) left = 0; }
++    return left > 0 ? left-- : 0;
++}
+ 
+ static u8* gcm_m2mf_map(u32 dma, u32 off, u32 *available)
+ {
+@@ -1274,7 +1289,19 @@
+         case 0x31c: t->columns = word; break;
+         case 0x320: t->rows = word; break;
+         case 0x324: t->format = word; break;
+-        case 0x328:
++        case 0x328: {
++            int64_t lo, hi;
++            const u32 step = t->format & 255u;
++            const int src_ok = t->columns && t->rows && step &&
++                nfs_rsx_extent(t->input, t->input_pitch, t->rows, t->columns, step, &lo, &hi);
++            if (src_ok && nfs_rsx_dma(t->input_dma))
++                rsx_draw_engine_copy_source(t->input_dma == NFS_RSX_LOCAL_DMA, (u32)lo, (u32)(hi - lo));
++            if (gcm_copy_log_left())
++                printf("[GCM copy] NV0039 %s %08X pitch %d -> %s %08X pitch %d, %u x %u rows, fmt %X\n",
++                       t->input_dma == NFS_RSX_LOCAL_DMA ? "local" : "main", t->input, t->input_pitch,
++                       t->output_dma == NFS_RSX_LOCAL_DMA ? "local" : "main", t->output, t->output_pitch,
++                       t->columns, t->rows, t->format);
++        }
+             if (nfs_rsx_m2mf_copy(t, gcm_m2mf_map)) {
+ #if defined(__APPLE__)
+                 rsx_draw_engine_data_epoch();
+@@ -1342,6 +1369,14 @@
+     u32 in_pitch = s_nv3089.in_fmt & 0xFFFF;
+     u32 dst_pitch = s_gcm2d.pitch >> 16;
+     if (!out_w || !out_h || !in_pitch || !dst_pitch) return;
++    { const int sl = (s_nv3089.src_dma != 0xFEED0001u);
++      const u32 in_h = s_nv3089.in_sz >> 16;
++      if (in_h) rsx_draw_engine_copy_source(sl, s_nv3089.in_off, in_pitch * in_h);
++      if (gcm_copy_log_left())
++          printf("[GCM copy] NV3089 %s %08X pitch %u %ux%u -> %s %08X pitch %u %ux%u at %u,%u fmt %X swz %d\n",
++                 sl ? "local" : "main", s_nv3089.in_off, in_pitch, s_nv3089.in_sz & 0xFFFF, in_h,
++                 s_gcm2d.dst_dma != 0xFEED0001u ? "local" : "main", s_gcm2d.dst_offset, dst_pitch,
++                 out_w, out_h, out_x, out_y, s_nv3089.fmt & 0xFF, s_nv309e.active); }
+     /* NV3089_GATE=<file>: log every blit's geometry while <file> exists, so a
+      * capture covers the scene of interest instead of the first N since boot. */
+     { static const char* gate = (const char*)-1; static unsigned poll; static int open_gate;

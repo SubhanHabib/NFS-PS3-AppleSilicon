@@ -35,16 +35,74 @@ FIXES = [
      b'              }\n'
      b'              if (junk) vm_write8(q + 0x54, 0);\n'
      b'          } }\n'),
+    # Rivals (BLES01894) trace, only with NFS_RIVALS_TRACE=1: participant vehicle set (00781BEC),
+    # replication unpack (00781FB0), stream-control focus (007B847C) and the streaming focus callback
+    # (007B7B64: camera manager views). For the event start car hand-over (streaming follows the old car).
+    (b'void rivals_func_00781BEC(ppu_context* ctx) {\n',
+     b'void rivals_func_00781BEC(ppu_context* ctx) {\n        nfs_rv_log_setveh(ctx); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'void rivals_func_00781FB0(ppu_context* ctx) {\n',
+     b'void rivals_func_00781FB0(ppu_context* ctx) {\n        nfs_rv_log_call(ctx, "unpack"); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'void rivals_func_007B847C(ppu_context* ctx) {\n',
+     b'void rivals_func_007B847C(ppu_context* ctx) {\n        nfs_rv_log_call(ctx, "streamfocus"); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'void rivals_func_007B7B64(ppu_context* ctx) {\n',
+     b'void rivals_func_007B7B64(ppu_context* ctx) {\n        nfs_rv_log_focus(ctx); /* tools/title_fixes.py */\n',
+     'rv'),
 ]
 
 DECL = b'#include <stdlib.h>\n'
 
+DECLS = {
+    'rv': b'''#include <stdio.h>
+#include <string.h>
+static int nfs_rv_on(void) { static int on = -1; if (on < 0) { const char* e = getenv("NFS_RIVALS_TRACE"); on = e && *e && *e != '0'; } return on; }
+static float nfs_rv_f(uint32_t a) { uint32_t u = vm_read32(a); float f; memcpy(&f, &u, 4); return f; }
+static void nfs_rv_log_setveh(ppu_context* ctx) {
+    if (!nfs_rv_on()) return;
+    uint32_t p = (uint32_t)ctx->gpr[3], o = vm_read32(p + 0x108);
+    fprintf(stderr, "[rvtrace] setveh p=%08x h=%08x old=%08x owner=%08x/%08x lr=%08x\\n", p, (uint32_t)ctx->gpr[4],
+            vm_read32(p + 0x10C), o, o ? vm_read32(o) : 0, (uint32_t)ctx->lr);
+}
+static void nfs_rv_log_call(ppu_context* ctx, const char* what) {
+    if (!nfs_rv_on()) return;
+    static unsigned n[2]; unsigned* k = &n[what[0] == 'u'];
+    if (++*k > 40 && *k % 600) return;
+    fprintf(stderr, "[rvtrace] %s #%u r3=%08x r4=%08x r5=%08x lr=%08x\\n", what, *k, (uint32_t)ctx->gpr[3],
+            (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5], (uint32_t)ctx->lr);
+}
+static void nfs_rv_log_focus(ppu_context* ctx) {
+    if (!nfs_rv_on()) return;
+    static unsigned n; static uint32_t last;
+    uint32_t cb = (uint32_t)ctx->gpr[3], g = vm_read32(0x019765D0);
+    if (!g) return;
+    uint32_t arr = vm_read32(g + 4), cnt = vm_read32(g + 8);
+    uint32_t v0 = cnt ? vm_read32(arr) : 0, cam = v0 ? vm_read32(v0 + 0x108) : 0;
+    if (cam == last && (++n % 300)) return;
+    last = cam;
+    fprintf(stderr, "[rvtrace] focus #%u cb=%08x ovr=%u/%u views=%u", n, cb, vm_read8(cb + 0x95), vm_read8(cb + 0x96), cnt);
+    for (uint32_t i = 0; i < cnt && i < 4; i++) {
+        uint32_t v = vm_read32(arr + 4 * i), c = v ? vm_read32(v + 0x108) : 0;
+        if (!v) continue;
+        fprintf(stderr, " | v%u %08x cam %08x vt %08x t %.1f %.1f %.1f st %08x %08x %08x", i, v, c, c ? vm_read32(c) : 0,
+                c ? nfs_rv_f(c + 0x40) : 0.f, c ? nfs_rv_f(c + 0x44) : 0.f, c ? nfs_rv_f(c + 0x48) : 0.f,
+                vm_read32(v + 0xFC), vm_read32(v + 0x100), vm_read32(v + 0x104));
+    }
+    fprintf(stderr, "\\n");
+}
+''',
+}
+
 
 def apply(data):
-    """Return (new data, number of fixes applied)."""
-    count = 0
-    for old, new in FIXES:
+    """Return (new data, number of fixes applied, extra declarations for them)."""
+    count, extra = 0, b''
+    for fix in FIXES:
+        old, new = fix[0], fix[1]
         if data.count(old) == 1:
             data = data.replace(old, new)
             count += 1
-    return data, count
+            if len(fix) > 2 and DECLS[fix[2]] not in extra:
+                extra += DECLS[fix[2]]
+    return data, count, extra

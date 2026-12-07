@@ -1,0 +1,281 @@
+--- rsx_draw_engine.c
++++ rsx_draw_engine.c
+@@ -115,6 +115,10 @@
+     u32 fb_frame;          /*   and its frame                              */
+     u32 used;              /* frame it was last drawn to or sampled (NFS)  */
+     int wb_dirty;          /* NFS RT_WRITEBACK: drawn since its last copy  */
++    u32 mwb_pitch;         /* NFS MAIN_RT_WRITEBACK: guest pitch, colour   */
++    u8  mwb_cfmt, mwb_swz; /*   format and swizzle at the last draw, and   */
++    u8  mwb_dirty;         /*   drawn since its last copy                  */
++    u8  cwb_dirty;         /* NFS RT_COPY_WRITEBACK: same, for RSX copies  */
+ } eng_surface;
+ 
+ typedef struct {
+@@ -379,11 +383,234 @@
+             logs++; last_off = s->offset;
+             fprintf(stderr, "[rsx engine] write-back f%u s%u main off=%08X %ux1 fmt=%d bytes %02X%02X %02X%02X %02X%02X %02X%02X\n",
+                     g.frames, i, s->offset, s->w, (int)s->fmt,
++                    dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7]);
++        }
++    }
++}
++
++/* NFS: MAIN_RT_WRITEBACK (default 0; 1 = on). Every colour target in MAIN
++ * memory of at most MAIN_RT_WRITEBACK_MAX pixels (default 65536 = 256x256) is
++ * copied back to guest memory after a draw or clear writes it, at the next
++ * point where the guest may look: an RSX label or semaphore release, a
++ * SET_REFERENCE, a 2D transfer (all of these call g_rsx_vtx_sync) and the
++ * present. Rivals (Frostbite 2) renders terrain tiles on the RSX into main
++ * memory (256x256 x3 MRT, 64x64 and 64x256 targets) for the CPU and SPUs to
++ * read; the engine kept them on the GPU only, and the car found no ground on
++ * terrain (6 Dec 2026, runs rv55-rv59). Stored as the RSX stores them:
++ * pitch-linear, A8R8G8B8 as bytes A,R,G,B, float formats big-endian per
++ * channel. Swizzled targets and 16-bit formats are skipped.
++ * MAIN_RT_WRITEBACK_B8=r|g|b|a picks the channel a B8 target keeps (default b). */
++#include <pthread.h>
++static int s_mwb_on = -1;
++static u32 s_mwb_max = 65536u;
++static int s_mwb_any, s_mwb_b8 = 2;
++static pthread_t s_mwb_thread;
++static int s_mwb_have_thread;
++static void (*s_mwb_prev_sync)(void);
++static void eng_mwb_flush(const char* why);
++static void eng_mwb_sync(void)
++{
++    /* Only on the thread that draws: the engine is not thread-safe. */
++    if (s_mwb_any && s_mwb_have_thread && pthread_equal(pthread_self(), s_mwb_thread))
++        eng_mwb_flush("sync");
++    if (s_mwb_prev_sync) s_mwb_prev_sync();
++}
++static int eng_mwb_enabled(void)
++{
++    if (__builtin_expect(s_mwb_on >= 0, 1)) return s_mwb_on;
++    const char* e = getenv("MAIN_RT_WRITEBACK");
++    s_mwb_on = (e && *e == '1') ? 1 : 0;
++    e = getenv("MAIN_RT_WRITEBACK_MAX");
++    if (e && *e && atol(e) > 0) s_mwb_max = (u32)atol(e);
++    e = getenv("MAIN_RT_WRITEBACK_B8");
++    if (e && *e) s_mwb_b8 = *e == 'r' ? 0 : *e == 'g' ? 1 : *e == 'a' ? 3 : 2;
++    if (s_mwb_on) {
++        extern void (*g_rsx_vtx_sync)(void);
++        s_mwb_prev_sync = g_rsx_vtx_sync;
++        g_rsx_vtx_sync = eng_mwb_sync;
++    }
++    fprintf(stderr, "[rsx engine] main-memory target write-back %s (MAIN_RT_WRITEBACK, up to %u pixels)\n",
++            s_mwb_on ? "ON" : "off", s_mwb_max);
++    return s_mwb_on;
++}
++
++/* NFS: RT_COPY_WRITEBACK (default 0; 1 = on). The RSX's own copies (NV0039
++ * buffer copies and NV3089 blits, done on guest memory in cellGcmSys.c) read
++ * guest memory, but a target the engine drew holds its pixels on the GPU only.
++ * Before such a copy, every target drawn since its last copy that overlaps the
++ * source range (local or main memory, any size) is copied back to guest
++ * memory first, in the same layout as MAIN_RT_WRITEBACK. Rivals keeps its
++ * terrain heightfield atlas on the RSX (Physics.HeightfieldRSXStreaming) and
++ * has the RSX copy blocks out of it for physics. */
++static int s_cwb_on = -1;
++static int eng_cwb_enabled(void)
++{
++    if (__builtin_expect(s_cwb_on >= 0, 1)) return s_cwb_on;
++    const char* e = getenv("RT_COPY_WRITEBACK");
++    s_cwb_on = (e && *e == '1') ? 1 : 0;
++    if (s_cwb_on) fprintf(stderr, "[rsx engine] copy-source target write-back ON (RT_COPY_WRITEBACK)\n");
++    return s_cwb_on;
++}
++
++static void eng_mwb_mark(const u32* targets, u32 n_targets)
++{
++    const int m = eng_mwb_enabled(), c = eng_cwb_enabled();
++    if (!m && !c) return;
++    rsx_dsp_surface sf;
++    int have = 0;
++    for (u32 i = 0; i < n_targets; i++) {
++        eng_surface* s = &g.surfaces[targets[i]];
++        if (!s->w || !s->h) continue;
++        const int mm = m && s->location == RSX_LOCATION_MAIN && s->w * s->h <= s_mwb_max;
++        if (!mm && !c) continue;
++        if (!have) { rsx_dsp_get_surface(&g.rsx, &sf); have = 1; }
++        /* Slot 0 is colour A, or B alone when SET_SURFACE_COLOR_TARGET selects it. */
++        const u32 att = i ? i : (sf.color_target == CELL_GCM_SURFACE_TARGET_1 ? 1u : 0u);
++        if (att > 3u) continue;
++        s->mwb_pitch = sf.color_pitch[att];
++        s->mwb_cfmt = (u8)(sf.color_format & 0x1Fu);
++        s->mwb_swz = sf.raster_type == 2u;
++        if (mm) { s->mwb_dirty = 1; s_mwb_any = 1; }
++        if (c) s->cwb_dirty = 1;
++        if (!s_mwb_have_thread) { s_mwb_thread = pthread_self(); s_mwb_have_thread = 1; }
++    }
++}
++
++/* Copy one drawn colour target back to guest memory, as the RSX stores it.
++ * Returns the guest bytes per pixel, or 0 when it was skipped. */
++static u32 eng_rt_store(eng_surface* s, int* submitted)
++{
++    static u8* buf; static size_t cap;
++    if (!s->handle || s->mwb_swz) return 0;
++    u32 hbpp;
++    switch (s->fmt) {
++    case RSX_BE_FMT_R8G8B8A8:        hbpp = 4u;  break;
++    case RSX_BE_FMT_R16G16B16A16F:   hbpp = 8u;  break;
++    case RSX_BE_FMT_R32F:            hbpp = 4u;  break;
++    case RSX_BE_FMT_R32G32B32A32F:   hbpp = 16u; break;
++    default: return 0;
++    }
++    const u32 cf = s->mwb_cfmt;
++    u32 gbpp;
++    switch (cf) {
++    case 4: case 5: case 8: case 14: case 15: case 16: gbpp = 4u; break;
++    case 9:  gbpp = 1u; break;
++    case 10: gbpp = 2u; break;
++    case 11: gbpp = 8u; break;
++    case 12: gbpp = 16u; break;
++    case 13: gbpp = 4u; break;
++    default: return 0;
++    }
++    /* The host target must hold what the guest format needs. */
++    if ((cf <= 10u || cf >= 14u) ? s->fmt != RSX_BE_FMT_R8G8B8A8 : hbpp != gbpp) return 0;
++    const u32 pitch = s->mwb_pitch;
++    if (pitch < s->w * gbpp || pitch > 65536u) return 0;
++#if defined(__APPLE__)
++    const u32 sw = s->aw ? s->aw : s->w, sh = s->ah ? s->ah : s->h;
++#else
++    const u32 sw = s->w, sh = s->h;
++#endif
++    const size_t need = (size_t)sw * sh * hbpp;
++    if (cap < need) {
++        u8* n = (u8*)realloc(buf, need);
++        if (!n) return 0;
++        buf = n; cap = need;
++    }
++    u8* dst = (u8*)eng_guest_ptr(NULL, s->location, s->offset, pitch * (s->h - 1u) + s->w * gbpp);
++    if (!dst) return 0;
++    if (!*submitted) {
++        if (g.be->submit_and_wait) g.be->submit_and_wait(g.be->user, 0);
++        *submitted = 1;
++    }
++    g.be->readback(g.be->user, s->handle, 0, 0, sw, sh, buf, sw * hbpp);
++    for (u32 y = 0; y < s->h; y++) {
++        const u8* row = buf + (size_t)((y * sh) / s->h) * sw * hbpp;
++        u8* out = dst + (size_t)y * pitch;
++        for (u32 x = 0; x < s->w; x++, out += gbpp) {
++            const u8* px = row + (size_t)((x * sw) / s->w) * hbpp;   /* host R,G,B,A */
++            switch (cf) {
++            case 4: case 5: case 8:      /* A,R,G,B */
++                out[0] = cf == 8u ? px[3] : cf == 5u ? 0xFFu : 0u;
++                out[1] = px[0]; out[2] = px[1]; out[3] = px[2];
++                break;
++            case 14: case 15: case 16:   /* A,B,G,R */
++                out[0] = cf == 16u ? px[3] : cf == 15u ? 0xFFu : 0u;
++                out[1] = px[2]; out[2] = px[1]; out[3] = px[0];
++                break;
++            case 9:  out[0] = px[s_mwb_b8]; break;
++            case 10: out[0] = px[1]; out[1] = px[2]; break;   /* G,B */
++            default: {                    /* float: swap each channel */
++                const u32 word = cf == 11u ? 2u : 4u;
++                for (u32 b = 0; b < gbpp; b += word)
++                    for (u32 k = 0; k < word; k++) out[b + k] = px[b + word - 1u - k];
++            } }
++        }
++    }
++    return gbpp;
++}
++
++static void eng_mwb_flush(const char* why)
++{
++    s_mwb_any = 0;
++    if (!g.be->readback) return;
++    static unsigned logs; static u64 n_copies, n_bytes, n_flush; static u32 seen[64], n_seen;
++    int submitted = 0;
++    n_flush++;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        eng_surface* s = &g.surfaces[i];
++        if (!s->mwb_dirty) continue;
++        s->mwb_dirty = 0;
++        if (s->location != RSX_LOCATION_MAIN) continue;
++        const u32 gbpp = eng_rt_store(s, &submitted);
++        if (!gbpp) continue;
++        n_copies++;
++        n_bytes += (u64)s->w * s->h * gbpp;
++        int first = 1;
++        for (u32 k = 0; k < n_seen; k++) if (seen[k] == s->offset) first = 0;
++        if (first && n_seen < 64u) seen[n_seen++] = s->offset;
++        if ((first && logs < 64u) || (logs < 200u && n_copies % 2000u == 0u)) {
++            logs++;
++            const u8* dst = eng_guest_ptr(NULL, s->location, s->offset, 8u);
++            fprintf(stderr, "[rsx engine] main write-back f%u s%u off=%08X %ux%u cfmt=%u pitch=%u (%s; %llu copies, %llu KB, %llu flushes) bytes %02X%02X%02X%02X %02X%02X%02X%02X\n",
++                    g.frames, i, s->offset, s->w, s->h, s->mwb_cfmt, s->mwb_pitch, why,
++                    (unsigned long long)n_copies, (unsigned long long)(n_bytes >> 10), (unsigned long long)n_flush,
+                     dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7]);
+         }
+     }
+ }
+ 
++/* Called by cellGcmSys.c before an RSX copy reads [offset, offset + bytes) of
++ * local (local = 1) or main memory. */
++void rsx_draw_engine_copy_source(int local, u32 offset, u32 bytes)
++{
++    if (!eng_cwb_enabled() || !bytes || !g.be || !g.be->readback) return;
++    static unsigned logs, wrong_thread;
++    if (s_mwb_have_thread && !pthread_equal(pthread_self(), s_mwb_thread)) {
++        if (!wrong_thread++) fprintf(stderr, "[rsx engine] copy write-back: copy on another thread, skipped\n");
++        return;
++    }
++    const u32 loc = local ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN;
++    int submitted = 0;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        eng_surface* s = &g.surfaces[i];
++        if (!s->cwb_dirty || s->location != loc || !s->mwb_pitch) continue;
++        const u64 end = (u64)s->offset + (u64)s->mwb_pitch * s->h;
++        if ((u64)offset >= end || (u64)offset + bytes <= s->offset) continue;
++        s->cwb_dirty = 0;
++        s->mwb_dirty = 0;
++        const u32 gbpp = eng_rt_store(s, &submitted);
++        if (logs < 120u) {
++            logs++;
++            const u8* p = eng_guest_ptr(NULL, s->location, offset, 8u);
++            fprintf(stderr, "[rsx engine] copy write-back f%u s%u %s off=%08X %ux%u cfmt=%u pitch=%u swz=%u -> %s; copy src %08X+%u bytes %02X%02X%02X%02X %02X%02X%02X%02X\n",
++                    g.frames, i, local ? "local" : "main", s->offset, s->w, s->h, s->mwb_cfmt, s->mwb_pitch,
++                    s->mwb_swz, gbpp ? "stored" : "SKIPPED", offset, bytes,
++                    p ? p[0] : 0, p ? p[1] : 0, p ? p[2] : 0, p ? p[3] : 0,
++                    p ? p[4] : 0, p ? p[5] : 0, p ? p[6] : 0, p ? p[7] : 0);
++        }
++    }
++}
++
+ static u64 eng_fnv1a(const void* data, u32 n, u64 hash)
+ {
+     const u8* p = (const u8*)data;
+@@ -906,6 +1133,8 @@
+     s->handle = handle;
+     s->cwritten = 0;
+     s->wb_dirty = 0;
++    s->mwb_dirty = 0;
++    s->cwb_dirty = 0;
+ #if defined(__APPLE__)
+     s->ccleared = 0;
+ #endif
+@@ -5509,6 +5738,7 @@
+     if (rs.color_mask & 0x01010101u) {
+         for (u32 i = 0; i < n_targets; i++) g.surfaces[targets[i]].cwritten = 1;
+         eng_wb_mark(targets, n_targets);
++        eng_mwb_mark(targets, n_targets);
+     }
+ #if defined(__APPLE__)
+     if (zslot != ENG_INVALID && eng_rscale_zfix() &&
+@@ -5554,6 +5784,7 @@
+         for (u32 i = 0; i < n_targets; i++) g.surfaces[targets[i]].ccleared = 1;
+ #endif
+         eng_wb_mark(targets, n_targets);
++        eng_mwb_mark(targets, n_targets);
+     }
+     if (mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) {
+         rsx_dsp_surface sf;
+@@ -5637,6 +5868,7 @@
+     }
+     g.last_present_surface = target;
+     eng_wb_flush();
++    if (s_mwb_any) eng_mwb_flush("present");
+     g.be->present(g.be->user, g.surfaces[target].handle);
+     if (ENG_TRACING()) { eng_trace_pass_boundary(1); eng_dump_surfaces(); }
+     eng_trace_tick(g.frames);
