@@ -1,0 +1,125 @@
+--- rsx_draw_engine.c
++++ rsx_draw_engine.c
+@@ -182,9 +182,10 @@
+      * target (eng_rt_note). Bits are only added: a slot keeps its key for
+      * life, so a set bit can be stale but a clear bit is exact. */
+     u64 rt_filter[16];
+-    /* This draw's shadow-compare units, as the D3D12 backend keys them: bits
+-     * 0-3 the units, bits 4-15 a 3-bit zfunc per unit. */
+-    u32 shkey;
++    /* This draw's shadow-compare units: bits 0-15 the units, bits 16-63 a
++     * 3-bit zfunc per unit (16 + 3 * unit). The D3D12 backend kept units 0-3
++     * only; SHADOW_UNITS widens that (Most Wanted 2012 compares on 12/15). */
++    u64 shkey;
+     /* This draw's TEX_XF modes: 2 bits per unit 0-7 (bit0 bx2, bit1 sRGB). */
+     u32 texk;
+     /* This draw tests depth bounds: a depth snapshot sits on ENG_DBT_UNIT. */
+@@ -1345,14 +1346,30 @@
+  * backend's fp_shadow_rewrite, with the same SHADOW_FLIP, SHADOW_RP,
+  * SHADOW_RP_BIAS, SHADOW_RP_MAX, SHADOW_BIAS and SHADOW_SLOPE switches.
+  * Returns how many samples it rewrote, or -1 when the program would not fit. */
+-static int eng_fp_shadow_rewrite(char* hlsl, size_t cap, u32 shkey)
++/* SHADOW_UNITS=N (4..16, default 4): texture units 0..N-1 that read a depth
++ * format compare like the RSX does. The RSX compares on any unit; 4 is the
++ * D3D12 backend's limit, kept as the default so other titles are unchanged. */
++static u32 eng_shadow_units(void)
+ {
++    static int v = -1;
++    if (v < 0) {
++        const char* e = getenv("SHADOW_UNITS");
++        v = (e && *e) ? atoi(e) : 4;
++        if (v < 4) v = 4;
++        if (v > 16) v = 16;
++        if (v != 4) fprintf(stderr, "[rsx engine] shadow compare on units 0-%d (SHADOW_UNITS)\n", v - 1);
++    }
++    return (u32)v;
++}
++
++static int eng_fp_shadow_rewrite(char* hlsl, size_t cap, u64 shkey)
++{
+     int patched = 0;
+     static int flip = -1;
+     if (flip < 0) flip = eng_env_flag("SHADOW_FLIP", 0);
+-    for (int u = 0; u < 4; u++) {
++    for (int u = 0; u < 16; u++) {
+         if (!((shkey >> u) & 1u)) continue;
+-        int zf = (int)((shkey >> (4 + 3 * u)) & 7u);
++        int zf = (int)((shkey >> (16 + 3 * u)) & 7u);
+         if (flip) { static const int sw[8] = {0, 4, 2, 6, 1, 5, 3, 7}; zf = sw[zf]; }
+         char needles[2][48];
+         snprintf(needles[0], sizeof needles[0], "rsx_tex[%d].Sample(rsx_samp[%d], ", u, u);
+@@ -2797,12 +2814,12 @@
+     const u32 fp_ctrl  = rsx_dsp_shader_control(&g.rsx);
+     /* Only units the program samples: a stale depth binding on an unused
+      * unit must not make a second pipeline. */
+-    u32 shkey = 0;
++    u64 shkey = 0;
+     if (!fixed && g.shkey) {
+         const u32 used = eng_fp_tex_mask(fm, fp_uc, fp_size);
+-        for (u32 u = 0; u < 4; u++)
++        for (u32 u = 0; u < 16; u++)
+             if (((g.shkey >> u) & 1u) && ((used >> u) & 1u))
+-                shkey |= (1u << u) | (g.shkey & (7u << (4 + 3 * u)));
++                shkey |= (1ull << u) | (g.shkey & (7ull << (16 + 3 * u)));
+     }
+     u32 texk = 0;
+     if (!fixed && g.texk) {
+@@ -2834,8 +2851,9 @@
+     u64 key = 1469598103934665603ull;
+     /* The small fields go in one XXH3 call at fixed positions (0 where a
+      * field does not apply), not field by field through byte-wise FNV. */
+-    u32 kw[10u + ENG_RS_WORDS];
++    u32 kw[11u + ENG_RS_WORDS];
+     memset(kw, 0, 6u * sizeof kw[0]);
++    kw[10] = 0;
+     if (fixed) {
+         key = XXH3_64bits_withSeed("XIFN", 4, key);
+     } else {
+@@ -2871,7 +2889,8 @@
+         kw[0] = (fp_ctrl & 0x40u) | (gam << 8);
+         kw[1] = texture_types;
+         kw[2] = vtex_mask;
+-        kw[3] = shkey;
++        kw[3] = (u32)shkey;
++        kw[10] = (u32)(shkey >> 32);
+         kw[4] = dbt;
+         kw[5] = texk;
+     }
+@@ -2881,7 +2900,7 @@
+     /* How many colour attachments the pass will have is pipeline identity:
+      * a host API matches the two against each other. */
+     kw[9] = rt_count;
+-    eng_rs_words(rs, kw + 10);
++    eng_rs_words(rs, kw + 11);
+     key = XXH3_64bits_withSeed(kw, sizeof kw, key);
+ 
+     const u32 pmask = ENG_MAX_PIPELINES * 2u - 1u;
+@@ -4898,16 +4917,16 @@
+          * that read a depth target get the depth itself and the compare in
+          * the fragment program; with no depth target, SHADOW_LIT gives 1.0. */
+         if (base_fmt >= RSX_TEX_FMT_DEPTH24_D8 && base_fmt <= RSX_TEX_FMT_DEPTH24_D8 + 3u) {
+-            const int cmp = u < 4 && !t.cubemap && eng_shadows_on();
++            const int cmp = u < eng_shadow_units() && !t.cubemap && eng_shadows_on();
+             const u32 snap = (zi != ENG_INVALID)
+                 ? eng_zdepth_snapshot(zi, t.width, t.height) : 0;
+             if (snap) {
+                 textures[u] = snap; s_tex_kind[u] = 'Z'; s_tex_src[u] = zi;
+-                if (cmp) g.shkey |= (1u << u) | (((t.wrap >> 28) & 7u) << (4 + 3 * u));
++                if (cmp) g.shkey |= (1ull << u) | ((u64)((t.wrap >> 28) & 7u) << (16 + 3 * u));
+                 continue;
+             }
+             if (cmp && (eng_shadow_lit() || eng_shadow_skipping())) {
+-                g.shkey |= (1u << u) | (7u << (4 + 3 * u));   /* ALWAYS: lit */
++                g.shkey |= (1ull << u) | (7ull << (16 + 3 * u));   /* ALWAYS: lit */
+                 s_tex_kind[u] = 'L';
+             }
+         }
+@@ -5387,7 +5406,7 @@
+                 g.surfaces[target].w, g.surfaces[target].h, (int)g.surfaces[target].fmt,
+                 n_targets, depth_handle ? "y" : "n", zbuf,
+                 (int)rs.blend_enable, (int)rs.depth_test, (int)rs.depth_write,
+-                (unsigned)rs.color_mask, pipeline_is_fixed, g.shkey,
++                (unsigned)rs.color_mask, pipeline_is_fixed, (unsigned)(g.shkey & 0xFFFFu),
+                 rsx_dsp_reg(&g.rsx, 0x0380u) & 1u, eng_reg_f32(0x0384u), eng_reg_f32(0x0388u),
+                 (unsigned)rs.stencil_enable, rsx_dsp_reg(&g.rsx, 0x1FECu), (unsigned long long)g.ps_hash, (unsigned long long)g.vs_hash, tx);
+     }

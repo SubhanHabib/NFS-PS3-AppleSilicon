@@ -1,0 +1,15 @@
+--- rsx_draw_engine.h
++++ rsx_draw_engine.h
+@@ -157,6 +157,12 @@
+      * of a draw that samples a target it also writes (the D3D12 backend's
+      * off_rt_feedback_copy). Optional. */
+     u32  (*surface_copy)(void* user, u32 surface, u32 dst);
++    /* An A8R8G8B8 colour target read through a Y16X16_FLOAT texture: the
++     * RSX reads the same 32-bit word as two halves, X = bits 15:0 (G:B) and
++     * Y = bits 31:16 (A:R). Converts `surface` into `dst` (0 = new) as an
++     * RG16Float texture holding those halves, recorded in the stream like
++     * surface_copy. Optional. */
++    u32  (*surface_reinterp)(void* user, u32 surface, u32 dst);
+ 
+     /* Pipelines, from the decompilers' HLSL plus the state that selects a
+      * variant. This is the one call that hides D3DCompile against glslang

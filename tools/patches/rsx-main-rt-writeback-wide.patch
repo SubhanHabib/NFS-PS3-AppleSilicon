@@ -1,0 +1,298 @@
+--- rsx_draw_engine.c
++++ rsx_draw_engine.c
+@@ -109,6 +109,7 @@
+ #endif
+     u32 feedback;          /* copy sampled by a draw that writes it, or 0  */
+     u32 reinterp;          /* its Y16X16_FLOAT reading (surface_reinterp)  */
++    u32 gpitch;            /* guest SET_SURFACE_PITCH of its last bind     */
+     u32 fb_serial;         /* the bind that last refreshed `feedback`      */
+     u32 fb_last;           /* FEEDBACK_RUN: the bind that last sampled it  */
+     u32 fb_run;            /*   draws since the snapshot was refreshed     */
+@@ -322,20 +323,98 @@
+  * big-endian, channels in R,G,B,A order, as the RSX stores them.
+  * Off by default: the first Mac test (4 Dec 2026) copied the values back but
+  * the race stayed dark, and the readback waits for the GPU every frame. */
++static void eng_wb_label(void);
++static void eng_wb_read(void);
++extern void (*g_rsx_vtx_sync)(void);
++void (*g_rsx_wb_read)(void);
++static void (*s_wb_prev_sync)(void);
+ static int eng_wb_on(void)
+ {
+     static int v = -1;
+     if (v < 0) {
+         const char* e = getenv("RT_WRITEBACK");
+-        v = (e && *e == '1') ? 1 : 0;
++        v = (e && *e == '2') ? 2 : (e && *e == '1') ? 1 : 0;
++        /* RT_WRITEBACK=2 also copies back at every back-end label and NV406E
++         * release (the points where the guest learns the RSX is done), so
++         * the CPU/SPU reading a target after its fence sees it. MW 2012
++         * renders its 6 environment cube faces into 0x00900000 (768x512)
++         * and an SPU job swizzles them into the cube its lighting samples. */
++        if (v == 2) { s_wb_prev_sync = g_rsx_vtx_sync; g_rsx_vtx_sync = eng_wb_label; }
++        /* RT_WB_2D_LAZY=1: a 2D-engine method no longer flushes by itself
++         * (most are NV308A constant patches that read nothing); the flush runs
++         * right before an NV3089 blit or an M2MF copy, which do read memory. */
++        if (v == 2) { const char* l = getenv("RT_WB_2D_LAZY"); if (l && *l) g_rsx_wb_read = eng_wb_read; }
+         fprintf(stderr, "[rsx engine] small main-memory target write-back %s (RT_WRITEBACK)\n",
+                 v ? "ON" : "off");
+     }
++    return v;
++}
++
++/* RT_WRITEBACK=2: every MAIN-memory colour target of at most RT_WB_MAX
++ * pixels (default 8192) is copied back, whatever its shape. MW 2012 builds
++ * its lighting from small main-memory targets the CPU/SPU read (RPCS3 needs
++ * "Write Color Buffers" for it: without, the lighting is too dark). */
++static u32 eng_wb_max(void)
++{
++    static u32 v = 0;
++    if (!v) { const char* e = getenv("RT_WB_MAX"); v = e && *e ? (u32)strtoul(e, 0, 0) : 8192u; if (!v) v = 1; }
++    return v;
++}
++
++/* RT_WB_TILED=1 (with RT_WRITEBACK=2): a write-back into a bound MAIN-memory
++ * tile region is stored in the RSX tiled layout, not linear rows. MW 2012
++ * renders its environment cube into main 0x00900000, which the game binds
++ * as tile 4 (pitch 10240); an SPU job then reads it in 16 KB tiled blocks
++ * to build the cube its lights sample. Linear rows there leave that cube
++ * black and the near light tiles dark. The address maths follows the NV40
++ * VRAM tiling described in envytools (hw/memory/vram): 256 B x 64 line
++ * tiles, a bank per tile, and a few address bits swapped inside a tile.
++ * Local memory needs nothing: its tiling is invisible to the CPU and SPU. */
++extern int gcm_tile_find(u32 location, u32 offset, u32* base, u32* size, u32* pitch, u32* bank);
++static int eng_wb_tiled_on(void)
++{
++    static int v = -1;
++    if (v < 0) { const char* e = getenv("RT_WB_TILED"); v = e && *e == '1'; }
+     return v;
++}
++static u32 eng_tile_addr(u32 base, u32 pitch, u32 bank, u32 addr)
++{
++    const u32 tpr = pitch >> 8;                    /* 256-byte tiles per row */
++    u32 factor = tpr;
++    if (pitch & (pitch - 1u)) {
++        static const u32 primes[5] = { 3, 5, 7, 11, 13 };
++        factor = 0;
++        for (int i = 0; i < 5; i++) if (tpr % primes[i] == 0) { factor = tpr / primes[i]; break; }
++        if (!factor) return 0xFFFFFFFFu;
++    }
++    const u32 rel = addr - base;
++    const u32 texel = rel >> 8;
++    const u32 line = texel / tpr;
++    const u32 tile_x = texel % tpr, tile_y = line >> 6, lit = line & 63u;
++    const u32 sel = (tile_y * tpr + tile_x + (base >> 14)) & 0x3FFFFu;
++    static const u8 dist[16] = { 0, 1, 2, 3, 2, 3, 0, 1, 1, 2, 3, 0, 3, 0, 1, 2 };
++    u32 bk;
++    if (factor == 1) bk = sel & 3u;
++    else if (factor == 2) bk = dist[((sel + ((tile_y & 1u) << 1)) & 3u) * 4u + (tile_y & 3u)];
++    else bk = dist[(sel & 3u) * 4u + (tile_y & 3u)];
++    bk = (bk + bank) & 3u;
++    const u32 col = (((lit >> 3) & 7u) << 7) | (((addr >> 5) & 7u) << 4) | ((lit & 3u) << 2);
++    const u32 part = (((lit >> 2) & 1u) + ((addr >> 6) & 1u)) & 1u;
++    u32 t = (((sel >> 2) & 0xFFFFu) << 16) | (bk << 14) | (((col >> 4) & 0x3Fu) << 8) |
++            (part << 7) | (((col >> 2) & 3u) << 5) | (addr & 0x1Fu);
++    t ^= (((t >> 12) ^ ((bk ^ sel) & 1u) ^ (t >> 14)) & 1u) << 9;
++    t ^= ((t >> 11) & 1u) << 10;
++    return t;
+ }
+ 
+ static int eng_wb_wanted(const eng_surface* s)
+ {
++    if (eng_wb_on() == 2) {
++        if (s->location != RSX_LOCATION_MAIN) return 0;
++        if (!s->w || !s->h || s->w * s->h > eng_wb_max()) return 0;
++        return s->fmt == RSX_BE_FMT_R16G16B16A16F || s->fmt == RSX_BE_FMT_R32F ||
++               s->fmt == RSX_BE_FMT_R32G32B32A32F || s->fmt == RSX_BE_FMT_R8G8B8A8;
++    }
+     if (s->location != RSX_LOCATION_MAIN || s->h != 1u || !s->w || s->w > 16u) return 0;
+     return s->fmt == RSX_BE_FMT_R16G16B16A16F || s->fmt == RSX_BE_FMT_R32F ||
+            s->fmt == RSX_BE_FMT_R32G32B32A32F;
+@@ -348,15 +427,159 @@
+         if (eng_wb_wanted(&g.surfaces[targets[i]])) g.surfaces[targets[i]].wb_dirty = 1;
+ }
+ 
++static int s_wb_at_label;
++u32 g_wb_why;   /* NFS RT_WB_2D_LAZY: what asked for the flush (cellGcmSys: 2 = 2D method) */
++/* Host row -> guest byte order. fp16: swap each 16-bit half; 32-bit floats:
++ * swap each word; RGBA8: host R,G,B,A -> guest A,R,G,B. n is in bytes. */
++static void eng_wb_conv_row(u8* o, const u8* in, u32 n, int fmt)
++{
++    u32 i = 0;
++    if (fmt == RSX_BE_FMT_R16G16B16A16F) {
++        for (; i + 8u <= n; i += 8u) {
++            u64 v; memcpy(&v, in + i, 8);
++            v = ((v & 0x00FF00FF00FF00FFull) << 8) | ((v >> 8) & 0x00FF00FF00FF00FFull);
++            memcpy(o + i, &v, 8);
++        }
++    } else if (fmt == RSX_BE_FMT_R8G8B8A8) {
++        for (; i + 4u <= n; i += 4u) {
++            u32 v; memcpy(&v, in + i, 4);
++            v = (v >> 24) | (v << 8);
++            memcpy(o + i, &v, 4);
++        }
++    } else {
++        for (; i + 4u <= n; i += 4u) {
++            u32 v; memcpy(&v, in + i, 4);
++            v = __builtin_bswap32(v);
++            memcpy(o + i, &v, 4);
++        }
++    }
++}
++static void eng_wb_flush(void);
++/* RT_WB_2D_LAZY=1 (every target) or =<hex>,<hex> (these MAIN offsets): such a
++ * target is not flushed at a 2D-engine method, only at a label or right
++ * before a blit/M2MF copy. Others still flush at every 2D method. */
++static int s_wb_skip;
++static int eng_wb_lazy(u32 off)
++{
++    static int init, all; static u32 n, offs[16];
++    if (!init) {
++        init = 1;
++        const char* e = getenv("RT_WB_2D_LAZY");
++        if (e && !strcmp(e, "1")) all = 1;
++        else while (e && *e && n < 16u) { char* q; offs[n++] = (u32)strtoul(e, &q, 16); e = *q == ',' ? q + 1 : NULL; }
++    }
++    if (all) return 1;
++    for (u32 i = 0; i < n; i++) if (offs[i] == off) return 1;
++    return 0;
++}
++static int eng_wb_skipped(const eng_surface* s) { return s_wb_skip && eng_wb_lazy(s->offset); }
++
++static void eng_wb_label(void)
++{
++    if (s_wb_prev_sync) s_wb_prev_sync();
++    if (g_rsx_wb_read && (g_wb_why >> 28) == 2u) {   /* RT_WB_2D_LAZY */
++        s_wb_skip = 1; eng_wb_read(); s_wb_skip = 0;
++        return;
++    }
++    eng_wb_read();
++}
++
++static void eng_wb_read(void)
++{
++    if (!g.ready) return;
++    int any = 0;
++    for (u32 i = 0; i < g.n_surfaces; i++) if (g.surfaces[i].wb_dirty && !eng_wb_skipped(&g.surfaces[i])) { any = 1; break; }
++    if (!any) return;
++    if (g.be->submit_and_wait) g.be->submit_and_wait(g.be->user, 0);
++    s_wb_at_label = 1;
++    eng_wb_flush();
++    s_wb_at_label = 0;
++}
++
+ static void eng_wb_flush(void)
+ {
+     if (!g.be->readback || !eng_wb_on()) return;
+     static unsigned logs;
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+         eng_surface* s = &g.surfaces[i];
+-        if (!s->wb_dirty) continue;
++        if (!s->wb_dirty || eng_wb_skipped(s)) continue;
+         s->wb_dirty = 0;
+         if (!s->handle || !eng_wb_wanted(s)) continue;
++        if (eng_wb_on() == 2) {
++            const u32 bpp2 = s->fmt == RSX_BE_FMT_R16G16B16A16F ? 8u :
++                             (s->fmt == RSX_BE_FMT_R32F || s->fmt == RSX_BE_FMT_R8G8B8A8) ? 4u : 16u;
++#if defined(__APPLE__)
++            const u32 hw = s->aw ? s->aw : s->w, hh = s->ah ? s->ah : s->h;
++#else
++            const u32 hw = s->w, hh = s->h;
++#endif
++            const u32 gp = s->gpitch >= s->w * bpp2 ? s->gpitch : s->w * bpp2;
++            u8* raw = (u8*)malloc((size_t)hw * hh * bpp2);
++            if (!raw) continue;
++            g.be->readback(g.be->user, s->handle, 0, 0, hw, hh, raw, hw * bpp2);
++            u32 tb = 0, tsz = 0, tp = 0, tbk = 0;
++            const int tiled = eng_wb_tiled_on() && s->location == RSX_LOCATION_MAIN && !(s->offset & 31u) &&
++                              gcm_tile_find(s->location, s->offset, &tb, &tsz, &tp, &tbk) && tp;
++            u8* dst = tiled ? (u8*)eng_guest_ptr(NULL, s->location, tb, tsz)
++                            : (u8*)eng_guest_ptr(NULL, s->location, s->offset, gp * (s->h - 1u) + s->w * bpp2);
++            if (!dst) { free(raw); continue; }
++            if (tiled) {
++                static unsigned tlogs;
++                if (tlogs < 8) {
++                    tlogs++;
++                    fprintf(stderr, "[rsx engine] tiled write-back off=%08X %ux%u pitch %u in tile %08X+%X pitch %u bank %u\n",
++                            s->offset, s->w, s->h, gp, tb, tsz, tp, tbk);
++                }
++            }
++            /* Tiled: build the rows linearly at the tile pitch, then move each
++             * 32-byte run (the tiling never splits one) to its tiled address. */
++            u8* lin = NULL;
++            if (tiled) {
++                lin = (u8*)malloc((size_t)tp * s->h);
++                if (!lin) { free(raw); continue; }
++            }
++            const u32 word = s->fmt == RSX_BE_FMT_R16G16B16A16F ? 2u : 4u;
++            if (hw == s->w && hh == s->h) {   /* 1:1 size: whole-row swap, no per-pixel scaling */
++                for (u32 y = 0; y < s->h; y++)
++                    eng_wb_conv_row(tiled ? lin + (size_t)y * tp : dst + (size_t)y * gp,
++                                    raw + (size_t)y * hw * bpp2, s->w * bpp2, s->fmt);
++            } else
++            for (u32 y = 0; y < s->h; y++) {
++                const u8* srow = raw + (size_t)(y * hh / s->h) * hw * bpp2;
++                u8* out = dst + (size_t)y * gp;
++                for (u32 x = 0; x < s->w; x++) {
++                    const u8* px = srow + (size_t)(x * hw / s->w) * bpp2;
++                    u8* o = out + (size_t)x * bpp2;
++                    if (tiled) o = lin + (size_t)y * tp + (size_t)x * bpp2;
++                    if (s->fmt == RSX_BE_FMT_R8G8B8A8) {   /* host R,G,B,A -> guest A,R,G,B */
++                        o[0] = px[3]; o[1] = px[0]; o[2] = px[1]; o[3] = px[2];
++                    } else {
++                        for (u32 b = 0; b < bpp2; b += word)
++                            for (u32 k = 0; k < word; k++) o[b + k] = px[b + word - 1u - k];
++                    }
++                }
++            }
++            if (tiled) {
++                const u32 rowb = s->w * bpp2, a0 = s->offset;
++                for (u32 y = 0; y < s->h; y++) {
++                    const u8* lrow = lin + (size_t)y * tp;
++                    for (u32 xb = 0; xb < rowb; xb += 32u) {
++                        const u32 ta = eng_tile_addr(tb, tp, tbk, a0 + y * tp + xb);
++                        if (ta - tb >= tsz) continue;
++                        memcpy(dst + (ta - tb), lrow + xb, rowb - xb >= 32u ? 32u : rowb - xb);
++                    }
++                }
++                free(lin);
++            }
++            free(raw);
++            if (logs < 60 || (s->w * s->h > 8192u && logs < 120)) {
++                logs++;
++                fprintf(stderr, "[rsx engine] write-back%s f%u s%u main off=%08X %ux%u pitch %u fmt=%d bytes %02X%02X%02X%02X %02X%02X%02X%02X\n",
++                        s_wb_at_label ? "@label" : "", g.frames, i, s->offset, s->w, s->h, gp, (int)s->fmt,
++                        dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7]);
++            }
++            continue;
++        }
+         const u32 bpp = s->fmt == RSX_BE_FMT_R16G16B16A16F ? 8u : s->fmt == RSX_BE_FMT_R32F ? 4u : 16u;
+ #if defined(__APPLE__)
+         const u32 sw = s->aw ? s->aw : s->w;
+@@ -877,6 +1100,10 @@
+         slot = g.n_surfaces;
+     }
+ 
++    if (eng_wb_on() == 2 && !recycled && slot < g.n_surfaces && g.surfaces[slot].wb_dirty) {
++        if (g.be->submit_and_wait) g.be->submit_and_wait(g.be->user, 0);
++        eng_wb_flush();
++    }
+     u32 seed_row = 0;
+     const void* seed = eng_surface_seed(location, offset, want_w, want_h,
+                                         want_fmt, &seed_row);
+@@ -941,6 +1168,7 @@
+                                       sf.clip_w, sf.clip_h, fmt);
+     if (first == ENG_INVALID) return 0;
+     slots[0] = first;
++    g.surfaces[first].gpitch = sf.color_pitch[sel];
+     u32 n = 1;
+ 
+     static const u32 mrt_from[3] = {
+@@ -958,6 +1186,7 @@
+         int seen = 0;
+         for (u32 k = 0; k < n; k++) if (slots[k] == slot) seen = 1;
+         if (seen) break;
++        g.surfaces[slot].gpitch = sf.color_pitch[i + 1];
+         slots[n++] = slot;
+     }
+     return n;

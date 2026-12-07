@@ -1,0 +1,111 @@
+--- rsx_metal_backend.m
++++ rsx_metal_backend.m
+@@ -2682,6 +2682,7 @@
+ static MTLPixelFormat             s_eng_blit_pso_fmt;
+ static id<MTLRenderPipelineState> s_eng_depth_pso;
+ static id<MTLRenderPipelineState> s_eng_zcolor_pso;
++static id<MTLRenderPipelineState> s_eng_rg16f_pso;
+ static id<MTLSamplerState>        s_eng_point_sampler;
+ static id<MTLSamplerState>        s_eng_linear_sampler;   /* letterboxed present (a screen of another size) */
+ #if PS3RECOMP_HAVE_METALFX
+@@ -2782,6 +2783,15 @@
+ "    uint v = uint(rint(saturate(z.read(p)) * 16777215.0));\n"
+ "    float s = float(st.read(p).r & 255u);\n"
+ "    return float4(float((v >> 8) & 255u), float(v & 255u), s, float((v >> 16) & 255u)) / 255.0;\n"
++"}\n"
++/* An RGBA8 target holding guest A8R8G8B8 words, read as Y16X16_FLOAT:
++ * X = bits 15:0 = G:B, Y = bits 31:16 = A:R. */
++"fragment float4 eng_rg16f_fs(BOut i [[stage_in]],\n"
++"                             texture2d<float> src [[texture(0)]]) {\n"
++"    uint4 c = uint4(rint(saturate(src.read(uint2(i.pos.xy))) * 255.0));\n"
++"    half x = as_type<half>(ushort((c.g << 8) | c.b));\n"
++"    half y = as_type<half>(ushort((c.a << 8) | c.r));\n"
++"    return float4(float(y), float(x), 0.0, 1.0);\n"   /* component 0 = Y (first halfword in memory), as the Y16_X16_FLOAT remap expects */
+ "}\n";
+ 
+ static u32 eng_obj_add(id<MTLTexture> t)
+@@ -3261,6 +3271,7 @@
+     s_eng_blit_pso = nil;
+     s_eng_depth_pso = nil;
+     s_eng_zcolor_pso = nil;
++    s_eng_rg16f_pso = nil;
+     s_eng_point_sampler = nil;
+     s_eng_linear_sampler = nil;
+ #if PS3RECOMP_HAVE_METALFX
+@@ -3610,6 +3621,51 @@
+     r->depth = depth;
+     r->resolve_dst = dst;
+     r->resolve_color = 1;
++    return dst;
++}
++
++/* The Y16X16_FLOAT reading of an RGBA8 colour target (engine surface_reinterp),
++ * recorded like the depth colour copy; `dst` is reused while it matches. */
++static u32 eng_surface_reinterp(void* user, u32 surface, u32 dst)
++{
++    (void)user;
++    id<MTLTexture> src = eng_obj(surface);
++    if (!src || !s_eng_helper_lib) return 0;
++    if (!eng_rec_room()) { s_eng_dropped++; return 0; }
++    if (!s_eng_rg16f_pso) {
++        MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
++        pd.vertexFunction   = [s_eng_helper_lib newFunctionWithName:@"eng_fullscreen_vs"];
++        pd.fragmentFunction = [s_eng_helper_lib newFunctionWithName:@"eng_rg16f_fs"];
++        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRG16Float;
++        NSError* err = nil;
++        s_eng_rg16f_pso = [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
++        if (!s_eng_rg16f_pso) {
++            fprintf(stderr, "[rsx engine/metal] rg16f reinterp pipeline failed: %s\n",
++                    [[err localizedDescription] UTF8String]);
++            return 0;
++        }
++    }
++    id<MTLTexture> d = eng_obj(dst);
++    if (!d || [d width] != [src width] || [d height] != [src height] ||
++        [d pixelFormat] != MTLPixelFormatRG16Float) {
++        MTLTextureDescriptor* td =
++            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float
++                                                               width:[src width]
++                                                              height:[src height]
++                                                           mipmapped:NO];
++        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
++                   MTLTextureUsagePixelFormatView;
++        td.storageMode = MTLStorageModePrivate;
++        if (dst) eng_obj_release(NULL, dst);
++        dst = eng_pool_new(td);
++        if (!dst) return 0;
++    }
++    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
++    memset(r, 0, sizeof *r);
++    r->kind = ENG_REC_DEPTH_RESOLVE;
++    r->depth = surface;
++    r->resolve_dst = dst;
++    r->resolve_color = 2;
+     return dst;
+ }
+ 
+@@ -4487,11 +4543,12 @@
+             const EngRecord* r = &recs[i++];
+             id<MTLTexture> src = eng_obj_enc(r->depth);
+             id<MTLTexture> dst = eng_obj_enc(r->resolve_dst);
+-            id<MTLRenderPipelineState> pso = r->resolve_color ? s_eng_zcolor_pso : s_eng_depth_pso;
+-            if (!src || !dst || !pso) continue;
+-            id<MTLTexture> sv = r->resolve_color
++            id<MTLRenderPipelineState> pso = r->resolve_color == 2 ? s_eng_rg16f_pso
++                : r->resolve_color ? s_eng_zcolor_pso : s_eng_depth_pso;
++            if (!src || !dst || !pso) continue;
++            id<MTLTexture> sv = r->resolve_color == 1
+                 ? eng_stencil_view(r->depth, src) : nil;
+-            if (r->resolve_color && !sv) continue;
++            if (r->resolve_color == 1 && !sv) continue;
+             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+             rp.colorAttachments[0].texture     = dst;
+             rp.colorAttachments[0].loadAction  = MTLLoadActionDontCare;
+@@ -5493,6 +5550,7 @@
+     .depth_target_release = eng_obj_release,
+     .depth_snapshot       = eng_depth_snapshot,
+     .depth_color_copy     = eng_depth_color_copy,
++    .surface_reinterp     = eng_surface_reinterp,
+     .surface_copy         = eng_surface_copy,
+     .pipeline_create      = eng_pipeline_create,
+     .pipeline_release     = eng_pipeline_release,

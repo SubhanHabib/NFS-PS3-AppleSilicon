@@ -1,0 +1,45 @@
+--- rsx_draw_engine.c
++++ rsx_draw_engine.c
+@@ -108,6 +108,7 @@
+     int ccleared;          /* a colour clear targeted it (ZS_CWRITTEN)     */
+ #endif
+     u32 feedback;          /* copy sampled by a draw that writes it, or 0  */
++    u32 reinterp;          /* its Y16X16_FLOAT reading (surface_reinterp)  */
+     u32 fb_serial;         /* the bind that last refreshed `feedback`      */
+     u32 fb_last;           /* FEEDBACK_RUN: the bind that last sampled it  */
+     u32 fb_run;            /*   draws since the snapshot was refreshed     */
+@@ -897,6 +898,8 @@
+     s->used = g.frames;
+     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
+     if (s->feedback && g.be->texture_release) g.be->texture_release(g.be->user, s->feedback);
++    if (s->reinterp && g.be->texture_release) g.be->texture_release(g.be->user, s->reinterp);
++    s->reinterp = 0;
+     s->location = location; s->offset = offset;
+     eng_rt_note(location, offset);
+     s->w = want_w; s->h = want_h; s->fmt = want_fmt;
+@@ -4886,6 +4889,25 @@
+             g.surfaces[sampled].used = g.frames;   /* NFS: eng_surface_idle */
+             u32 src = g.surfaces[sampled].handle;
+             if (feedback) src = eng_surface_feedback((u32)sampled);
++            /* MW 2012 keeps its HDR colour as FP16 bits in two A8R8G8B8
++             * targets (PK2H then UP4UB) and reads them back through
++             * Y16X16_FLOAT textures. The host target is RGBA8Unorm, so a
++             * plain view returns the bytes as 0..1 values (green, banded
++             * world): convert to the halves first. FP16_REINTERP=0 = old. */
++            if (src && (t.format & 0x1Fu) == 0x1Fu &&
++                g.surfaces[sampled].fmt == RSX_BE_FMT_R8G8B8A8 && g.be->surface_reinterp) {
++                static int on = -1;
++                if (on < 0) { const char* e = getenv("FP16_REINTERP"); on = !(e && *e == '0'); }
++                if (on) {
++                    const u32 c = g.be->surface_reinterp(g.be->user, src, g.surfaces[sampled].reinterp);
++                    if (c) {
++                        g.surfaces[sampled].reinterp = c; src = c;
++                        { static int n = 0; if (n < 4 && n++ < 4)
++                            fprintf(stderr, "[rsx engine] surface 0x%08X sampled as Y16X16_FLOAT -> RG16F copy\n",
++                                    g.surfaces[sampled].offset); }
++                    }
++                }
++            }
+             if (src) {
+                 const u32 view = g.be->surface_view
+                     ? g.be->surface_view(g.be->user, src, t.remap & 0xFFFFu, t.format)

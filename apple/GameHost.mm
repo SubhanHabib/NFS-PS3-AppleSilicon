@@ -194,6 +194,19 @@ static void *runGame(void *raw) {
             setenv("PPU_POKE", "13092e4:74727565,13092e8:0", 0);
             setenv("PS3_ARGV", "-Physics.EnableASyncWheelRaycasts;false;-Physics.HeightfieldRSXStreaming;false", 0);
         }
+        // Most Wanted (2012) draws its lighting and post passes into main-memory targets and then
+        // reads them back with SPU jobs, NV3089 blits and M2MF copies, so the world was almost black
+        // (7 Dec). Store every main-memory target at labels, semaphores and 2D methods, tiled ones
+        // too; the one at 0x900000 only at labels and just before a blit or copy reads it
+        // (tools/patches/rsx-main-rt-writeback-wide.patch, gcm-rt-writeback-hooks.patch). Its shadow
+        // maps are read on units above 3 (tools/patches/rsx-shadow-units.patch).
+        if (strcmp(game->id, "BLES01660") == 0) {
+            setenv("RT_WRITEBACK", "2", 0);
+            setenv("RT_WB_MAX", "400000", 0);
+            setenv("RT_WB_TILED", "1", 0);
+            setenv("RT_WB_2D_LAZY", "900000", 0);
+            setenv("SHADOW_UNITS", "16", 0);
+        }
         // Shift: some ring CALLs point into a draw list that a later list has overwritten.
         // Wait briefly at such a CALL, then skip it, and never walk a stale return address
         // (GCM_CALL_GUARD, tools/patches/gcm-call-guard.patch). Each draw list ends in a JUMP

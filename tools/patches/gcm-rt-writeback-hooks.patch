@@ -1,0 +1,63 @@
+--- cellGcmSys.c
++++ cellGcmSys.c
+@@ -1264,6 +1264,10 @@
+         u32 ea = gcm_io2ea(io + i * 4);
+         if (!ea) break;
+         u32 word = vm_read32(ea);
++        if (method == 0x328) {   /* RT_WB_2D_LAZY: store lazily kept targets before the copy reads memory */
++            extern void (*g_rsx_wb_read)(void); extern u32 g_wb_why;
++            g_wb_why = 0x40000000u; if (g_rsx_wb_read) g_rsx_wb_read();
++        }
+         switch (method) {
+         case 0x184: t->input_dma = word; break;
+         case 0x188: t->output_dma = word; break;
+@@ -1504,7 +1508,7 @@
+ 
+ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+ {
+-    { extern void (*g_rsx_vtx_sync)(void); if (g_rsx_vtx_sync) g_rsx_vtx_sync(); }   /* v33 */
++    { extern void (*g_rsx_vtx_sync)(void); extern u32 g_wb_why; g_wb_why = 0x20000000u | (subch << 16) | method; if (g_rsx_vtx_sync) g_rsx_vtx_sync(); }   /* v33 */
+     /* GCM2D_TRACE=1: histogram of (subchannel, method) actually seen. The
+      * subchannel a title binds each 2D object to is libgcm-version-specific and
+      * SET_OBJECT binds are not tracked, so state landing on an unexpected
+@@ -1626,7 +1630,9 @@
+         case 0x0400: s_nv3089.in_sz     = data; return;
+         case 0x0404: s_nv3089.in_fmt    = data; return;
+         case 0x0408: s_nv3089.in_off    = data; return;
+-        case 0x040C: s_nv3089.in_uv     = data; nv3089_blit();
++        case 0x040C: s_nv3089.in_uv     = data;
++                     { extern void (*g_rsx_wb_read)(void); extern u32 g_wb_why; g_wb_why = 0x30000000u; if (g_rsx_wb_read) g_rsx_wb_read(); }   /* RT_WB_2D_LAZY */
++                     nv3089_blit();
+ #if defined(__APPLE__)
+                      rsx_draw_engine_data_epoch();   /* draw engine TEXCS: the RSX wrote guest memory */
+ #endif
+@@ -3174,7 +3180,7 @@
+                     if (m == 0x68u) rsx_draw_engine_data_epoch();   /* draw engine TEXCS: same */
+ #endif
+                     if (m == 0x64u)      s_sema_offset = v;
+-                    else if (m == 0x6Cu) { extern void (*g_rsx_vtx_sync)(void); if (g_rsx_vtx_sync) g_rsx_vtx_sync(); vm_write32(la, v); }
++                    else if (m == 0x6Cu) { extern void (*g_rsx_vtx_sync)(void); extern u32 g_wb_why; g_wb_why = 0x10000000u | (s_sema_offset & 0xFFFFu); if (g_rsx_vtx_sync) g_rsx_vtx_sync(); vm_write32(la, v); }
+                     else if (m == 0x68u && vm_read32(la) != v) {
+             /* GCM_SEMA_ACQUIRE=1 makes ACQUIRE actually block, which is what
+              * the hardware does. Off by default: a title whose label nothing
+@@ -5134,6 +5140,20 @@
+ {
+     /* Approximate: increment each time queried (games use this for timing) */
+     return s_vblank_count++;
++}
++
++/* Bound tile region covering (location, offset), for the draw engine's
++ * RT_WB_TILED write-back. Returns 1 and fills the region on a hit. */
++int gcm_tile_find(u32 location, u32 offset, u32* base, u32* size, u32* pitch, u32* bank)
++{
++    for (int i = 0; i < CELL_GCM_MAX_TILE_COUNT; i++) {
++        const CellGcmTileInfo* t = &s_tiles[i];
++        if (!t->bound || !t->size || (t->tile & 0xFFu) != location) continue;
++        if (offset < t->offset || offset - t->offset >= t->size) continue;
++        *base = t->offset; *size = t->size; *pitch = t->pitch; *bank = t->bank;
++        return 1;
++    }
++    return 0;
+ }
+ 
+ /* Return tile info for a given index */
