@@ -190,6 +190,8 @@ static void migrateRateSetting(void) {
     }
     [rows addObject:@{@"id":@"import", @"title":@"Choose ISO or game folder", @"icon":@"folder.badge.plus"}];
     [rows addObjectsFromArray:[self settingRows:nil]];
+    // Manage games: every game folder with its size and a Delete row (saves are kept).
+    [rows addObjectsFromArray:RGPStorageRows(storedGames(), gameLibrary().path)];
     self.entries = rows;
 }
 // The graphics rows, shown in the library and in the in-game menu. game is the
@@ -252,6 +254,7 @@ static int upscalerMode(NSString *value) {
             [owner cycleSetting:key];
             [owner reloadEntries]; [owner refreshLauncher]; return;
         }
+        if (RGPStorageHandle(key)) return;
         owner.selected = installedGame(key);
         if (owner.selected) [owner launch];
     };
@@ -265,6 +268,8 @@ static int upscalerMode(NSString *value) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad]; migrateSceneSetting(); migrateScalerSetting(); migrateRateSetting(); [self reloadEntries]; [self refreshLauncher];
+    __weak Library *weakSelf = self;
+    RGPStorageSetObserver(^{ Library *owner = weakSelf; if (owner && !owner.running) { [owner reloadEntries]; [owner refreshLauncher]; } });
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];

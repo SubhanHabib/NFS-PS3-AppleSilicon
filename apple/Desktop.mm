@@ -17,6 +17,8 @@
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,800,540) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
     self.window.title = @"NFS PS3 Recomps";
+    __weak Desktop *weakSelf=self;
+    RGPStorageSetObserver(^{ Desktop *owner=weakSelf; if (owner && !owner.playing) { [owner reloadEntries]; [owner refreshLauncher]; } });
     [self reloadEntries]; [self refreshLauncher];
     [self.window center]; [self.window makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
     // Automated tests start one installed title directly.
@@ -29,6 +31,7 @@
         [rows addObject:@{@"id":@(games[i].id), @"title":[@"Play " stringByAppendingString:@(games[i].title)], @"play":@"1"}];
     }
     [rows addObject:@{@"id":@"import", @"title":@"Choose ISO or game folder", @"icon":@"folder.badge.plus"}];
+    [rows addObjectsFromArray:RGPStorageRows(storedGames(), gameLibrary().path)];  // Manage games (saves are kept)
     self.entries=rows;
 }
 - (void)refreshLauncher {
@@ -37,6 +40,7 @@
     void (^action)(NSString *)=^(NSString *key) {
         if (host.busy) return;
         if ([key isEqual:@"import"]) { [host selectOrPlay]; return; }
+        if (RGPStorageHandle(key)) return;
         host.selected=installedGame(key);
         if (host.selected) [host launch];
     };

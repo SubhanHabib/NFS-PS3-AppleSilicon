@@ -58,6 +58,47 @@ const Game *installedGame(NSString *titleID) {
     }
     return nullptr;
 }
+// The TITLE in a disc's PARAM.SFO, for a game this build has no entry for.
+static NSString *sfoTitle(NSURL *sfo) {
+    NSData *data = [NSData dataWithContentsOfURL:sfo];
+    const uint8_t *b = (const uint8_t *)data.bytes;
+    if (data.length < 20 || memcmp(b, "\0PSF", 4)) return nil;
+    auto le32 = [&](size_t at) { return (uint32_t)b[at] | (uint32_t)b[at+1] << 8 | (uint32_t)b[at+2] << 16 | (uint32_t)b[at+3] << 24; };
+    uint32_t keys = le32(8), values = le32(12), count = le32(16);
+    for (uint32_t n = 0; n < count && 20 + 16 * (size_t)n + 16 <= data.length; n++) {
+        size_t entry = 20 + 16 * (size_t)n;
+        size_t key = keys + (b[entry] | b[entry+1] << 8);
+        uint32_t used = le32(entry + 4), at = values + le32(entry + 12);
+        if (key + 6 > data.length || memcmp(b + key, "TITLE\0", 6) || (size_t)at + used > data.length) continue;
+        NSString *title = [[NSString alloc] initWithBytes:b + at length:strnlen((const char *)b + at, used) encoding:NSUTF8StringEncoding];
+        return title.length ? title : nil;
+    }
+    return nil;
+}
+NSArray<NSDictionary *> *storedGames(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *library = gameLibrary(), *userData = [library URLByAppendingPathComponent:@"UserData" isDirectory:YES];
+    // Title IDs only (BLES01234): the library also holds UserData, and on the Mac PrivateBuilds.
+    NSRegularExpression *titleID = [NSRegularExpression regularExpressionWithPattern:@"^[A-Z]{4}[0-9]{5}$" options:0 error:nil];
+    NSMutableOrderedSet<NSString *> *ids = [NSMutableOrderedSet orderedSet];
+    for (NSURL *root in @[library, userData])
+        for (NSString *name in [fm contentsOfDirectoryAtPath:root.path error:nil] ?: @[])
+            if ([titleID numberOfMatchesInString:name options:0 range:NSMakeRange(0, name.length)]) [ids addObject:name];
+    NSMutableArray *found = [NSMutableArray array];
+    for (NSString *gameID in ids) {
+        NSURL *disc = [library URLByAppendingPathComponent:gameID isDirectory:YES];
+        NSURL *hdd = [userData URLByAppendingPathComponent:gameID isDirectory:YES];
+        NSString *title = nil;
+        for (unsigned i = 0; i < gameCount && !title; i++) if ([gameID isEqualToString:@(games[i].id)]) title = @(games[i].title);
+        if (!title) title = sfoTitle([disc URLByAppendingPathComponent:@"PS3_GAME/PARAM.SFO"]) ?: gameID;
+        NSURL *cache = [[fm URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject
+                        URLByAppendingPathComponent:[@"NFS PS3 Recomps" stringByAppendingPathComponent:gameID]];
+        [found addObject:@{@"id":gameID, @"title":title, @"folders":@[disc.path, hdd.path, cache.path],
+                           @"keep":@[[hdd URLByAppendingPathComponent:@"home/00000001/savedata"].path],
+                           @"playable":@(installedGame(gameID) != nullptr), @"savesKept":@YES}];
+    }
+    return found;
+}
 
 static void report(void *context, double fraction, const char *name) {
     ImportProgress callback = (__bridge ImportProgress)context;

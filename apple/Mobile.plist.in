@@ -61,6 +61,8 @@
 	<true/>
 	<key>MinimumOSVersion</key>
 	<string>@CMAKE_OSX_DEPLOYMENT_TARGET@</string>
+	<key>UIFileSharingEnabled</key>
+	<true/>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
