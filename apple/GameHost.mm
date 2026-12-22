@@ -165,6 +165,23 @@ static void *runGame(void *raw) {
         }
         NSURL *disc = [gameLibrary() URLByAppendingPathComponent:@(game->id)];
         NSURL *hdd = [gameLibrary() URLByAppendingPathComponent:[@"UserData" stringByAppendingPathComponent:@(game->id)]];
+        NSURL *cache = [[NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:[@"NFS PS3 Recomps" stringByAppendingPathComponent:@(game->id)]];
+        // Test hook: NFS_FRESH_USERDATA=1 (set at launch) boots this game as on a new device. It moves
+        // UserData/<ID> (HDD install and saves) and the game's cache folder to "<ID>.old-<unix time>"
+        // next to them, so the game runs its first-boot install and makes a new save. Nothing is deleted.
+        const char *fresh = getenv("NFS_FRESH_USERDATA");
+        if (fresh && strcmp(fresh, "1") == 0) {
+            NSString *suffix = [NSString stringWithFormat:@"%s.old-%ld", game->id, (long)time(nullptr)];
+            for (NSURL *folder in @[hdd, cache]) {
+                if (![NSFileManager.defaultManager fileExistsAtPath:folder.path]) continue;
+                NSURL *moved = [folder.URLByDeletingLastPathComponent URLByAppendingPathComponent:suffix isDirectory:YES];
+                NSError *moveError = nil;
+                BOOL ok = [NSFileManager.defaultManager moveItemAtURL:folder toURL:moved error:&moveError];
+                printf("[nfs] NFS_FRESH_USERDATA: %s -> %s %s\n", folder.lastPathComponent.UTF8String, suffix.UTF8String,
+                       ok ? "moved" : moveError.localizedDescription.UTF8String);
+            }
+            fflush(stdout);
+        }
         NSError *error = nil;
         if (![NSFileManager.defaultManager createDirectoryAtURL:hdd withIntermediateDirectories:YES attributes:nil error:&error]) {
             nfs_guest_failure(error.localizedDescription.UTF8String);
@@ -182,7 +199,6 @@ static void *runGame(void *raw) {
                    deleted ? "deleted" : deleteError.localizedDescription.UTF8String);
             fflush(stdout);
         }
-        NSURL *cache = [[NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:[@"NFS PS3 Recomps" stringByAppendingPathComponent:@(game->id)]];
         if (![NSFileManager.defaultManager createDirectoryAtURL:cache withIntermediateDirectories:YES attributes:nil error:&error]) {
             nfs_guest_failure(error.localizedDescription.UTF8String);
             return nullptr;
