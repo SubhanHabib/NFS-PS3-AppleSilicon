@@ -55,6 +55,29 @@ template<class T, auto slow> inline void store(uint64_t ea, T value) {
     T raw = swap_bytes(value);
     std::memcpy(vm_base + a, &raw, sizeof(raw));
 }
+
+// lfs and stfs move bits the way the PPU does (PowerISA Book I 4.6.2, 4.6.3).
+// A host float conversion would quiet a signalling NaN and round where the
+// PPU truncates, so a 32-bit value copied through a float register could come
+// back with bit 22 set. tools/ppu_scalar.py emits the calls.
+inline uint64_t single_bits(uint32_t word) {
+    uint64_t sign = uint64_t(word & 0x80000000u) << 32;
+    uint32_t exp = (word >> 23) & 0xFFu, frac = word & 0x7FFFFFu;
+    if (exp == 0xFFu) return sign | 0x7FF0000000000000ull | uint64_t(frac) << 29;
+    if (exp) return sign | uint64_t(exp + 896) << 52 | uint64_t(frac) << 29;
+    if (!frac) return sign;
+    int shift = __builtin_clz(frac) - 8;  // normalise a denormal single
+    return sign | uint64_t(897 - shift) << 52 | uint64_t((frac << shift) & 0x7FFFFFu) << 29;
+}
+
+inline uint32_t stfs_word(uint64_t bits) {
+    uint32_t exp = uint32_t(bits >> 52) & 0x7FFu, sign = uint32_t(bits >> 32) & 0x80000000u;
+    if (exp > 896 || !(bits << 1))
+        return (uint32_t(bits >> 32) & 0xC0000000u) | (uint32_t(bits >> 29) & 0x3FFFFFFFu);
+    if (exp < 874) return sign;  // undefined in the ISA; store a signed zero
+    uint64_t mant = (1ull << 52) | (bits & 0xFFFFFFFFFFFFFull);
+    return sign | (uint32_t(mant >> (29 + 897 - exp)) & 0x7FFFFFu);  // denormalise
+}
 }
 
 #define vm_read8(a)      nfs_ppu::load<vm_read8>(a)

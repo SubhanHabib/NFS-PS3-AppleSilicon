@@ -280,6 +280,20 @@ def inline_table_switch(instructions, read_u32, toc, low, high):
     return None
 
 
+def lower_override(mnemonic, operands):
+    """C for one instruction where NFS replaces the SDK lowering, else None.
+
+    ppu_scalar fixes scalar ops (FP single loads and stores, byte-reversed
+    stores, ops the SDK leaves out). vmx_lanes fixes vector ops that read
+    ctx->vr, which holds big-endian lanes, through host-order pointers
+    (Rivals' collision tree walk among them).
+    """
+    import ppu_scalar
+    import vmx_lanes
+    text = ppu_scalar.lower(mnemonic, operands)
+    return vmx_lanes.lower(mnemonic, operands) if text is None else text
+
+
 def lift(work, sdk, elf, jobs):
     imports = work / "imports.json"
     image = elf.read_bytes()
@@ -322,18 +336,17 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
     return tables
 
 
-# Vector lanes are big-endian in ctx->vr; vmx_lanes lowers the ops the SDK
-# reads through host-order pointers (Rivals' collision tree walk among them).
+# NFS lowerings replace the SDK's for some ops: see lower_override.
 _sdk_translate_op = PPULifter._translate_op
 
 
-def _translate_op_big_endian(self, insn, func):
-    from vmx_lanes import lower
-    text = lower(insn.mnemonic, _parse_operands(insn.operands))
+def _translate_op_nfs(self, insn, func):
+    from lift_ppu import lower_override
+    text = lower_override(insn.mnemonic, _parse_operands(insn.operands))
     return _sdk_translate_op(self, insn, func) if text is None else text
 
 
-PPULifter._translate_op = _translate_op_big_endian
+PPULifter._translate_op = _translate_op_nfs
 """ + passes)
     source = source.replace(anchor, """        from lift_ppu import lr_inline_switch
         anchored = lr_inline_switch(all_insns[max(0, i-64):i+1], read_u32, toc, text_lo, text_hi)
