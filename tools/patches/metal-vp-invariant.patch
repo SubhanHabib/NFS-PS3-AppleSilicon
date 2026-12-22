@@ -1,0 +1,76 @@
+--- rsx_metal_backend.m
++++ rsx_metal_backend.m
+@@ -733,6 +733,37 @@
+     o.fastMathEnabled = NO;
+ #pragma clang diagnostic pop
+     return o;
++}
++
++/* NFS VP_INVARIANT=1 (default off): compile vertex programs with an
++ * invariant position. Safe math alone does not make two different programs
++ * that compute the same position give the same bits; Metal promises that
++ * only for an [[invariant]] position built with preserveInvariance. A title
++ * that lays depth down in one pass and draws colour with depth EQUAL in the
++ * next then fails the test in scattered pixels, and the object shows what
++ * was behind it (Hot Pursuit's see-through car is the suspect). */
++static int nfs_vp_invariant(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("VP_INVARIANT");
++        on = (e && *e && *e != '0') ? 1 : 0;
++        if (on) fprintf(stderr, "[rsx metal] vertex programs: invariant position\n");
++    }
++    return on;
++}
++
++/* NFS DEPTH_EQUAL_LEQUAL=1 (default off, test): run depth EQUAL as LEQUAL,
++ * the usual way round position bits that differ between passes. */
++static MTLCompareFunction nfs_depth_compare(MTLCompareFunction f)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("DEPTH_EQUAL_LEQUAL");
++        on = (e && *e && *e != '0') ? 1 : 0;
++        if (on) fprintf(stderr, "[rsx metal] depth EQUAL runs as LEQUAL\n");
++    }
++    return (on && f == MTLCompareFunctionEqual) ? MTLCompareFunctionLessEqual : f;
+ }
+ 
+ /* MSL source -> its `main0` function, or nil with the compiler's diagnostic
+@@ -740,8 +771,15 @@
+ static id<MTLFunction> compile_guest_function(const char* msl, const char* what, int frag)
+ {
+     NSError* err = nil;
+-    id<MTLLibrary> lib = [s_dev newLibraryWithSource:[NSString stringWithUTF8String:msl]
+-                                             options:guest_compile_options(frag)
++    NSString* source = [NSString stringWithUTF8String:msl];
++    MTLCompileOptions* options = guest_compile_options(frag);
++    if (!frag && nfs_vp_invariant()) {
++        source = [source stringByReplacingOccurrencesOfString:@"[[position]]"
++                                                   withString:@"[[position, invariant]]"];
++        if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) options.preserveInvariance = YES;
++    }
++    id<MTLLibrary> lib = [s_dev newLibraryWithSource:source
++                                             options:options
+                                                error:&err];
+     if (!lib) {
+         fprintf(stderr, "[RSX metal] %s: MSL compile failed: %s\n", what,
+@@ -1728,7 +1766,7 @@
+     /* The attachment is always bound, so "depth test off" is compare Always
+      * with writes off -- which is also what the hardware does: with the test
+      * disabled the RSX writes no depth, whatever SET_DEPTH_MASK says. */
+-    dd.depthCompareFunction = key.depth_test ? gcm_compare_to_metal(key.depth_func)
++    dd.depthCompareFunction = key.depth_test ? nfs_depth_compare(gcm_compare_to_metal(key.depth_func))
+                                              : MTLCompareFunctionAlways;
+     dd.depthWriteEnabled    = (key.depth_test && key.depth_mask) ? YES : NO;
+     if (key.stencil_test) {
+@@ -3806,7 +3844,7 @@
+     /* Depth and stencil are pipeline state in D3D12 and an encoder object in
+      * Metal, so the engine's render state splits here rather than upstream. */
+     MTLDepthStencilDescriptor* dd = [MTLDepthStencilDescriptor new];
+-    dd.depthCompareFunction = rs->depth_test ? gcm_compare_to_metal(rs->depth_func)
++    dd.depthCompareFunction = rs->depth_test ? nfs_depth_compare(gcm_compare_to_metal(rs->depth_func))
+                                              : MTLCompareFunctionAlways;
+     dd.depthWriteEnabled    = (rs->depth_test && rs->depth_write) ? YES : NO;
+     if (rs->stencil_enable) {
