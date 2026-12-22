@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from lower_vectors import lower
-from titles import DISC_VERSIONS, TITLES
+from titles import DISC_VERSIONS, TITLE_ALIASES, TITLES
 from lift_spu_segments import lift
 from namespace_title import namespace
 from lift_overlays import lift_job_manager
@@ -73,6 +73,13 @@ def prepare(work, fork, vault):
             text = text.replace("the European disc", "the US disc" if slug == "carbon" else "the European disc")
             version = DISC_VERSIONS.get(slug, "01.00")
             text = text.replace('"01.00"', f'"{version}"').replace("version 01.00", f"version {version}")
+            alias = TITLE_ALIASES.get(slug)
+            check = "strcmp(info->title_id, DI_TITLE_ID) != 0 ||"
+            if alias and name == "disc_import.c":
+                if check not in text:
+                    raise RuntimeError("disc_import.c: title check not found for the alias.")
+                text = text.replace(check, f'(strcmp(info->title_id, DI_TITLE_ID) != 0 && '
+                                           f'strcmp(info->title_id, "{alias}") != 0) ||')
             p.write_text(text)
         lib = source / "import.dylib"
         subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-dynamiclib", source / "disc_import.c",

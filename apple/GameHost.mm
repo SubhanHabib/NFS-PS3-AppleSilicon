@@ -263,6 +263,9 @@ static void *runGame(void *raw) {
             setenv("RT_WB_TILED", "1", 0);
             setenv("RT_WB_2D_LAZY", "900000", 0);
             setenv("SHADOW_UNITS", "16", 0);
+            // Copy render targets back without stopping the GPU at each label: 20-24 -> 26-28 fps
+            // on the iPad (tools/patches/rsx-wb-async.patch).
+            setenv("RT_WB_ASYNC", "1", 0);
         }
         // Shift: some ring CALLs point into a draw list that a later list has overwritten.
         // Wait briefly at such a CALL, then skip it, and never walk a stale return address
@@ -352,7 +355,10 @@ static void *runGame(void *raw) {
             g_ss_clock_off_ns = (int64_t)(atof(clockBase) * 1e9) - (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC);
         NSURL *sfo = [disc URLByAppendingPathComponent:@"PS3_GAME/PARAM.SFO"];
         cellGame_init_from_paramsfo(sfo.fileSystemRepresentation);
-        if (strcmp(cellGame_get_title_id(), game->id) != 0) {
+        // Most Wanted's BLES01659 disc has the BLES01660 EBOOT.BIN (the import checks its hash;
+        // tools/titles.py TITLE_ALIASES).
+        const bool titleAlias = strcmp(game->id, "BLES01660") == 0 && strcmp(cellGame_get_title_id(), "BLES01659") == 0;
+        if (strcmp(cellGame_get_title_id(), game->id) != 0 && !titleAlias) {
             nfs_guest_failure("The installed disc metadata does not match the selected game.");
             return nullptr;
         }
