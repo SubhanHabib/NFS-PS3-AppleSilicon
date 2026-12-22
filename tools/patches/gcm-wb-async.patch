@@ -1,0 +1,18 @@
+--- cellGcmSys.c
++++ cellGcmSys.c
+@@ -3215,7 +3215,14 @@
+                     if (m == 0x68u) rsx_draw_engine_data_epoch();   /* draw engine TEXCS: same */
+ #endif
+                     if (m == 0x64u)      s_sema_offset = v;
+-                    else if (m == 0x6Cu) { extern void (*g_rsx_vtx_sync)(void); extern u32 g_wb_why; g_wb_why = 0x10000000u | (s_sema_offset & 0xFFFFu); if (g_rsx_vtx_sync) g_rsx_vtx_sync(); vm_write32(la, v); }
++                    else if (m == 0x6Cu) {
++                        extern void (*g_rsx_vtx_sync)(void); extern u32 g_wb_why;
++                        extern int (*g_rsx_label_defer)(u32 la, u32 v);   /* RT_WB_ASYNC */
++                        g_wb_why = 0x10000000u | (s_sema_offset & 0xFFFFu);
++                        if (g_rsx_vtx_sync) g_rsx_vtx_sync();
++                        if (!g_rsx_label_defer || !g_rsx_label_defer(la, v)) vm_write32(la, v);
++                        g_wb_why = 0;
++                    }
+                     else if (m == 0x68u && vm_read32(la) != v) {
+             /* GCM_SEMA_ACQUIRE=1 makes ACQUIRE actually block, which is what
+              * the hardware does. Off by default: a title whose label nothing

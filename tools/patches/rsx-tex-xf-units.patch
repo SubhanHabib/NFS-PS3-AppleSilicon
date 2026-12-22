@@ -1,0 +1,73 @@
+--- rsx_draw_engine.c
++++ rsx_draw_engine.c
+@@ -192,7 +192,8 @@
+      * 3-bit zfunc per unit (16 + 3 * unit). The D3D12 backend kept units 0-3
+      * only; SHADOW_UNITS widens that (Most Wanted 2012 compares on 12/15). */
+     u64 shkey;
+-    /* This draw's TEX_XF modes: 2 bits per unit 0-7 (bit0 bx2, bit1 sRGB). */
++    /* This draw's TEX_XF modes: 2 bits per unit (bit0 bx2, bit1 sRGB), units
++     * 0-7, or 0-15 with TEX_XF_UNITS=16 (eng_tex_xf_units). */
+     u32 texk;
+     /* This draw tests depth bounds: a depth snapshot sits on ENG_DBT_UNIT. */
+     u32 dbt;
+@@ -2022,6 +2023,24 @@
+     return v;
+ }
+ 
++/* NFS: TEX_XF_UNITS (default 8, max 16). The D3D12 backend applied TEX_XF
++ * to units 0-7 only. Most Wanted 2012 samples on units up to 15 (shadow maps
++ * on 12/15, ambient cube on 13); an sRGB texture there was read as linear,
++ * which is the washed-out, too-bright look the comment above describes.
++ * Two bits a unit, so 16 units fill texk's 32 bits. */
++static u32 eng_tex_xf_units(void)
++{
++    static int v = -1;
++    if (v < 0) {
++        const char* e = getenv("TEX_XF_UNITS");
++        v = e && *e ? atoi(e) : 8;
++        if (v < 0) v = 0;
++        if (v > 16) v = 16;
++        if (v != 8) fprintf(stderr, "[rsx engine] TEX_XF on units 0-%d (TEX_XF_UNITS)\n", v - 1);
++    }
++    return (u32)v;
++}
++
+ /* One unit's mode from its TEXTURE_ADDRESS word; depth compares never. */
+ static u32 eng_tex_xf_mode(u32 unit, const rsx_dsp_texture* t)
+ {
+@@ -2125,7 +2144,7 @@
+ {
+     int patched = 0;
+     static const char* const meth[3] = { "Sample(", "SampleBias(", "SampleLevel(" };
+-    for (int u = 0; u < 8; u++) {
++    for (int u = 0; u < 16; u++) {
+         const int m = (int)((texk >> (2 * u)) & 3u);
+         if (!m) continue;
+         for (int form = 0; form < 2; form++)
+@@ -3285,7 +3304,7 @@
+     u32 texk = 0;
+     if (!fixed && g.texk) {
+         const u32 used = eng_fp_tex_mask(fm, fp_uc, fp_size);
+-        for (u32 u = 0; u < 8; u++)
++        for (u32 u = 0; u < 16; u++)
+             if ((used >> u) & 1u) texk |= g.texk & (3u << (2 * u));
+     }
+ 
+@@ -3404,7 +3423,7 @@
+             static u32 logs = 0;
+             if (logs < 12 || nx < 0) {
+                 logs++;
+-                fprintf(stderr, "[rsx engine] TEX_XF: %d sample(s) wrapped (unit modes 0x%04X)\n", nx, texk);
++                fprintf(stderr, "[rsx engine] TEX_XF: %d sample(s) wrapped (unit modes 0x%08X)\n", nx, texk);
+             }
+         }
+         if (fi > 0 && gam) {
+@@ -5256,7 +5275,7 @@
+         eng_decode_sampler(t.filter, t.wrap, t.control0, &samplers[u]);
+         /* From the register, whatever the unit ends up reading (guest upload,
+          * live target, copy), as the D3D12 backend sets it at bind time. */
+-        if (u < 8) g.texk |= eng_tex_xf_mode(u, &t) << (2 * u);
++        if (u < eng_tex_xf_units()) g.texk |= eng_tex_xf_mode(u, &t) << (2 * u);
+ 
+         if (t.dimension == 3 && !t.cubemap) {
+             textures[u] = eng_volume_slot(&t);

@@ -1,0 +1,379 @@
+--- rsx_draw_engine.c
++++ rsx_draw_engine.c
+@@ -26,6 +26,7 @@
+ #include <string.h>
+ #include <time.h>
+ #include <unistd.h>
++#include <pthread.h>
+ 
+ #define XXH_INLINE_ALL
+ #define XXH_STATIC_LINKING_ONLY
+@@ -330,6 +331,8 @@
+ static void eng_wb_label(void);
+ static void eng_wb_read(void);
+ extern void (*g_rsx_vtx_sync)(void);
++static int eng_wb_label_defer(u32 la, u32 v);
++extern int (*g_rsx_label_defer)(u32 la, u32 v);
+ void (*g_rsx_wb_read)(void);
+ static void (*s_wb_prev_sync)(void);
+ static int eng_wb_on(void)
+@@ -344,6 +347,7 @@
+          * renders its 6 environment cube faces into 0x00900000 (768x512)
+          * and an SPU job swizzles them into the cube its lighting samples. */
+         if (v == 2) { s_wb_prev_sync = g_rsx_vtx_sync; g_rsx_vtx_sync = eng_wb_label; }
++        if (v == 2) g_rsx_label_defer = eng_wb_label_defer;
+         /* RT_WB_2D_LAZY=1: a 2D-engine method no longer flushes by itself
+          * (most are NV308A constant patches that read nothing); the flush runs
+          * right before an NV3089 blit or an M2MF copy, which do read memory. */
+@@ -455,9 +459,100 @@
+             u32 v; memcpy(&v, in + i, 4);
+             v = __builtin_bswap32(v);
+             memcpy(o + i, &v, 4);
++        }
++    }
++}
++/* One MAIN target to copy back, captured on the FIFO thread so the copy can
++ * be stored later from any thread (RT_WB_ASYNC). */
++typedef struct {
++    u32 si, handle, off, w, h, fmt, bpp, gp, hw, hh;
++    int tiled; u32 tb, tsz, tp, tbk;
++    u8* dst;                 /* host address of the guest bytes (tile base if tiled) */
++} eng_wb_item;
++
++static int eng_wb_item_make(const eng_surface* s, u32 si, eng_wb_item* it)
++{
++    memset(it, 0, sizeof *it);
++    it->si = si; it->handle = s->handle; it->off = s->offset;
++    it->w = s->w; it->h = s->h; it->fmt = (u32)s->fmt;
++    it->bpp = s->fmt == RSX_BE_FMT_R16G16B16A16F ? 8u :
++              (s->fmt == RSX_BE_FMT_R32F || s->fmt == RSX_BE_FMT_R8G8B8A8) ? 4u : 16u;
++#if defined(__APPLE__)
++    it->hw = s->aw ? s->aw : s->w; it->hh = s->ah ? s->ah : s->h;
++#else
++    it->hw = s->w; it->hh = s->h;
++#endif
++    it->gp = s->gpitch >= s->w * it->bpp ? s->gpitch : s->w * it->bpp;
++    it->tiled = eng_wb_tiled_on() && s->location == RSX_LOCATION_MAIN && !(s->offset & 31u) &&
++                gcm_tile_find(s->location, s->offset, &it->tb, &it->tsz, &it->tp, &it->tbk) && it->tp;
++    it->dst = it->tiled ? (u8*)eng_guest_ptr(NULL, s->location, it->tb, it->tsz)
++                        : (u8*)eng_guest_ptr(NULL, s->location, s->offset, it->gp * (s->h - 1u) + s->w * it->bpp);
++    return it->dst != NULL;
++}
++
++/* Host rows (pitch rp, it->hw x it->hh) -> guest bytes at it->dst. */
++static void eng_wb_store(const eng_wb_item* it, const u8* raw, u32 rp)
++{
++    static unsigned logs;
++    const u32 bpp2 = it->bpp, gp = it->gp, tp = it->tp, tb = it->tb, tsz = it->tsz;
++    const int tiled = it->tiled, fmt = (int)it->fmt;
++    u8* dst = it->dst;
++    if (tiled) {
++        static unsigned tlogs;
++        if (tlogs < 8) {
++            tlogs++;
++            fprintf(stderr, "[rsx engine] tiled write-back off=%08X %ux%u pitch %u in tile %08X+%X pitch %u bank %u\n",
++                    it->off, it->w, it->h, gp, tb, tsz, tp, it->tbk);
++        }
++    }
++    /* Tiled: build the rows linearly at the tile pitch, then move each
++     * 32-byte run (the tiling never splits one) to its tiled address. */
++    u8* lin = NULL;
++    if (tiled) {
++        lin = (u8*)malloc((size_t)tp * it->h);
++        if (!lin) return;
++    }
++    const u32 word = fmt == RSX_BE_FMT_R16G16B16A16F ? 2u : 4u;
++    if (it->hw == it->w && it->hh == it->h) {   /* 1:1 size: whole-row swap, no per-pixel scaling */
++        for (u32 y = 0; y < it->h; y++)
++            eng_wb_conv_row(tiled ? lin + (size_t)y * tp : dst + (size_t)y * gp,
++                            raw + (size_t)y * rp, it->w * bpp2, fmt);
++    } else
++    for (u32 y = 0; y < it->h; y++) {
++        const u8* srow = raw + (size_t)(y * it->hh / it->h) * rp;
++        u8* out = dst + (size_t)y * gp;
++        for (u32 x = 0; x < it->w; x++) {
++            const u8* px = srow + (size_t)(x * it->hw / it->w) * bpp2;
++            u8* o = out + (size_t)x * bpp2;
++            if (tiled) o = lin + (size_t)y * tp + (size_t)x * bpp2;
++            if (fmt == RSX_BE_FMT_R8G8B8A8) {   /* host R,G,B,A -> guest A,R,G,B */
++                o[0] = px[3]; o[1] = px[0]; o[2] = px[1]; o[3] = px[2];
++            } else {
++                for (u32 b = 0; b < bpp2; b += word)
++                    for (u32 k = 0; k < word; k++) o[b + k] = px[b + word - 1u - k];
++            }
+         }
+     }
++    if (tiled) {
++        const u32 rowb = it->w * bpp2, a0 = it->off;
++        for (u32 y = 0; y < it->h; y++) {
++            const u8* lrow = lin + (size_t)y * tp;
++            for (u32 xb = 0; xb < rowb; xb += 32u) {
++                const u32 ta = eng_tile_addr(tb, tp, it->tbk, a0 + y * tp + xb);
++                if (ta - tb >= tsz) continue;
++                memcpy(dst + (ta - tb), lrow + xb, rowb - xb >= 32u ? 32u : rowb - xb);
++            }
++        }
++        free(lin);
++    }
++    if (logs < 60 || (it->w * it->h > 8192u && logs < 120)) {
++        logs++;
++        fprintf(stderr, "[rsx engine] write-back%s f%u s%u main off=%08X %ux%u pitch %u fmt=%d bytes %02X%02X%02X%02X %02X%02X%02X%02X\n",
++                s_wb_at_label ? "@label" : "", g.frames, it->si, it->off, it->w, it->h, gp, fmt,
++                dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7]);
++    }
+ }
++
+ static void eng_wb_flush(void);
+ /* RT_WB_2D_LAZY=1 (every target) or =<hex>,<hex> (these MAIN offsets): such a
+  * target is not flushed at a 2D-engine method, only at a label or right
+@@ -478,11 +573,117 @@
+ }
+ static int eng_wb_skipped(const eng_surface* s) { return s_wb_skip && eng_wb_lazy(s->offset); }
+ 
++/* RT_WB_ASYNC=1 (with RT_WRITEBACK=2; needs the backend's readback_async):
++ * a semaphore release no longer stops the FIFO thread until the GPU is done.
++ * The copies of the dirty targets are queued behind the work so far, and the
++ * label is written only once they are stored in guest memory, so a CPU or
++ * SPU that waits on the label still sees the finished targets. Jobs finish
++ * in order: a later label never lands before an earlier one. Anything on
++ * the FIFO thread that reads guest memory itself (an NV3089 blit, an M2MF
++ * copy, a target slot being remade) first waits for every queued job.
++ * MW 2012 releases about 7 such labels a frame; each used to wait for the
++ * GPU (about 20% busy) with the FIFO thread idle. */
++typedef struct eng_wb_job {
++    struct eng_wb_job* next;
++    u32 n; eng_wb_item it[16];
++    int has_label, done; u32 la, v;
++} eng_wb_job;
++static pthread_mutex_t s_wbq_mu = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t s_wbq_cv = PTHREAD_COND_INITIALIZER;
++static eng_wb_job *s_wbq_head, *s_wbq_tail;
++
++static int eng_wb_async_on(void)
++{
++    static int v = -1;
++    if (v < 0) {
++        if (!g.be) return 0;
++        const char* e = getenv("RT_WB_ASYNC");
++        v = eng_wb_on() == 2 && e && *e == '1' && g.be && g.be->readback_async;
++        fprintf(stderr, "[rsx engine] write-back at labels %s (RT_WB_ASYNC)\n", v ? "async" : "waits for the GPU");
++    }
++    return v;
++}
++
++/* Under s_wbq_mu: retire finished jobs from the head, writing their labels. */
++static void eng_wbq_retire_locked(void)
++{
++    while (s_wbq_head && s_wbq_head->done) {
++        eng_wb_job* j = s_wbq_head;
++        if (j->has_label && vm_base && (!ppu_vm_size || (u64)j->la + 4u <= ppu_vm_size))
++            __atomic_store_n((u32*)(vm_base + j->la), __builtin_bswap32(j->v), __ATOMIC_RELEASE);
++        s_wbq_head = j->next;
++        if (!s_wbq_head) s_wbq_tail = NULL;
++        free(j);
++    }
++    pthread_cond_broadcast(&s_wbq_cv);
++}
++
++static void eng_wbq_done(void* ctx, const void* const* rows, const u32* pitch)
++{
++    eng_wb_job* j = (eng_wb_job*)ctx;
++    for (u32 i = 0; rows && i < j->n; i++)
++        if (rows[i]) eng_wb_store(&j->it[i], (const u8*)rows[i], pitch[i]);
++    pthread_mutex_lock(&s_wbq_mu);
++    j->done = 1;
++    eng_wbq_retire_locked();
++    pthread_mutex_unlock(&s_wbq_mu);
++}
++
++static void eng_wbq_wait_all(void)
++{
++    pthread_mutex_lock(&s_wbq_mu);
++    while (s_wbq_head) pthread_cond_wait(&s_wbq_cv, &s_wbq_mu);
++    pthread_mutex_unlock(&s_wbq_mu);
++}
++
++/* Queue the dirty (not lazily skipped) targets, and the label if has_label.
++ * Returns 0 when there was nothing to queue and no job ahead of it, so the
++ * caller can write the label itself. */
++static int eng_wbq_submit(int has_label, u32 la, u32 v)
++{
++    eng_wb_job* j = (eng_wb_job*)calloc(1, sizeof *j);
++    if (!j) { eng_wbq_wait_all(); return 0; }
++    u32 hs[16], ws[16], hh[16];
++    for (u32 i = 0; i < g.n_surfaces && j->n < 16u; i++) {
++        eng_surface* s = &g.surfaces[i];
++        if (!s->wb_dirty || eng_wb_skipped(s)) continue;
++        s->wb_dirty = 0;
++        if (!s->handle || !eng_wb_wanted(s)) continue;
++        eng_wb_item* it = &j->it[j->n];
++        if (!eng_wb_item_make(s, i, it)) continue;
++        hs[j->n] = it->handle; ws[j->n] = it->hw; hh[j->n] = it->hh;
++        j->n++;
++    }
++    j->has_label = has_label; j->la = la; j->v = v;
++    pthread_mutex_lock(&s_wbq_mu);
++    if (!j->n && !s_wbq_head) { pthread_mutex_unlock(&s_wbq_mu); free(j); return 0; }
++    if (s_wbq_tail) s_wbq_tail->next = j; else s_wbq_head = j;
++    s_wbq_tail = j;
++    if (!j->n) { j->done = 1; eng_wbq_retire_locked(); }
++    pthread_mutex_unlock(&s_wbq_mu);
++    if (j->n) g.be->readback_async(g.be->user, j->n, hs, ws, hh, eng_wbq_done, j);
++    /* j may be freed from here on. */
++    return 1;
++}
++
++/* cellGcmSys: NV406E semaphore release. Returns 1 if the label write was
++ * taken over (it lands once the queued copies are stored). */
++int (*g_rsx_label_defer)(u32 la, u32 v);
++static int eng_wb_label_defer(u32 la, u32 v)
++{
++    if (!g.ready || !eng_wb_async_on()) return 0;
++    return eng_wbq_submit(1, la, v);
++}
++
+ static void eng_wb_label(void)
+ {
+     if (s_wb_prev_sync) s_wb_prev_sync();
++    if (eng_wb_async_on() && (g_wb_why >> 28) == 1u) return;   /* eng_wb_label_defer does it */
+     if (g_rsx_wb_read && (g_wb_why >> 28) == 2u) {   /* RT_WB_2D_LAZY */
+-        s_wb_skip = 1; eng_wb_read(); s_wb_skip = 0;
++        s_wb_skip = 1;
++        if (eng_wb_async_on()) { if (g.ready) eng_wbq_submit(0, 0, 0); }
++        else eng_wb_read();
++        s_wb_skip = 0;
+         return;
+     }
+     eng_wb_read();
+@@ -491,9 +692,15 @@
+ static void eng_wb_read(void)
+ {
+     if (!g.ready) return;
++    if (eng_wb_async_on()) eng_wbq_wait_all();
+     int any = 0;
+     for (u32 i = 0; i < g.n_surfaces; i++) if (g.surfaces[i].wb_dirty && !eng_wb_skipped(&g.surfaces[i])) { any = 1; break; }
+     if (!any) return;
++    if (eng_wb_async_on()) {   /* one GPU wait for all of them */
++        eng_wbq_submit(0, 0, 0);
++        eng_wbq_wait_all();
++        return;
++    }
+     if (g.be->submit_and_wait) g.be->submit_and_wait(g.be->user, 0);
+     s_wb_at_label = 1;
+     eng_wb_flush();
+@@ -510,78 +717,13 @@
+         s->wb_dirty = 0;
+         if (!s->handle || !eng_wb_wanted(s)) continue;
+         if (eng_wb_on() == 2) {
+-            const u32 bpp2 = s->fmt == RSX_BE_FMT_R16G16B16A16F ? 8u :
+-                             (s->fmt == RSX_BE_FMT_R32F || s->fmt == RSX_BE_FMT_R8G8B8A8) ? 4u : 16u;
+-#if defined(__APPLE__)
+-            const u32 hw = s->aw ? s->aw : s->w, hh = s->ah ? s->ah : s->h;
+-#else
+-            const u32 hw = s->w, hh = s->h;
+-#endif
+-            const u32 gp = s->gpitch >= s->w * bpp2 ? s->gpitch : s->w * bpp2;
+-            u8* raw = (u8*)malloc((size_t)hw * hh * bpp2);
++            eng_wb_item it;
++            if (!eng_wb_item_make(s, i, &it)) continue;
++            u8* raw = (u8*)malloc((size_t)it.hw * it.hh * it.bpp);
+             if (!raw) continue;
+-            g.be->readback(g.be->user, s->handle, 0, 0, hw, hh, raw, hw * bpp2);
+-            u32 tb = 0, tsz = 0, tp = 0, tbk = 0;
+-            const int tiled = eng_wb_tiled_on() && s->location == RSX_LOCATION_MAIN && !(s->offset & 31u) &&
+-                              gcm_tile_find(s->location, s->offset, &tb, &tsz, &tp, &tbk) && tp;
+-            u8* dst = tiled ? (u8*)eng_guest_ptr(NULL, s->location, tb, tsz)
+-                            : (u8*)eng_guest_ptr(NULL, s->location, s->offset, gp * (s->h - 1u) + s->w * bpp2);
+-            if (!dst) { free(raw); continue; }
+-            if (tiled) {
+-                static unsigned tlogs;
+-                if (tlogs < 8) {
+-                    tlogs++;
+-                    fprintf(stderr, "[rsx engine] tiled write-back off=%08X %ux%u pitch %u in tile %08X+%X pitch %u bank %u\n",
+-                            s->offset, s->w, s->h, gp, tb, tsz, tp, tbk);
+-                }
+-            }
+-            /* Tiled: build the rows linearly at the tile pitch, then move each
+-             * 32-byte run (the tiling never splits one) to its tiled address. */
+-            u8* lin = NULL;
+-            if (tiled) {
+-                lin = (u8*)malloc((size_t)tp * s->h);
+-                if (!lin) { free(raw); continue; }
+-            }
+-            const u32 word = s->fmt == RSX_BE_FMT_R16G16B16A16F ? 2u : 4u;
+-            if (hw == s->w && hh == s->h) {   /* 1:1 size: whole-row swap, no per-pixel scaling */
+-                for (u32 y = 0; y < s->h; y++)
+-                    eng_wb_conv_row(tiled ? lin + (size_t)y * tp : dst + (size_t)y * gp,
+-                                    raw + (size_t)y * hw * bpp2, s->w * bpp2, s->fmt);
+-            } else
+-            for (u32 y = 0; y < s->h; y++) {
+-                const u8* srow = raw + (size_t)(y * hh / s->h) * hw * bpp2;
+-                u8* out = dst + (size_t)y * gp;
+-                for (u32 x = 0; x < s->w; x++) {
+-                    const u8* px = srow + (size_t)(x * hw / s->w) * bpp2;
+-                    u8* o = out + (size_t)x * bpp2;
+-                    if (tiled) o = lin + (size_t)y * tp + (size_t)x * bpp2;
+-                    if (s->fmt == RSX_BE_FMT_R8G8B8A8) {   /* host R,G,B,A -> guest A,R,G,B */
+-                        o[0] = px[3]; o[1] = px[0]; o[2] = px[1]; o[3] = px[2];
+-                    } else {
+-                        for (u32 b = 0; b < bpp2; b += word)
+-                            for (u32 k = 0; k < word; k++) o[b + k] = px[b + word - 1u - k];
+-                    }
+-                }
+-            }
+-            if (tiled) {
+-                const u32 rowb = s->w * bpp2, a0 = s->offset;
+-                for (u32 y = 0; y < s->h; y++) {
+-                    const u8* lrow = lin + (size_t)y * tp;
+-                    for (u32 xb = 0; xb < rowb; xb += 32u) {
+-                        const u32 ta = eng_tile_addr(tb, tp, tbk, a0 + y * tp + xb);
+-                        if (ta - tb >= tsz) continue;
+-                        memcpy(dst + (ta - tb), lrow + xb, rowb - xb >= 32u ? 32u : rowb - xb);
+-                    }
+-                }
+-                free(lin);
+-            }
++            g.be->readback(g.be->user, s->handle, 0, 0, it.hw, it.hh, raw, it.hw * it.bpp);
++            eng_wb_store(&it, raw, it.hw * it.bpp);
+             free(raw);
+-            if (logs < 60 || (s->w * s->h > 8192u && logs < 120)) {
+-                logs++;
+-                fprintf(stderr, "[rsx engine] write-back%s f%u s%u main off=%08X %ux%u pitch %u fmt=%d bytes %02X%02X%02X%02X %02X%02X%02X%02X\n",
+-                        s_wb_at_label ? "@label" : "", g.frames, i, s->offset, s->w, s->h, gp, (int)s->fmt,
+-                        dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7]);
+-            }
+             continue;
+         }
+         const u32 bpp = s->fmt == RSX_BE_FMT_R16G16B16A16F ? 8u : s->fmt == RSX_BE_FMT_R32F ? 4u : 16u;
+@@ -1328,8 +1470,11 @@
+     }
+ 
+     if (eng_wb_on() == 2 && !recycled && slot < g.n_surfaces && g.surfaces[slot].wb_dirty) {
+-        if (g.be->submit_and_wait) g.be->submit_and_wait(g.be->user, 0);
+-        eng_wb_flush();
++        if (eng_wb_async_on()) { eng_wbq_submit(0, 0, 0); eng_wbq_wait_all(); }   /* the seed below reads it */
++        else {
++            if (g.be->submit_and_wait) g.be->submit_and_wait(g.be->user, 0);
++            eng_wb_flush();
++        }
+     }
+     u32 seed_row = 0;
+     const void* seed = eng_surface_seed(location, offset, want_w, want_h,
+@@ -6137,7 +6282,8 @@
+                     g.surfaces[i].w, g.surfaces[i].h, g.surfaces[i].handle);
+     }
+     g.last_present_surface = target;
+-    eng_wb_flush();
++    if (eng_wb_async_on()) eng_wbq_submit(0, 0, 0);
++    else eng_wb_flush();
+     if (s_mwb_any) eng_mwb_flush("present");
+     g.be->present(g.be->user, g.surfaces[target].handle);
+     if (ENG_TRACING()) { eng_trace_pass_boundary(1); eng_dump_surfaces(); }
+@@ -6228,6 +6374,7 @@
+     if (!g.be) return;
+     if (g.ready && g.be->submit_and_wait)
+         g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_SHUTDOWN);
++    if (g.ready && eng_wb_async_on()) eng_wbq_wait_all();   /* RT_WB_ASYNC: no copy still landing */
+     for (u32 i = 0; i < sizeof(g.volumes) / sizeof(g.volumes[0]); ++i)
+         if (g.volumes[i].handle) g.be->texture_release(g.be->user, g.volumes[i].handle);
+     for (u32 i = 0; i < g.n_textures; i++)

@@ -1,0 +1,82 @@
+--- rsx_metal_backend.m
++++ rsx_metal_backend.m
+@@ -5532,6 +5532,71 @@
+         [fence waitUntilCompleted];
+     }
+     eng_tex_read(t, x, y, w, h, out, out_pitch);
++}
++
++/* NFS RT_WB_ASYNC: copy n surfaces (0,0 .. w x h each) to CPU memory behind
++ * all the work handed over so far, without waiting. One command buffer holds
++ * every copy; its completion handler calls done() with the rows (valid only
++ * during the call) on a Metal thread. Shared staging buffers are reused. */
++#define ENG_RB_POOL 32
++static id<MTLBuffer> s_rb_pool[ENG_RB_POOL];
++static u32 s_rb_pool_n;
++static pthread_mutex_t s_rb_mu = PTHREAD_MUTEX_INITIALIZER;
++static id<MTLBuffer> eng_rb_take(NSUInteger bytes)
++{
++    id<MTLBuffer> best = nil; u32 bi = 0;
++    pthread_mutex_lock(&s_rb_mu);
++    for (u32 i = 0; i < s_rb_pool_n; i++)
++        if ([s_rb_pool[i] length] >= bytes && (!best || [s_rb_pool[i] length] < [best length])) { best = s_rb_pool[i]; bi = i; }
++    if (best) { s_rb_pool[bi] = s_rb_pool[--s_rb_pool_n]; s_rb_pool[s_rb_pool_n] = nil; }
++    pthread_mutex_unlock(&s_rb_mu);
++    return best ? best : [s_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
++}
++static void eng_rb_give(id<MTLBuffer> b)
++{
++    pthread_mutex_lock(&s_rb_mu);
++    if (s_rb_pool_n < ENG_RB_POOL) s_rb_pool[s_rb_pool_n++] = b;
++    pthread_mutex_unlock(&s_rb_mu);
++}
++
++typedef struct { u32 n; u32 pitch[16]; void* buf[16]; } EngRbJob;   /* buf: retained id<MTLBuffer> */
++
++static void eng_readback_async(void* user, u32 n, const u32* surfaces, const u32* w, const u32* h,
++                               rsx_readback_done done, void* ctx)
++{
++    (void)user;
++    EngRbJob* job = (EngRbJob*)calloc(1, sizeof *job);
++    if (!job) { done(ctx, NULL, NULL); return; }
++    job->n = n > 16u ? 16u : n;
++    eng_encode_and_commit_ex(nil, 1);   /* hand over the records so far, no wait */
++    eng_enc_drain();                    /* ...and let the encoder commit them first */
++    id<MTLCommandBuffer> cb = [s_queue commandBuffer];
++    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
++    for (u32 i = 0; i < job->n; i++) {
++        id<MTLTexture> t = eng_obj(surfaces[i]);
++        const u32 bpp = t ? eng_format_bytes([t pixelFormat]) : 0;
++        if (!t || !bpp || !w[i] || !h[i] || w[i] > [t width] || h[i] > [t height]) continue;
++        const u32 pitch = w[i] * bpp;
++        id<MTLBuffer> rb = eng_rb_take((NSUInteger)pitch * h[i]);
++        if (!rb) continue;
++        [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
++                sourceSize:MTLSizeMake(w[i], h[i], 1) toBuffer:rb destinationOffset:0
++       destinationBytesPerRow:pitch destinationBytesPerImage:(NSUInteger)pitch * h[i]];
++        job->pitch[i] = pitch;
++        job->buf[i] = (__bridge_retained void*)rb;
++    }
++    [b endEncoding];
++    [cb addCompletedHandler:^(id<MTLCommandBuffer> _unused) {
++        (void)_unused;
++        const void* rows[16];
++        for (u32 i = 0; i < job->n; i++)
++            rows[i] = job->buf[i] ? [(__bridge id<MTLBuffer>)job->buf[i] contents] : NULL;
++        done(ctx, rows, job->pitch);
++        for (u32 i = 0; i < job->n; i++)
++            if (job->buf[i]) eng_rb_give((__bridge_transfer id<MTLBuffer>)job->buf[i]);
++        free(job);
++    }];
++    [cb commit];
+ }
+ 
+ static const rsx_draw_backend s_engine_backend = {
+@@ -5569,6 +5634,7 @@
+     .clear_depth_stencil  = eng_clear_depth_stencil,
+     .present              = eng_present,
+     .readback             = eng_readback,
++    .readback_async       = eng_readback_async,
+     .arena_create         = eng_arena_create,
+     .arena_retire         = eng_arena_retire,
+     .draw_arena           = eng_draw_arena,
