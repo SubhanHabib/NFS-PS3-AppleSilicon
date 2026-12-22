@@ -28,5 +28,7 @@ DISC_VERSIONS = {"rivals": "01.01"}
 
 # Other PARAM.SFO title IDs that the same verified disc can carry. Most Wanted's BLES01659
 # release (En,Fr,De,Es,It,Nl,Pl,Ru,Ar) has the BLES01660 EBOOT.BIN byte for byte (SHA-256
-# checked 22 Dec 2026). The import still checks the EBOOT.BIN hash and installs under the main ID.
-TITLE_ALIASES = {"mostwanted": "BLES01659"}
+# checked 22 Dec 2026). Hot Pursuit's BLES00949 release (En,Fr,De,Es,It,Nl) has the BLES00950
+# EBOOT.BIN byte for byte (SHA-256 checked 22 Dec 2026). The import still checks the EBOOT.BIN
+# hash and installs under the main ID.
+TITLE_ALIASES = {"mostwanted": "BLES01659", "hotpursuit": "BLES00949"}

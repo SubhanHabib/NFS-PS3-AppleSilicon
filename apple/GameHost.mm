@@ -362,7 +362,9 @@ static void *runGame(void *raw) {
         // Most Wanted's BLES01659 disc has the BLES01660 EBOOT.BIN (the import checks its hash;
         // tools/titles.py TITLE_ALIASES).
         const bool titleAlias = strcmp(game->id, "BLES01660") == 0 && strcmp(cellGame_get_title_id(), "BLES01659") == 0;
-        if (strcmp(cellGame_get_title_id(), game->id) != 0 && !titleAlias) {
+        // Hot Pursuit's BLES00949 disc likewise has the BLES00950 EBOOT.BIN.
+        const bool hpAlias = strcmp(game->id, "BLES00950") == 0 && strcmp(cellGame_get_title_id(), "BLES00949") == 0;
+        if (strcmp(cellGame_get_title_id(), game->id) != 0 && !titleAlias && !hpAlias) {
             nfs_guest_failure("The installed disc metadata does not match the selected game.");
             return nullptr;
         }
