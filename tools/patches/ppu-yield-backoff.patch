@@ -1,0 +1,13 @@
+--- sys_ppu_thread.c
++++ sys_ppu_thread.c
+@@ -1190,6 +1190,10 @@
+     (void)ctx;
+ #ifdef _WIN32
+     SwitchToThread();
++#elif defined(__APPLE__)
++    /* NFS_YIELD_BACKOFF: a long run of yields (a wait for SPU work) sleeps
++     * a little on each call instead of keeping a core busy (apple/PpuSpin.c). */
++    { extern void nfs_ppu_yield_hint(void); nfs_ppu_yield_hint(); }
+ #else
+     sched_yield();
+ #endif

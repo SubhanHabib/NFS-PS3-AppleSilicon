@@ -276,7 +276,7 @@ static int gstack_oob(uint32_t a, uint32_t n)
         ("lv2_register.c", "runtime/syscalls/lv2_register.c", "spu-group-members.patch", "spu-thread-qos.patch",
          "spu-thread-image-match.patch"),
         ("sys_ppu_thread.c", "runtime/syscalls/sys_ppu_thread.c", "ppu-thread-qos.patch", "ppu-stack-guard.patch",
-         "freeze-dump-file.patch"),
+         "freeze-dump-file.patch", "ppu-yield-backoff.patch"),
         ("rsx_draw_engine.h", "libs/video/rsx_draw_engine.h", "rsx-volume-interface.patch", "rsx-fp16-reinterp-interface.patch", "rsx-wb-async-interface.patch"),
         ("rsx_draw_engine.c", "libs/video/rsx_draw_engine.c", "rsx-volume-engine.patch", "rsx-scanout-timing.patch", "rsx-sampled-textures.patch", "rsx-live-render-scale.patch", "rsx-rscale-zfix.patch", "rsx-fp-gamma.patch", "rsx-surface-recycle.patch", "rsx-main-target-writeback.patch", "rsx-trace-arm.patch", "rsx-draw-debug.patch", "rsx-shadow-units.patch", "rsx-fp16-reinterp.patch", "rsx-main-rt-writeback-wide.patch", "rsx-main-rt-writeback-all.patch", "rsx-wb-async.patch", "rsx-tex-xf-units.patch"),
         ("rsx_fp_decompiler.c", "libs/video/rsx_fp_decompiler.c", "rsx-volume-shader.patch", "rsx-fp-pack-ops.patch"),
