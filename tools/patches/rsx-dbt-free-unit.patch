@@ -1,0 +1,89 @@
+--- rsx_draw_engine.c
++++ rsx_draw_engine.c
+@@ -196,7 +196,8 @@
+     /* This draw's TEX_XF modes: 2 bits per unit (bit0 bx2, bit1 sRGB), units
+      * 0-7, or 0-15 with TEX_XF_UNITS=16 (eng_tex_xf_units). */
+     u32 texk;
+-    /* This draw tests depth bounds: a depth snapshot sits on ENG_DBT_UNIT. */
++    /* This draw tests depth bounds: 0, or 1 + the unit its depth snapshot
++     * sits on (ENG_DBT_UNIT, or the highest unit below it the draw leaves free). */
+     u32 dbt;
+     /* The bound pipeline's pixel-shader HLSL hash (the shader-dump name). */
+     u64 ps_hash;
+@@ -2133,9 +2134,9 @@
+ }
+ 
+ /* The test as the first statement of main. 0 = done, -1 = no room / no main. */
+-static int eng_fp_dbt_rewrite(char* hlsl, size_t cap, u32 texture_types)
++static int eng_fp_dbt_rewrite(char* hlsl, size_t cap, u32 texture_types, u32 unit)
+ {
+-    if (((texture_types | (texture_types >> 16)) >> ENG_DBT_UNIT) & 1u) return -1;
++    if (((texture_types | (texture_types >> 16)) >> unit) & 1u) return -1;
+     char* m = strstr(hlsl, " main(PSInput input)");
+     if (!m) return -1;
+     char* body = strchr(m, '{');
+@@ -2146,7 +2147,7 @@
+     snprintf(ins, sizeof ins,
+              "    { float _rsx_dz = %s%u%s.Load(int3(int2(input.position.xy), 0)).r;"
+              " if (_rsx_dz < fp_alpha.y || _rsx_dz > fp_alpha.z) discard; }\n",
+-             texture_types ? "rsx_tex" : "rsx_tex[", ENG_DBT_UNIT, texture_types ? "" : "]");
++             texture_types ? "rsx_tex" : "rsx_tex[", unit, texture_types ? "" : "]");
+     const size_t il = strlen(ins), used = strlen(hlsl);
+     if (used + il + 1 > cap) return -1;
+     memmove(body + il, body, used + 1 - (size_t)(body - hlsl));
+@@ -3459,7 +3460,7 @@
+             if ((used >> u) & 1u) texk |= g.texk & (3u << (2 * u));
+     }
+ 
+-    const u32 dbt = (!fixed && g.dbt) ? 1u : 0u;
++    const u32 dbt = !fixed ? g.dbt : 0u;
+     /* NFS FP_GAMMA: the sRGB write applies to 8-bit colour targets only, and
+      * only to a program that exports 16-bit registers: the RSX cannot encode
+      * from 32-bit exports (SHADER_CONTROL 0x40), as RPCS3 also models it.
+@@ -3601,7 +3602,7 @@
+ #endif
+         /* A failed insert keeps the draw, untested, as before this switch. */
+         if (fi > 0 && dbt) {
+-            const int r = eng_fp_dbt_rewrite(s_ps_hlsl, sizeof s_ps_hlsl, texture_types);
++            const int r = eng_fp_dbt_rewrite(s_ps_hlsl, sizeof s_ps_hlsl, texture_types, dbt - 1u);
+             static u32 logs = 0;
+             if (logs < 6 || r < 0) {
+                 logs++;
+@@ -5402,7 +5403,7 @@
+         sampled = eng_fp_tex_mask(s_gpr.fm, s_gpr.fp, s_gpr.fp_size);
+         /* The depth-bounds emulation uses this unit only if it was unbound
+          * by the guest. Keep its enable and type when checking eligibility. */
+-        if (rsx_dsp_reg(&g.rsx, 0x0380u) & 1u) sampled |= 1u << ENG_DBT_UNIT;
++        if (g.dbt) sampled |= 1u << (g.dbt - 1u);
+     }
+ #endif
+     for (u32 remaining = sampled; remaining; remaining &= remaining - 1u) {
+@@ -5841,13 +5842,23 @@
+                                       textures, samplers, &texture_types);
+     /* Depth bounds: the zeta as stored before this draw, on the spare unit. */
+     g.dbt = 0;
+-    if (eng_dbt_on() && (rsx_dsp_reg(&g.rsx, 0x0380u) & 1u) && zslot != ENG_INVALID &&
+-        !((tex_mask >> ENG_DBT_UNIT) & 1u)) {
++    /* NFS: the highest unit the draw leaves free, not always 15. Most Wanted
++     * 2012's point lights sample their shadow map on 15 and test depth
++     * bounds; with the unit fixed the test was dropped and each light volume
++     * lit everything behind it. */
++    u32 dbt_unit = 0;
++    if (eng_dbt_on() && (rsx_dsp_reg(&g.rsx, 0x0380u) & 1u) && zslot != ENG_INVALID) {
++        const u32 busy = tex_mask | texture_types | (texture_types >> 16);
++        dbt_unit = ENG_DBT_UNIT + 1u;
++        while (dbt_unit && ((busy >> (dbt_unit - 1u)) & 1u)) dbt_unit--;
++    }
++    if (dbt_unit) {
++        const u32 du = dbt_unit - 1u;
+         const u32 snap = eng_zdepth_snapshot(zslot, sf.clip_w, sf.clip_h);
+         if (snap) {
+-            textures[ENG_DBT_UNIT] = snap; s_tex_kind[ENG_DBT_UNIT] = 'D'; s_tex_src[ENG_DBT_UNIT] = zslot;
+-            tex_mask |= 1u << ENG_DBT_UNIT;
+-            g.dbt = 1;
++            textures[du] = snap; s_tex_kind[du] = 'D'; s_tex_src[du] = zslot;
++            tex_mask |= 1u << du;
++            g.dbt = dbt_unit;
+         }
+     }
+     const u32 vtex_raw = eng_vtex_mask();

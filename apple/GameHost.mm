@@ -266,6 +266,10 @@ static void *runGame(void *raw) {
             // Copy render targets back without stopping the GPU at each label: 20-24 -> 26-28 fps
             // on the iPad (tools/patches/rsx-wb-async.patch).
             setenv("RT_WB_ASYNC", "1", 0);
+            // Its final picture at 0x01080000 (1280x704) is read back too. With only its top-left
+            // 640x352 stored there, the blur pass smeared three quarters of the screen: ghost
+            // copies of the car and signs (22 Dec, runs mwT14-mwT19; tools/patches/rsx-wb-full.patch).
+            setenv("RT_WB_FULL", "01080000", 0);
         }
         // Shift: some ring CALLs point into a draw list that a later list has overwritten.
         // Wait briefly at such a CALL, then skip it, and never walk a stale return address
