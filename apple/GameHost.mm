@@ -9,7 +9,7 @@
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>  // the generated header names UIKit types (the save folder picker)
 #endif
-#import "PortKitSaves-Swift.h"
+#import "PSTouchSaves-Swift.h"
 
 int nfs_guest_main(int, char **);
 static void (^onGuestStop)(NSString *);
@@ -398,7 +398,7 @@ static void *runGame(void *raw) {
     }
     return nullptr;
 }
-// Cross-device saves (PortKitSaves): this game's save folder on the PS3's hard disk.
+// Cross-device saves (PSTouchSaves): this game's save folder on the PS3's hard disk.
 static NSURL *saveFolder(const Game *game) {
     NSURL *hdd = [gameLibrary() URLByAppendingPathComponent:[@"UserData" stringByAppendingPathComponent:@(game->id)]];
     return [hdd URLByAppendingPathComponent:@"home/00000001/savedata" isDirectory:YES];
@@ -409,12 +409,12 @@ static void launchGuest(const Game *game);
 void startGame(const Game *game, void (^stopped)(NSString *)) {
     NSString *slot = [@"ps3." stringByAppendingString:@(game->id)];
     NSURL *saves = saveFolder(game);
-    PortKitSaveSync *sync = PortKitSaveSync.shared;
+    PSTouchSaveSync *sync = PSTouchSaveSync.shared;
     if (!sync.isOn) { onGuestStop = [stopped copy]; launchGuest(game); return; }
     onGuestStop = [^(NSString *reason) { [sync stopWatchingWithSlot:slot directory:saves]; stopped(reason); } copy];
     [NSFileManager.defaultManager createDirectoryAtURL:saves withIntermediateDirectories:YES attributes:nil error:nil];
-    void (^go)(PortKitSaveSyncResult *) = ^(PortKitSaveSyncResult *result) {
-        NSLog(@"PortKitSaves %@: %@", slot, result.message);
+    void (^go)(PSTouchSaveSyncResult *) = ^(PSTouchSaveSyncResult *result) {
+        NSLog(@"PSTouchSaves %@: %@", slot, result.message);
         launchGuest(game);
         [sync watchWithSlot:slot directory:saves every:90];
     };

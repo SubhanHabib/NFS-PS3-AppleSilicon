@@ -1,7 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "GameHost.h"
-#import "PortKitLauncher.h"
+#import "PSTouchLauncher.h"
 
 @interface Desktop : NSObject <NSApplicationDelegate>
 @property(nonatomic,strong) NSWindow *window;

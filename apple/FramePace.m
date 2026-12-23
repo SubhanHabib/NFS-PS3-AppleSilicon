@@ -12,7 +12,7 @@ static _Atomic int display_hz = 60;
 static _Atomic unsigned generation;    /* bumped on each rate change */
 static _Atomic double vsync_ref;       /* a past refresh instant, media clock */
 
-/* Performance stats overlay (PortKitCore, linked on iPhone and iPad only). */
+/* Performance stats overlay (PSTouchCore, linked on iPhone and iPad only). */
 #if TARGET_OS_IPHONE
 extern void RGPPerfCountWhenShown(id<MTLDrawable> drawable);
 extern void RGPPerfGameFrame(bool drawn);
