@@ -63,6 +63,13 @@ FIXES = [
     (b'void rivals_func_009915F8(ppu_context* ctx) {\n',
      b'void rivals_func_009915F8(ppu_context* ctx) {\n        nfs_rv_log_aialive(ctx); /* tools/title_fixes.py */\n',
      'rv'),
+    # Rivals 0 mph, same switch: 009B95B0/009B96C8 read the car's ServerRaceVehicleLockdownComponent (typeinfo
+    # 0x19FC600, found through the entity's component table) and set r27 = locked (component byte +0xC0 != 0)
+    # at 0x009B9868. Log the component and its flag bytes when they change, so a run shows if the lock is
+    # ever released after the countdown.
+    (b'loc_009B9870:\n',
+     b'loc_009B9870:\n        nfs_rv_log_lock(ctx); /* tools/title_fixes.py */\n',
+     'rv'),
 ]
 
 DECL = b'#include <stdlib.h>\n'
@@ -128,6 +135,16 @@ static void nfs_rv_log_aialive(ppu_context* ctx) {
     double d0, d1; memcpy(&d0, &u0, 8); memcpy(&d1, &u1, 8);
     fprintf(stderr, "[rvtrace] aialive #%u this=%08x start=%.2f timeout=%.2f force=%u list=%08x/%08x\\n", n, t, d0, d1,
             vm_read8(t + 0x205), vm_read32(t + 0x17C), vm_read32(t + 0x180));
+}
+static void nfs_rv_log_lock(ppu_context* ctx) {
+    if (!nfs_rv_on()) return;
+    static unsigned n; static uint32_t last_c, last_k = 0xFFFFFFFFu;
+    uint32_t c = (uint32_t)ctx->gpr[10], k = (uint32_t)ctx->gpr[27];
+    uint32_t f = c ? (vm_read8(c + 0xC0) << 24 | vm_read8(c + 0xC2) << 16 | vm_read8(c + 0xC8) << 8 | vm_read8(c + 0xD0)) : 0;
+    if (++n % 600 != 1 && c == last_c && (k ^ f) == last_k) return;
+    last_c = c; last_k = k ^ f;
+    fprintf(stderr, "[rvtrace] lock #%u comp=%08x locked=%u flags C0/C2/C8/D0=%08x CA=%u D2=%u B8=%08x\\n", n, c, k, f,
+            c ? vm_read8(c + 0xCA) : 0, c ? vm_read8(c + 0xD2) : 0, c ? vm_read32(c + 0xB8) : 0);
 }
 ''',
 }
