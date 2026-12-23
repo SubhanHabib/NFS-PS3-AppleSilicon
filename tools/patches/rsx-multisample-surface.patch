@@ -1,6 +1,121 @@
 --- rsx_dispatch.c
 +++ rsx_dispatch.c
-@@ -526,4 +526,17 @@
+@@ -597,6 +597,113 @@
+ u32 rsx_dsp_clear_zstencil(const rsx_dispatch* rsx)
+ {
+     return rsx_dsp_reg(rsx, M_CLEAR_DEPTH_VALUE);
++}
++
++/* NFS: 2x multisample surfaces written sample by sample. Hot Pursuit draws
++ * its forward pass in 2x diagonal mode, where a row holds two samples per
++ * pixel, and before that copies the deferred depth into the same zeta with a
++ * pass whose clip and viewport span the full sample width (2560 for 1280).
++ * The draw engine keeps the surface at pixel size, so the copy filled a zeta
++ * twice as wide while the car drew 1:1 into its left half; post effects then
++ * read the car's depth at half its x and blurred the road through the car.
++ * A pass on a multisample zeta or colour buffer seen earlier, at twice that
++ * buffer's width, is drawn at pixel size: its clip, viewport and viewport
++ * transform are halved on x. A 2x pass whose zeta pitch shows a sample-width
++ * clip is halved too, like the A8R8G8B8 rule above it. Off with
++ * PS3RECOMP_MSAA_SAMPLE_PASS=0. */
++#define MSAA_SEEN 4u
++typedef struct { u32 offset, pitch, w, h; } msaa_seen;
++static msaa_seen s_msaa_seen[MSAA_SEEN];
++static u32 s_msaa_next;
++
++static int msaa_sample_pass_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("PS3RECOMP_MSAA_SAMPLE_PASS");
++        on = (e && *e == '0') ? 0 : 1;
++        fprintf(stderr, "[rsx dispatch] 2x multisample sample-width passes drawn at pixel size %s "
++                        "(PS3RECOMP_MSAA_SAMPLE_PASS)\n", on ? "ON" : "off");
++    }
++    return on;
++}
++
++static void msaa_remember(u32 offset, u32 pitch, u32 w, u32 h)
++{
++    if (!pitch || !w || !h) return;
++    for (u32 i = 0; i < MSAA_SEEN; i++) {
++        msaa_seen* m = &s_msaa_seen[i];
++        if (m->pitch && m->offset == offset) {
++            if (m->pitch != pitch || m->w != w || m->h != h) {
++                m->pitch = pitch; m->w = w; m->h = h;
++            }
++            return;
++        }
++    }
++    msaa_seen* m = &s_msaa_seen[s_msaa_next++ % MSAA_SEEN];
++    m->offset = offset; m->pitch = pitch; m->w = w; m->h = h;
++    { static u32 logs = 0; if (logs < 8) { logs++;
++        fprintf(stderr, "[rsx dispatch] 2x multisample buffer 0x%08X pitch %u is %ux%u pixels\n",
++                offset, pitch, w, h); } }
++}
++
++/* The pixel width a pass at clip_w x clip_h draws at when it writes a
++ * multisample buffer seen earlier sample by sample, or 0. */
++static u32 msaa_sample_width(u32 offset, u32 pitch, u32 clip_w, u32 clip_h)
++{
++    if (!pitch || !clip_w || (clip_w & 1u)) return 0;
++    for (u32 i = 0; i < MSAA_SEEN; i++) {
++        const msaa_seen* m = &s_msaa_seen[i];
++        if (m->pitch && m->offset == offset && m->pitch == pitch &&
++            m->w * 2u == clip_w && m->h == clip_h)
++            return m->w;
++    }
++    return 0;
++}
++
++static u32 zeta_bytes(u32 depth_format) { return depth_format == 1u ? 2u : 4u; }
++static u32 colour_bytes(u32 color_format)
++{
++    switch (color_format) {
++    case 1: case 2: case 3: case 10: return 2u;
++    case 4: case 5: case 8: case 13: case 14: case 15: case 16: return 4u;
++    case 9: return 1u;
++    case 11: return 8u;
++    case 12: return 16u;
++    default: return 0u;
++    }
++}
++
++/* What the passes below are: 2 = a multisample pass, 1 = a plain pass
++ * written sample by sample, 0 = neither; *pixel_w is its width in pixels. */
++static int msaa_pass(const rsx_dispatch* rsx, u32* pixel_w)
++{
++    const u32 fmt = rsx_dsp_reg(rsx, M_RT_FORMAT);
++    const u32 sample_mode = (fmt >> 12) & 15u;
++    const u32 h = rsx_dsp_reg(rsx, M_RT_HORIZ), v = rsx_dsp_reg(rsx, M_RT_VERT);
++    const u32 clip_w = h >> 16, clip_h = v >> 16;
++    const u32 zoff = rsx_dsp_reg(rsx, M_ZETA_OFFSET), zpitch = rsx_dsp_reg(rsx, M_ZETA_PITCH);
++    const u32 zbytes = zeta_bytes((fmt >> 5) & 7u);
++    const u32 target = rsx_dsp_reg(rsx, M_RT_ENABLE);
++    const u32 coff = rsx_dsp_reg(rsx, target == 2u ? M_COLOR1_OFFSET : M_COLOR0_OFFSET);
++    const u32 cpitch = rsx_dsp_reg(rsx, target == 2u ? M_COLOR1_PITCH : M_COLOR0_PITCH);
++    if (!clip_w || !clip_h) return 0;
++    if (sample_mode == 3u) {
++        /* The colour pitch says whether the clip counts samples or pixels;
++         * with no colour buffer, or a pitch that fits neither, the zeta's. */
++        const u32 cb = target ? colour_bytes(fmt & 0x1Fu) : 0u;
++        int wide = -1;
++        if (cb && cpitch == clip_w * cb) wide = 1;
++        else if (cb && cpitch == clip_w * cb * 2u) wide = 0;
++        if (wide < 0) wide = zpitch == clip_w * zbytes;
++        *pixel_w = (wide && !(clip_w & 1u)) ? clip_w / 2u : clip_w;
++        return 2;
++    }
++    u32 w = msaa_sample_width(zoff, zpitch, clip_w, clip_h);
++    if (!w) w = msaa_sample_width(coff, cpitch, clip_w, clip_h);
++    if (!w) return 0;
++    *pixel_w = w;
++    return 1;
+ }
+ 
+ void rsx_dsp_get_surface(const rsx_dispatch* rsx, rsx_dsp_surface* out)
+@@ -626,6 +733,39 @@
+     out->color_location[2] = dma_to_location(rsx_dsp_reg(rsx, M_DMA_COLOR2));
      out->color_location[3] = dma_to_location(rsx_dsp_reg(rsx, M_DMA_COLOR3));
      out->color_target  = rsx_dsp_reg(rsx, M_RT_ENABLE);
 +
@@ -15,6 +130,65 @@
 +        out->clip_w && pitch == out->clip_w * 4u && !(out->clip_w & 1u)) {
 +        out->clip_w /= 2u;
 +    }
++    if (msaa_sample_pass_on()) {
++        u32 pw = 0;
++        const int kind = msaa_pass(rsx, &pw);
++        if (kind == 2) {
++            out->clip_w = pw;
++            msaa_remember(rsx_dsp_reg(rsx, M_ZETA_OFFSET), rsx_dsp_reg(rsx, M_ZETA_PITCH),
++                          pw, out->clip_h);
++            if (out->color_target)
++                msaa_remember(out->color_offset[attachment], pitch, pw, out->clip_h);
++        } else if (kind == 1 && pw * 2u == out->clip_w) {
++            out->clip_w = pw;
++            { static u32 logs = 0; if (logs < 8) { logs++;
++                fprintf(stderr, "[rsx dispatch] sample-width pass RT_FORMAT %08X clip %ux%u -> %u "
++                                "zeta 0x%08X pitch %u colour 0x%08X pitch %u vp %u+%u\n",
++                        fmt, pw * 2u, out->clip_h, pw, rsx_dsp_reg(rsx, M_ZETA_OFFSET),
++                        rsx_dsp_reg(rsx, M_ZETA_PITCH), out->color_offset[attachment], pitch,
++                        rsx_dsp_reg(rsx, M_VIEWPORT_HORIZ) & 0xFFFFu,
++                        rsx_dsp_reg(rsx, M_VIEWPORT_HORIZ) >> 16); } }
++        }
++    }
 +
      out->zeta_offset   = rsx_dsp_reg(rsx, M_ZETA_OFFSET);
      out->zeta_pitch    = rsx_dsp_reg(rsx, M_ZETA_PITCH);
+     out->zeta_location = dma_to_location(rsx_dsp_reg(rsx, M_DMA_ZETA));
+@@ -645,6 +785,18 @@
+         memcpy(&out->translate[i], &t, 4);
+         memcpy(&out->scale[i], &s, 4);
+     }
++    /* A pass drawn at pixel size (see msaa_pass) keeps its geometry: the
++     * sample-width viewport and its transform are halved on x. */
++    if (msaa_sample_pass_on()) {
++        u32 pw = 0;
++        const int kind = msaa_pass(rsx, &pw);
++        if (kind && out->x + out->w > pw && out->w <= 2u * pw) {
++            out->x /= 2u;
++            out->w /= 2u;
++            out->scale[0] *= 0.5f;
++            out->translate[0] *= 0.5f;
++        }
++    }
+ }
+ 
+ void rsx_dsp_get_vertex_attr(const rsx_dispatch* rsx, u32 index, rsx_dsp_vertex_attr* out)
+@@ -687,6 +839,18 @@
+     const u32 sz1  = rsx_dsp_reg(rsx, M_TEX_SIZE1 + unit * 4);
+     out->pitch     = sz1 & 0xFFFFF;
+     out->depth     = sz1 >> 20;
++    /* A multisample buffer read sample by sample (see msaa_pass) is read
++     * from its pixel-size target: same coordinates, half the width. */
++    if (msaa_sample_pass_on() && !out->cubemap && out->height) {
++        const u32 pw = msaa_sample_width(out->offset, out->pitch, out->width, out->height);
++        if (pw) {
++            { static u32 logs = 0; if (logs < 8) { logs++;
++                fprintf(stderr, "[rsx dispatch] texture 0x%08X %ux%u pitch %u reads a 2x "
++                                "multisample buffer: %u wide\n", out->offset, out->width,
++                        out->height, out->pitch, pw); } }
++            out->width = pw;
++        }
++    }
+ }
+ 
+ void rsx_dsp_get_vertex_texture(const rsx_dispatch* rsx, u32 unit,
