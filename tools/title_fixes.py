@@ -80,6 +80,42 @@ FIXES = [
     (b'loc_007237A4:\n',
      b'loc_007237A4:\n        nfs_rv_lk_add(nfs_rv_lk_cli, (uint32_t)ctx->gpr[11]); /* tools/title_fixes.py */\n',
      'rv'),
+    # Rivals event-start car hand-over, same switch: functions the race-vehicle spawn entities
+    # (ServerRaceVehicleSpawnEntity 0x150d5c8, ClientRaceVehicleSpawnEntity 0x14bbf40) and
+    # ClientRaceStreamControlEntity (0x19d6fac) reach, so a run shows which of them ever run at the start.
+    (b'void rivals_func_009D923C(ppu_context* ctx) {\n',
+     b'void rivals_func_009D923C(ppu_context* ctx) {\n        nfs_rv_log_fn(ctx, 0, "srvspawn0"); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'void rivals_func_009D9FD0(ppu_context* ctx) {\n',
+     b'void rivals_func_009D9FD0(ppu_context* ctx) {\n        nfs_rv_log_fn(ctx, 1, "srvspawn1"); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'void rivals_func_010E8D00(ppu_context* ctx) {\n',
+     b'void rivals_func_010E8D00(ppu_context* ctx) {\n        nfs_rv_log_fn(ctx, 2, "srvspawn2"); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'void rivals_func_010EBAD0(ppu_context* ctx) {\n',
+     b'void rivals_func_010EBAD0(ppu_context* ctx) {\n        nfs_rv_log_fn(ctx, 3, "srvspawn3"); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'void rivals_func_006A6170(ppu_context* ctx) {\n',
+     b'void rivals_func_006A6170(ppu_context* ctx) {\n        nfs_rv_log_fn(ctx, 4, "clispawn0"); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'void rivals_func_006A6B60(ppu_context* ctx) {\n',
+     b'void rivals_func_006A6B60(ppu_context* ctx) {\n        nfs_rv_log_fn(ctx, 5, "clispawn1"); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'void rivals_func_00FC8A4C(ppu_context* ctx) {\n',
+     b'void rivals_func_00FC8A4C(ppu_context* ctx) {\n        nfs_rv_log_fn(ctx, 6, "clispawn2"); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'void rivals_func_00FCC8DC(ppu_context* ctx) {\n',
+     b'void rivals_func_00FCC8DC(ppu_context* ctx) {\n        nfs_rv_log_fn(ctx, 7, "clispawn3"); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'void rivals_func_008405C0(ppu_context* ctx) {\n',
+     b'void rivals_func_008405C0(ppu_context* ctx) {\n        nfs_rv_log_fn(ctx, 8, "stream0"); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'void rivals_func_0084D2CC(ppu_context* ctx) {\n',
+     b'void rivals_func_0084D2CC(ppu_context* ctx) {\n        nfs_rv_log_fn(ctx, 9, "stream1"); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'void rivals_func_0084E360(ppu_context* ctx) {\n',
+     b'void rivals_func_0084E360(ppu_context* ctx) {\n        nfs_rv_log_fn(ctx, 10, "stream2"); /* tools/title_fixes.py */\n',
+     'rv'),
 ]
 
 DECL = b'#include <stdlib.h>\n'
@@ -165,6 +201,13 @@ static void nfs_rv_log_aialive(ppu_context* ctx) {
     double d0, d1; memcpy(&d0, &u0, 8); memcpy(&d1, &u1, 8);
     fprintf(stderr, "[rvtrace] aialive #%u this=%08x start=%.2f timeout=%.2f force=%u list=%08x/%08x\\n", n, t, d0, d1,
             vm_read8(t + 0x205), vm_read32(t + 0x17C), vm_read32(t + 0x180));
+}
+static void nfs_rv_log_fn(ppu_context* ctx, int i, const char* what) {
+    if (!nfs_rv_on()) return;
+    static unsigned n[16];
+    if (++n[i] > 20 && n[i] % 300) return;
+    fprintf(stderr, "[rvtrace] fn %s #%u r3=%08x r4=%08x r5=%08x lr=%08x\\n", what, n[i], (uint32_t)ctx->gpr[3],
+            (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5], (uint32_t)ctx->lr);
 }
 static void nfs_rv_log_lock(ppu_context* ctx) {
     if (!nfs_rv_on()) return;
