@@ -70,6 +70,16 @@ FIXES = [
     (b'loc_009B9870:\n',
      b'loc_009B9870:\n        nfs_rv_log_lock(ctx); /* tools/title_fixes.py */\n',
      'rv'),
+    # The lock check above never ran in a race (23 Dec iPad), so watch both lockdown components instead:
+    # remember each ServerRaceVehicleLockdownComponent from its ctor (009CD444, r3) and the car's
+    # ClientRaceVehicleLockdownComponent where 007235D8 caches it (loc_007237A4, r11), then the per-frame
+    # focus hook dumps bytes 0x80..0xFF of each whenever they change.
+    (b'void rivals_func_009CD444(ppu_context* ctx) {\n',
+     b'void rivals_func_009CD444(ppu_context* ctx) {\n        nfs_rv_lk_add(nfs_rv_lk_srv, (uint32_t)ctx->gpr[3]); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'loc_007237A4:\n',
+     b'loc_007237A4:\n        nfs_rv_lk_add(nfs_rv_lk_cli, (uint32_t)ctx->gpr[11]); /* tools/title_fixes.py */\n',
+     'rv'),
 ]
 
 DECL = b'#include <stdlib.h>\n'
@@ -79,6 +89,25 @@ DECLS = {
 #include <string.h>
 static int nfs_rv_on(void) { static int on = -1; if (on < 0) { const char* e = getenv("NFS_RIVALS_TRACE"); on = e && *e && *e != '0'; } return on; }
 static float nfs_rv_f(uint32_t a) { uint32_t u = vm_read32(a); float f; memcpy(&f, &u, 4); return f; }
+__attribute__((weak)) uint32_t nfs_rv_lk_srv[4], nfs_rv_lk_cli[4];
+static void nfs_rv_lk_add(uint32_t* a, uint32_t c) {
+    if (!nfs_rv_on() || !c) return;
+    for (int i = 0; i < 4; i++) { if (a[i] == c) return; if (!a[i]) { a[i] = c; return; } }
+    a[3] = c;
+}
+static void nfs_rv_log_lkdump(void) {
+    static uint32_t last[8]; static unsigned n; ++n;
+    for (int s = 0; s < 2; s++) for (int i = 0; i < 4; i++) {
+        uint32_t c = (s ? nfs_rv_lk_cli : nfs_rv_lk_srv)[i], h = 0;
+        if (!c) continue;
+        for (uint32_t o = 0x80; o < 0x100; o += 4) h = h * 31u + vm_read32(c + o);
+        if (h == last[s * 4 + i] && n % 1800 != 1) continue;
+        last[s * 4 + i] = h;
+        fprintf(stderr, "[rvtrace] lk %s%d #%u comp=%08x vt=%08x 80:", s ? "cli" : "srv", i, n, c, vm_read32(c));
+        for (uint32_t o = 0x80; o < 0x100; o += 4) fprintf(stderr, "%s%08x", (o & 0xF) ? "" : " ", vm_read32(c + o));
+        fprintf(stderr, "\\n");
+    }
+}
 static void nfs_rv_log_setveh(ppu_context* ctx) {
     if (!nfs_rv_on()) return;
     uint32_t p = (uint32_t)ctx->gpr[3], o = vm_read32(p + 0x108);
@@ -94,6 +123,7 @@ static void nfs_rv_log_call(ppu_context* ctx, const char* what) {
 }
 static void nfs_rv_log_focus(ppu_context* ctx) {
     if (!nfs_rv_on()) return;
+    nfs_rv_log_lkdump();
     static unsigned n; static uint32_t last;
     uint32_t cb = (uint32_t)ctx->gpr[3], g = vm_read32(0x019765D0);
     if (!g) return;
