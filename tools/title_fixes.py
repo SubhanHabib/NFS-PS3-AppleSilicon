@@ -142,6 +142,24 @@ FIXES = [
     (b'void rivals_func_00FCC714(ppu_context* ctx) {\n',
      b'void rivals_func_00FCC714(ppu_context* ctx) {\n        nfs_rv_log_fn(ctx, 18, "cli-v53"); /* tools/title_fixes.py */\n',
      'rv'),
+    # The Run (BLES01298) story-load hang trace, only with NFS_THERUN_TRACE=1: renderer end of frame
+    # (000ABEE8), start of frame (000ACCE0: waits until the GPU's label 0x42 catches up), CALL insert
+    # into the ring (000ABE34), command buffer switch (000AF95C) and put flush (00A03968).
+    (b'void therun_func_000ABEE8(ppu_context* ctx) {\n',
+     b'void therun_func_000ABEE8(ppu_context* ctx) {\n        nfs_tr_log_end(ctx); /* tools/title_fixes.py */\n',
+     'tr'),
+    (b'void therun_func_000ACCE0(ppu_context* ctx) {\n',
+     b'void therun_func_000ACCE0(ppu_context* ctx) {\n        nfs_tr_log_begin(ctx); /* tools/title_fixes.py */\n',
+     'tr'),
+    (b'void therun_func_000ABE34(ppu_context* ctx) {\n',
+     b'void therun_func_000ABE34(ppu_context* ctx) {\n        nfs_tr_log_fn(ctx, 0, "call"); /* tools/title_fixes.py */\n',
+     'tr'),
+    (b'void therun_func_000AF95C(ppu_context* ctx) {\n',
+     b'void therun_func_000AF95C(ppu_context* ctx) {\n        nfs_tr_log_fn(ctx, 1, "setcb"); /* tools/title_fixes.py */\n',
+     'tr'),
+    (b'void therun_func_00A03968(ppu_context* ctx) {\n',
+     b'void therun_func_00A03968(ppu_context* ctx) {\n        nfs_tr_log_fn(ctx, 2, "flush"); /* tools/title_fixes.py */\n',
+     'tr'),
 ]
 
 DECL = b'#include <stdlib.h>\n'
@@ -244,6 +262,65 @@ static void nfs_rv_log_lock(ppu_context* ctx) {
     last_c = c; last_k = k ^ f;
     fprintf(stderr, "[rvtrace] lock #%u comp=%08x locked=%u flags C0/C2/C8/D0=%08x CA=%u D2=%u B8=%08x\\n", n, c, k, f,
             c ? vm_read8(c + 0xCA) : 0, c ? vm_read8(c + 0xD2) : 0, c ? vm_read32(c + 0xB8) : 0);
+}
+''',
+    'tr': b'''#include <stdio.h>
+#include <string.h>
+static int nfs_tr_on(void) { static int on = -1; if (on < 0) { const char* e = getenv("NFS_THERUN_TRACE"); on = e && *e && *e != '0'; } return on; }
+/* GCM context: +0 begin, +4 end, +8 current. */
+static void nfs_tr_ctx(char* b, size_t n, uint32_t c) {
+    if (c < 0x10000 || c >= 0xF0000000u) { snprintf(b, n, "%08x", c); return; }
+    snprintf(b, n, "%08x[%08x %08x %08x]", c, vm_read32(c), vm_read32(c + 4), vm_read32(c + 8));
+}
+static void nfs_tr_state(char* b, size_t n, uint32_t t) {
+    uint32_t lp = vm_read32(t + 0x1BC), lab = (lp >= 0x10000 && lp < 0xF0000000u) ? vm_read32(lp) : 0xDEADu;
+    char c0[48], c1[48];
+    nfs_tr_ctx(c0, sizeof c0, vm_read32(t + 0x130));
+    nfs_tr_ctx(c1, sizeof c1, vm_read32(0x01BD8DB0));
+    snprintf(b, n, "this=%08x frame=%x lab42=%x 13C/13D=%u/%u 1D0/1D1=%u/%u 314/315=%u/%u 140=%08x 144=%08x 14C=%08x seg=%u cb=%s ring=%s",
+             t, vm_read32(t + 0x34), lab, vm_read8(t + 0x13C), vm_read8(t + 0x13D), vm_read8(t + 0x1D0), vm_read8(t + 0x1D1),
+             vm_read8(t + 0x314), vm_read8(t + 0x315), vm_read32(t + 0x140), vm_read32(t + 0x144), vm_read32(t + 0x14C),
+             vm_read32(0x018B1C1C), c0, c1);
+}
+static char nfs_tr_hist[8][320]; static unsigned nfs_tr_hn;
+static void nfs_tr_log_end(ppu_context* ctx) {
+    if (!nfs_tr_on()) return;
+    static unsigned n; static char last[64];
+    uint32_t t = (uint32_t)ctx->gpr[3];
+    char s[300], key[64];
+    nfs_tr_state(s, sizeof s, t);
+    snprintf(nfs_tr_hist[nfs_tr_hn++ & 7], 320, "end #%u present=%u lr=%08x %s", n + 1, (uint32_t)ctx->gpr[4] & 0xFF, (uint32_t)ctx->lr, s);
+    snprintf(key, sizeof key, "%u %u%u%u%u%u%u %x %x", (uint32_t)ctx->gpr[4] & 0xFF, vm_read8(t + 0x13C), vm_read8(t + 0x1D0),
+             vm_read8(t + 0x1D1), vm_read8(t + 0x314), vm_read8(t + 0x315), vm_read32(t + 0x140) != 0, vm_read32(t + 0x14C) != 0,
+             vm_read32(t + 0x130) == vm_read32(0x01BD8DB0));
+    if (++n > 30 && n % 300 && !strcmp(key, last)) return;
+    strcpy(last, key);
+    fprintf(stderr, "[trtrace] end #%u present=%u lr=%08x %s\\n", n, (uint32_t)ctx->gpr[4] & 0xFF, (uint32_t)ctx->lr, s);
+}
+static void nfs_tr_log_begin(ppu_context* ctx) {
+    if (!nfs_tr_on()) return;
+    static unsigned n, waits;
+    uint32_t t = (uint32_t)ctx->gpr[3], lp = vm_read32(t + 0x1BC);
+    uint32_t lab = (lp >= 0x10000 && lp < 0xF0000000u) ? vm_read32(lp) : 0, fr = vm_read32(t + 0x34);
+    ++n;
+    if (lab + 2 >= fr && n > 30 && n % 300) return;
+    char s[300];
+    nfs_tr_state(s, sizeof s, t);
+    fprintf(stderr, "[trtrace] begin #%u lr=%08x %s%s\\n", n, (uint32_t)ctx->lr, s, lab + 2 < fr ? " WAIT" : "");
+    if (lab + 2 < fr && ++waits <= 4)
+        for (unsigned i = 0; i < 8; i++) {
+            const char* h = nfs_tr_hist[(nfs_tr_hn + i) & 7];
+            if (*h) fprintf(stderr, "[trtrace]   hist %s\\n", h);
+        }
+}
+static void nfs_tr_log_fn(ppu_context* ctx, int i, const char* what) {
+    if (!nfs_tr_on()) return;
+    static unsigned n[8];
+    if (++n[i] > 40 && n[i] % 300) return;
+    char c[48];
+    nfs_tr_ctx(c, sizeof c, (uint32_t)ctx->gpr[3]);
+    fprintf(stderr, "[trtrace] %s #%u r3=%s r4=%08x r5=%08x lr=%08x\\n", what, n[i], c, (uint32_t)ctx->gpr[4],
+            (uint32_t)ctx->gpr[5], (uint32_t)ctx->lr);
 }
 ''',
 }
