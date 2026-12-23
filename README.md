@@ -88,24 +88,58 @@ Your own file isn't changed. After this the app doesn't need it, so you can dele
 
 ## Status
 
-Checked on 23 December 2026, on iPad Pro M4. Every PS3 Need for Speed game, oldest first. "Our disc" is the copy the port is made from. Other regions need their own build.
+Checked on 23 December 2026, on iPad Pro M4. Every PS3 Need for Speed game, oldest first, with each region it came out in. Disc codes are as printed on the case, from Redump's disc list (libretro database copy, November 2026). "(ours)" marks the disc the port is built from. Each disc code needs its own build, so every other code is not tested yet.
 
-| Year | Game | Our disc | Status |
-| --- | --- | --- | --- |
-| 2006 | Carbon | USA, `BLUS30016` | Playable. A full 2-lap race at 60 fps with no errors (22 Dec 2026) |
-| 2007 | ProStreet | Europe, `BLES00175` | Playable. Races at 60 fps with no faults (22 Dec 2026) |
-| 2008 | Undercover | Europe, `BLES00449` | Playable. Opening chase at 40 to 60 fps (22 Dec 2026) |
-| 2009 | Shift | Europe, `BLES00682` | Races at 58 to 60 fps, and the save loads after a restart (22 Dec 2026). Finishing a race not checked yet |
-| 2010 | Hot Pursuit | Europe, `BLES00949` | Races at 30 fps, the game's own cap, with no crash. The see-through car is fixed (23 Dec 2026). A faint white glow around the car is left |
-| 2011 | Shift 2: Unleashed | No disc yet | Not tried |
-| 2011 | The Run | Europe, `BLES01298` | Main menu at 32 fps (23 Dec 2026). Story mode hangs on its first loading screen, so no race yet |
-| 2012 | Most Wanted | Europe, `BLES01660` | Races at 26 to 28 fps (22 Dec 2026). Smears fixed. Black squares and a ghost outline on the car are left |
-| 2013 | Rivals | Europe, `BLES01894` | Free roam only: about 18 fps, no crash in 15 minutes, the save loads (22 Dec 2026). In races your car won't move |
+| Year | Game | Region | Disc code | Status |
+| --- | --- | --- | --- | --- |
+| 2006 | Carbon | USA | `BLUS-30016` (ours) | Playable |
+|  |  | Europe | `BLES-00020` | Not tested (no disc) |
+|  |  | Japan | `BLJM-60014`, `BLJM-60044`, `BLJM-61025` | Not tested (no disc) |
+|  |  | Asia | `BLAS-50003` | Not tested (no disc) |
+| 2007 | ProStreet | Europe | `BLES-00175` (ours) | Playable |
+|  |  | Europe | `BLES-00176` | Not tested (no disc) |
+|  |  | USA | `BLUS-30066` | Not tested (no disc) |
+|  |  | Russia | `BLES-00177` | Not tested (no disc) |
+|  |  | Japan | `BLJM-60059` | Not tested (no disc) |
+| 2008 | Undercover | Europe | `BLES-00449` (ours) | Playable |
+|  |  | Europe | `BLES-00450` | Not tested (no disc) |
+|  |  | USA and Asia | `BLUS-30248`, `BLAS-50080`, `BLKS-20096` | Not tested (no disc) |
+|  |  | Japan | `BLJM-60115` | Not tested (no disc) |
+|  |  | Asia | `BLAS-50081` | Not tested (no disc) |
+| 2009 | Shift | Europe | `BLES-00682` (ours) | Races |
+|  |  | USA and Asia | `BLUS-30391`, `BLAS-50136` | Not tested (no disc) |
+|  |  | UK | `BLES-00681` | Not tested (no disc) |
+|  |  | Japan | `BLJM-60167`, `BLJM-60262` | Not tested (no disc) |
+| 2010 | Hot Pursuit | Europe and Australia | `BLES-00949` (ours) | Races |
+|  |  | USA and Asia | `BLUS-30566`, `BLAS-50263` | Not tested (no disc) |
+|  |  | Europe | `BLES-00950` | Not tested (no disc) |
+|  |  | Japan | `BLJM-60421` | Not tested (no disc) |
+|  |  | Asia | `BLAS-50265`, `BLAS-50266` | Not tested (no disc) |
+| 2011 | Shift 2: Unleashed | USA | `BLUS-30580` | Not tested (no disc) |
+|  |  | Europe | `BLES-01066` | Not tested (no disc) |
+| 2011 | The Run | Europe | `BLES-01298` (ours) | Menus only |
+|  |  | USA and Asia | `BLUS-30757`, `BLAS-50401` | Not tested (no disc) |
+|  |  | Japan | `BLJM-60533` | Not tested (no disc) |
+| 2012 | Most Wanted | UK | `BLES-01660` (ours) | Races |
+|  |  | USA | `BLUS-31010` | Not tested (no disc) |
+|  |  | Europe | `BLES-01659` | Not tested (no disc) |
+|  |  | Japan | `BLJM-60519`, `BLJM-61099` | Not tested (no disc) |
+|  |  | Asia | `BLAS-50482` | Not tested (no disc) |
+| 2013 | Rivals | Europe and Australia | `BLES-01894` (ours) | Free roam only |
+|  |  | USA | `BLUS-31201` | Not tested (no disc) |
+|  |  | Japan | `BLJM-61070` | Not tested (no disc) |
 
-- **Europe discs:** ProStreet, Undercover, Shift, Hot Pursuit, The Run, Most Wanted (2012), Rivals
-- **USA discs:** Carbon
-- **Not tried yet:** Shift 2: Unleashed
-- **Missing discs:** Shift 2: Unleashed
+Our discs:
+
+- **Carbon** (`BLUS-30016`): playable. A full 2-lap race at 60 fps with no errors (22 Dec 2026)
+- **ProStreet** (`BLES-00175`): playable. Races at 60 fps with no faults (22 Dec 2026)
+- **Undercover** (`BLES-00449`): playable. Opening chase at 40 to 60 fps (22 Dec 2026)
+- **Shift** (`BLES-00682`): races at 58 to 60 fps, and the save loads after a restart (22 Dec 2026). Finishing a race not checked yet
+- **Hot Pursuit** (`BLES-00949`): races at 30 fps, the game's own cap, with no crash. The see-through car is fixed (23 Dec 2026). A faint white glow around the car is left
+- **The Run** (`BLES-01298`): main menu at 32 fps (23 Dec 2026). Story mode hangs on its first loading screen, so no race yet
+- **Most Wanted (2012)** (`BLES-01660`): races at 26 to 28 fps (22 Dec 2026). Smears fixed. Black squares and a ghost outline on the car are left
+- **Rivals** (`BLES-01894`): free roam only. About 18 fps, no crash in 15 minutes, the save loads (22 Dec 2026). In races your car won't move
+- **Missing discs:** Shift 2: Unleashed, in any region
 
 Known issues:
 
