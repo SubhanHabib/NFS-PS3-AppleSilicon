@@ -268,7 +268,7 @@ static int gstack_oob(uint32_t a, uint32_t n)
         ("cellSaveData.c", "libs/system/cellSaveData.c", "savedata-stat-end.patch"),
         ("nfs_spu_dma.h", "runtime/spu/spu_dma.h", "spu-dma-poll.patch", "spu-dma-stack-guard.patch"),
         ("cellGame.c", "libs/system/cellGame.c", "hdd-game-data.patch", "game-long-paths.patch"),
-        ("cellNetCtl.c", "libs/network/cellNetCtl.c", "netctl-log-level.patch"),
+        ("cellNetCtl.c", "libs/network/cellNetCtl.c", "netctl-log-level.patch", "netctl-netstart-offline.patch"),
         ("cellOvis.c", "libs/misc/cellOvis.c", "ovis-table-size.patch"),
         ("main.cpp", "templates/project/main.cpp", "runner-fifo-wakeup.patch", "runner-background-park.patch"),
         ("sys_memory.c", "runtime/syscalls/sys_memory.c", "memory-containers.patch", "memory-alloc-log.patch",

@@ -1,0 +1,33 @@
+--- source
++++ source
+@@ -14,6 +14,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stdint.h>
++#include <stddef.h>
+ 
+ /* The generic HLE adapter passes GUEST addresses for pointer args; translate to
+  * a host pointer (struct out-params) or write scalars big-endian via vm_write32. */
+@@ -351,11 +352,17 @@
+ 
+ s32 cellNetCtlNetStartDialogUnloadAsync(CellNetCtlNetStartDialogResult* result)
+ {
+-    if (result) {
+-        result = GUEST_PTR(result, CellNetCtlNetStartDialogResult*);
+-        result->result = 0;   /* 0 = connected; endian-safe */
+-    }
+-    printf("[cellNetCtl] NetStartDialogUnloadAsync() -> result=0 (connected)\n");
++    /* PS3_NETSTART_OFFLINE=1 (offline mode only): report the dialog's result as a console with no
++     * link does, CELL_NET_CTL_ERROR_NET_NOT_CONNECTED, instead of 0. The Run (BLES01298) takes 0 to
++     * mean PSN is up and then waits on "Connecting to Autolog servers" forever, since sceNp stays
++     * OFFLINE and no sign-in event ever comes. With this it shows "Failed to connect to Autolog"
++     * and goes on to the main menu (23 Dec). Other titles keep 0, which their boot gates expect. */
++    static int s_off = -1;
++    if (s_off < 0) { const char* e = getenv("PS3_NETSTART_OFFLINE"); s_off = (e && *e == '1' && !netctl_online()) ? 1 : 0; }
++    const u32 res = s_off ? 0x80130182u /* CELL_NET_CTL_ERROR_NET_NOT_CONNECTED */ : 0u;
++    if (result)   /* guest address; written big-endian */
++        vm_write32((uint32_t)(uintptr_t)result + (uint32_t)offsetof(CellNetCtlNetStartDialogResult, result), res);
++    printf("[cellNetCtl] NetStartDialogUnloadAsync() -> result=0x%08X (%s)\n", res, res ? "not connected" : "connected");
+     netstart_broadcast(CELL_SYSUTIL_NET_CTL_NETSTART_UNLOADED);
+     return CELL_OK;
+ }

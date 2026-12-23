@@ -235,6 +235,12 @@ static void *runGame(void *raw) {
             setenv("GCM_PUMP_USLEEP", "1", 0);
             setenv("GCM_WAIT_FOR_JUMP_PATCH", "1", 0);
         }
+        // The Run waited on "Connecting to Autolog servers" forever: the net-start dialog said the
+        // network was up, but PSN stays offline here and no sign-in ever comes. Report no network,
+        // as a PS3 with no cable does; it then says it can't reach Autolog and goes on offline
+        // (23 Dec, tools/patches/netctl-netstart-offline.patch).
+        if (strcmp(game->id, "BLES01298") == 0)
+            setenv("PS3_NETSTART_OFFLINE", "1", 0);
         // Rivals caps itself at 30 fps: it waits for the RSX to set label 0x40 to 2, and its vblank
         // handler counts that label down. A vblank could count it down before the PPU looked, and the
         // game waited forever (5 Dec). Hold vblanks until the PPU has seen it (tools/patches/gcm-vblank-hold.patch).
