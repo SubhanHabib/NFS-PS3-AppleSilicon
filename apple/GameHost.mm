@@ -228,8 +228,10 @@ static void *runGame(void *raw) {
         // Hot Pursuit, Most Wanted (2012) and Rivals wait for a frame in a usleep loop; their vblank handlers release the RSX.
         // Their rings also hold JUMPs to themselves that the title patches later, while it keeps writing past them.
         // Resyncing to PUT skipped the commands up to PUT, including the frame fence, and Hot Pursuit froze before
-        // its races (5 Dec). Wait for the patch, as for Shift and Undercover.
-        if (strcmp(game->id, "BLES00950") == 0 || strcmp(game->id, "BLES01660") == 0 || strcmp(game->id, "BLES01894") == 0) {
+        // its races (5 Dec). Wait for the patch, as for Shift and Undercover. The Run (BLES01298) comes from the
+        // same generation, so it starts with the same settings (23 Dec, not yet run).
+        if (strcmp(game->id, "BLES00950") == 0 || strcmp(game->id, "BLES01660") == 0 || strcmp(game->id, "BLES01894") == 0 ||
+            strcmp(game->id, "BLES01298") == 0) {
             setenv("GCM_PUMP_USLEEP", "1", 0);
             setenv("GCM_WAIT_FOR_JUMP_PATCH", "1", 0);
         }

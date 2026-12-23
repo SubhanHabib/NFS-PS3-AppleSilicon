@@ -51,6 +51,7 @@ You need your own copy of the game. Only these discs work, because each one is c
 | Hot Pursuit | Europe | `BLES00950` | 01.00 |
 | Most Wanted (2012) | Europe | `BLES01660` | 01.00 |
 | Rivals | Europe | `BLES01894` | 01.01 |
+| The Run | Europe | `BLES01298` | 01.01 |
 
 Your copy can be one of these:
 

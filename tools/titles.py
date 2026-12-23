@@ -21,10 +21,13 @@ TITLES = {
     "rivals": ("Rivals", "BLES01894",
                "35deddac010c5c3cec6ea2007f7f6fe54621bee8f9658fb0be0abae6c196a3cc",
                "2bfab4e81374c387c30ad6eb143aa16c44c0d789280943a840da4e1891eda188"),
+    "therun": ("The Run", "BLES01298",
+               "20d30bcb8f6c999131af723d640884d9a8cf79285f64254999e385e9fe3b3bd2",
+               "0bd8cd1f24f576f9e13bd29c02c8caaffdf6f8ac313c181d783e85dcd4de7220"),
 }
 
 # PARAM.SFO VERSION of each verified disc, where it is not 01.00.
-DISC_VERSIONS = {"rivals": "01.01"}
+DISC_VERSIONS = {"rivals": "01.01", "therun": "01.01"}
 
 # Other PARAM.SFO title IDs that the same verified disc can carry. Most Wanted's BLES01659
 # release (En,Fr,De,Es,It,Nl,Pl,Ru,Ar) has the BLES01660 EBOOT.BIN byte for byte (SHA-256

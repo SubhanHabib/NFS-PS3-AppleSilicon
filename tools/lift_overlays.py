@@ -16,6 +16,7 @@ JOBS = {
     "hotpursuit": [],
     "mostwanted": [],
     "rivals": [],
+    "therun": [],
 }
 
 # Pinned ELF offsets of flat jobs found hot in native race profiles.
@@ -307,7 +308,7 @@ def absolute_switch_targets(code, base, insns, window=12, need_ila=False):
 
 
 # Titles whose jobs use guarded_relative_switch_targets. Older titles keep their verified lifts.
-RELATIVE_SWITCH_TITLES = {"hotpursuit", "mostwanted", "rivals"}
+RELATIVE_SWITCH_TITLES = {"hotpursuit", "mostwanted", "rivals", "therun"}
 
 
 def guarded_relative_switch_targets(code, base, insns, origin=None):

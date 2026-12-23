@@ -38,7 +38,7 @@ def register_dma_regions(work, images, registry):
 
 # Titles whose SPU tasks reach functions only through pointers or computed
 # addresses. Older titles keep their lifted code as it was.
-INDIRECT_ENTRY_TITLES = {"shift", "mostwanted", "rivals", "hotpursuit"}
+INDIRECT_ENTRY_TITLES = {"shift", "mostwanted", "rivals", "hotpursuit", "therun"}
 PADDING = {"nop", "lnop"}
 EXITS = {"bi", "br", "bra"}
 
