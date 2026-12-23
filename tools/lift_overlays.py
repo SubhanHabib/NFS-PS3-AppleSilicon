@@ -309,6 +309,8 @@ def absolute_switch_targets(code, base, insns, window=12, need_ila=False):
 
 # Titles whose jobs use guarded_relative_switch_targets. Older titles keep their verified lifts.
 RELATIVE_SWITCH_TITLES = {"hotpursuit", "mostwanted", "rivals", "therun"}
+# Titles whose relocatable jobs hand out pointers to their own functions (relocated_pointer_targets).
+POINTER_ENTRY_TITLES = {"therun"}
 
 
 def guarded_relative_switch_targets(code, base, insns, origin=None):
@@ -443,6 +445,51 @@ def unrolled_store_targets(code, base, insns, origin=None):
                     targets.add(end)
                     targets.update(run)
             break
+    return targets
+
+
+def relocated_pointer_targets(code, base, insns):
+    """Local functions whose run-time address a relocatable job computes and hands out as a pointer.
+
+    The Run's jobs find their load delta with "ila $K, LINK; brsl $B, NEXT; sf $D, $K, $B", then make
+    pointers with "ila $V, ADDR; ...; a $P, $V, $D". Its job 0x1565F80 passes its function at +0x30
+    (ADDR 0xB0) that way and the job manager calls it ("Missing native SPU code in image 1 at 0x04630")."""
+    by_addr = {ins.addr: ins for ins in insns}
+    deltas = {}
+    for ins in insns:
+        if ins.mnemonic != "brsl":
+            continue
+        parts = [p.strip() for p in ins.operands.split(",")]
+        if int(parts[1], 0) != ins.addr + 4:
+            continue
+        link_ins = by_addr.get(ins.addr - 4)
+        if not link_ins or link_ins.mnemonic != "ila":
+            continue
+        link_reg, link = [p.strip() for p in link_ins.operands.split(",")]
+        for later in insns[insns.index(ins) + 1:insns.index(ins) + 16]:
+            ops = [p.strip() for p in later.operands.split(",")]
+            if later.mnemonic == "sf" and ops[1:] == [link_reg, parts[0]]:
+                deltas[ops[0]] = ins.addr + 4 - int(link, 0)
+                break
+    if not deltas:
+        return set()
+    targets = set()
+    for index, ins in enumerate(insns):
+        if ins.mnemonic != "a":
+            continue
+        ops = [p.strip() for p in ins.operands.split(",")]
+        for delta_reg, value_reg in ((ops[2], ops[1]), (ops[1], ops[2])):
+            if delta_reg not in deltas:
+                continue
+            for prev in reversed(insns[max(0, index - 32):index]):
+                written = prev.operands.split(",")[0].strip()
+                if written != value_reg or prev.mnemonic.startswith(("st", "h", "wrch", "br", "bi", "nop", "lnop")):
+                    continue
+                if prev.mnemonic == "ila":
+                    target = base + int(prev.operands.split(",")[1], 0) + deltas[delta_reg]
+                    if target % 4 == 0 and base + 0x20 <= target < base + len(code):
+                        targets.add(target)
+                break
     return targets
 
 
@@ -639,6 +686,8 @@ def lift_job_manager(work, sdk, slug):
             candidates |= {a for a in guarded_relative_switch_targets(code, base, insns)
                            | absolute_switch_targets(code, base, insns, window=48, need_ila=True)
                            | selected_linked_branch_targets(code, base, insns) if first <= a < base + size}
+        if slug in POINTER_ENTRY_TITLES:
+            candidates |= {a for a in relocated_pointer_targets(code, base, insns) if first <= a < base + size}
         # Indirect returns from a different overlay resolve through the native
         # registry. Include call continuations and code following tail branches.
         for index, ins in enumerate(insns[:-1]):
