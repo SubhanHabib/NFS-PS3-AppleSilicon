@@ -17,16 +17,8 @@
 #import "PSTouchCore.h"
 #import "PSTouchLauncher.h"
 #import "PSTouchSaves-Swift.h"  // "Sync saves" (after UIKit: the header names UIKit types)
-#import <WebKit/WebKit.h>
-// Build 12: the library page loops a background video. A hidden view stays in the window, so WebKit
-// kept decoding and drawing it all through play: on the iPhone its GPU and page processes used about
-// 40 % of a core in a race (ph-ps100am, Instruments Activity Monitor). While a game runs, the page's
-// media is suspended and the library view leaves the window; both come back if the game stops.
-// NFS_LAUNCHER_KEEP=1 (test only) keeps the old way (view only hidden).
-static void launcherMediaSuspended(UIView *v, BOOL suspended) {
-    if ([v isKindOfClass:WKWebView.class]) [(WKWebView *)v setAllMediaPlaybackSuspended:suspended completionHandler:nil];
-    for (UIView *s in v.subviews) launcherMediaSuspended(s, suspended);
-}
+// While a game runs, the library view leaves the window, so its moving background costs nothing; it
+// comes back if the game stops. NFS_LAUNCHER_KEEP=1 (test only) only hides the view.
 static BOOL launcherKeep(void) {
     return [NSProcessInfo.processInfo.environment[@"NFS_LAUNCHER_KEEP"] isEqual:@"1"];
 }
@@ -186,7 +178,8 @@ static void migrateRateSetting(void) {
     NSMutableArray *rows = [NSMutableArray array];
     for (unsigned i=0; i<gameCount; i++) {
         NSString *key = @(games[i].id);
-        if (installedGame(key)) [rows addObject:@{@"id":key, @"title":[@"Play " stringByAppendingString:@(games[i].title)], @"play":@"1"}];
+        if (installedGame(key)) [rows addObject:@{@"id":key, @"title":[@"Play " stringByAppendingString:@(games[i].title)], @"play":@"1",
+                                            @"disc":[gameLibrary() URLByAppendingPathComponent:key].path}];
     }
     [rows addObject:@{@"id":@"import", @"title":@"Choose ISO or game folder", @"icon":@"folder.badge.plus"}];
     [rows addObjectsFromArray:[self settingRows:nil]];
@@ -411,10 +404,7 @@ static int upscalerMode(NSString *value) {
     self.surface = surface;
     [self.view insertSubview:surface atIndex:0];
     self.launcher.view.hidden = YES;
-    if (!launcherKeep()) {
-        launcherMediaSuspended(self.launcher.view, YES);
-        [self.launcher.view removeFromSuperview];
-    }
+    if (!launcherKeep()) [self.launcher.view removeFromSuperview];
     SDL_SetMainReady();
     SDL_Init(SDL_INIT_AUDIO | SDL_INIT_GAMEPAD);
     self.touchOverride = NSProcessInfo.processInfo.environment[@"TOUCH_PAD"];
@@ -468,7 +458,6 @@ static int upscalerMode(NSString *value) {
             [self.view addSubview:self.launcher.view];
         }
         self.launcher.view.hidden = NO;
-        launcherMediaSuspended(self.launcher.view, NO);
         self.message = [reason stringByAppendingString:@" Close and reopen NFS PS3 Recomps to return to the library."];
         [self refreshLauncher]; [self.pumpTimer invalidate];
         [self.stats removeFromSuperview];

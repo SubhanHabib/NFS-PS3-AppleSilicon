@@ -265,9 +265,6 @@ set_property(SOURCE apple/Mobile.mm apple/Desktop.mm TARGET_DIRECTORY MyGameReco
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../PSTouch-iOS/include")
 add_dependencies(MyGameRecomp PSTouchLauncherArchive)
 target_link_libraries(MyGameRecomp PRIVATE "$<TARGET_LINKER_FILE:PSTouchLauncher>" "-framework SwiftUI" "-framework GameController")
-if(NOT nfs_tvos)  # tvOS has no WebKit; its launcher uses the native screen.
-    target_link_libraries(MyGameRecomp PRIVATE "-framework WebKit")
-endif()
 execute_process(COMMAND xcrun --find swiftc OUTPUT_VARIABLE swiftc OUTPUT_STRIP_TRAILING_WHITESPACE)
 get_filename_component(swift_bin "${swiftc}" DIRECTORY)
 get_filename_component(sdk_name "${CMAKE_OSX_SYSROOT}" NAME)
@@ -310,16 +307,6 @@ configure_file("apple/${plist}.plist.in" "${CMAKE_CURRENT_BINARY_DIR}/Info.in" @
 set_target_properties(MyGameRecomp PROPERTIES OUTPUT_NAME NFSPS3 MACOSX_BUNDLE YES
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_BINARY_DIR}/Info.in"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/app")
-
-set(xmb_resources "${CMAKE_CURRENT_SOURCE_DIR}/../PSTouch-iOS/Sources/PSTouchLauncher/Resources/PS3Dashboard")
-file(GLOB_RECURSE xmb_files CONFIGURE_DEPENDS "${xmb_resources}/*")
-foreach(resource IN LISTS xmb_files)
-    file(RELATIVE_PATH rel "${xmb_resources}" "${resource}")
-    get_filename_component(folder "${rel}" DIRECTORY)
-    set_source_files_properties("${resource}" TARGET_DIRECTORY MyGameRecomp PROPERTIES
-        MACOSX_PACKAGE_LOCATION "Resources/PS3Dashboard/${folder}")
-endforeach()
-target_sources(MyGameRecomp PRIVATE ${xmb_files})
 
 set(assets "${CMAKE_CURRENT_SOURCE_DIR}/apple/Assets.xcassets")
 set(iconset "${assets}/AppIcon.appiconset")

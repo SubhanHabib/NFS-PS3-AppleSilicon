@@ -2,10 +2,13 @@
 from pathlib import Path
 from build_video_deps import VERSION as FFMPEG_VERSION
 
+ROOT = Path(__file__).resolve().parents[1]
+
 
 def write_notices(fork, deps, output):
     sdk = fork / "ps3recomp"
-    files = [("ps3recomp", sdk/"LICENSE"), ("sse2neon", sdk/"third_party/sse2neon/LICENSE"),
+    files = [("PSTouch-iOS", ROOT.parent/"PSTouch-iOS/THIRD_PARTY_NOTICES.md"),
+             ("ps3recomp", sdk/"LICENSE"), ("sse2neon", sdk/"third_party/sse2neon/LICENSE"),
              ("xxHash", sdk/"libs/video/xxhash_LICENSE.txt"),
              ("ATRAC3 decoder", sdk/"third_party/at3_standalone/COPYING.LGPLv2.1")]
     video = deps / "src" / ("ffmpeg-" + FFMPEG_VERSION)

@@ -28,7 +28,8 @@
 - (void)reloadEntries {
     NSMutableArray *rows=[NSMutableArray array];
     for (unsigned i=0;i<gameCount;i++) if (installedGame(@(games[i].id))) {
-        [rows addObject:@{@"id":@(games[i].id), @"title":[@"Play " stringByAppendingString:@(games[i].title)], @"play":@"1"}];
+        [rows addObject:@{@"id":@(games[i].id), @"title":[@"Play " stringByAppendingString:@(games[i].title)], @"play":@"1",
+                          @"disc":[gameLibrary() URLByAppendingPathComponent:@(games[i].id)].path}];
     }
     [rows addObject:@{@"id":@"import", @"title":@"Choose ISO or game folder", @"icon":@"folder.badge.plus"}];
     [rows addObjectsFromArray:RGPStorageRows(storedGames(), gameLibrary().path)];  // Manage games (saves are kept)
