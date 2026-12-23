@@ -1,0 +1,107 @@
+--- rsx_draw_engine.c
++++ rsx_draw_engine.c
+@@ -117,6 +117,7 @@
+     u32 fb_fp;             /*   that draw's fragment program               */
+     u32 fb_frame;          /*   and its frame                              */
+     u32 used;              /* frame it was last drawn to or sampled (NFS)  */
++    u32 wser;              /* NFS: bumped by each colour draw or clear on it */
+     int wb_dirty;          /* NFS RT_WRITEBACK: drawn since its last copy  */
+     u32 mwb_pitch;         /* NFS MAIN_RT_WRITEBACK: guest pitch, colour   */
+     u8  mwb_cfmt, mwb_swz; /*   format and swizzle at the last draw, and   */
+@@ -2845,6 +2846,63 @@
+         }
+     }
+     return handle;
++}
++
++/* NFS RT_CUBE: a cube texture whose six faces are live colour targets
++ * reads those targets, built into one cube by the back end. Most Wanted
++ * 2012 renders its reflection cube as six 128x128 targets from 0x02180000
++ * (face stride 64 KB) and binds it as a cube for the car paint and the
++ * ambient pass; binding face 0 alone put a 2D texture in a cube slot, so
++ * the paint lost its reflections. RT_CUBE=0 = old. */
++static int eng_rt_cube_on(void)
++{
++    static int v = -1;
++    if (v < 0) { const char* e = getenv("RT_CUBE"); v = !(e && *e == '0'); }
++    return v;
++}
++static struct { u32 location, offset, w, handle; u32 faces[6], wser[6]; } s_rt_cube[4];
++static u32 eng_rt_cube(const rsx_dsp_texture* t)
++{
++    if (!eng_rt_cube_on() || !g.be->surface_cube || !t->width || t->width != t->height) return 0;
++    const u32 fs = rsx_texture_cube_face_stride(t->format, t->width, t->height,
++                                                t->mipmaps, t->pitch);
++    u32 faces[6], ws[6], idx[6];
++    for (u32 k = 0; k < 6; k++) {
++        u32 found = ENG_INVALID;
++        for (u32 i = 0; i < g.n_surfaces; i++) {
++            const eng_surface* s = &g.surfaces[i];
++            if (s->handle && s->location == t->location && s->offset == t->offset + k * fs &&
++                s->w == t->width && s->h == t->height) { found = i; break; }
++        }
++        if (found == ENG_INVALID) return 0;
++        faces[k] = g.surfaces[found].handle; ws[k] = g.surfaces[found].wser; idx[k] = found;
++    }
++    u32 slot = 0;
++    for (u32 i = 0; i < 4; i++) {
++        if (s_rt_cube[i].handle && s_rt_cube[i].location == t->location &&
++            s_rt_cube[i].offset == t->offset && s_rt_cube[i].w == t->width) { slot = i; break; }
++        if (!s_rt_cube[i].handle) slot = i;
++    }
++    for (u32 k = 0; k < 6; k++) g.surfaces[idx[k]].used = g.frames;
++    if (s_rt_cube[slot].handle && s_rt_cube[slot].location == t->location &&
++        s_rt_cube[slot].offset == t->offset && s_rt_cube[slot].w == t->width &&
++        !memcmp(s_rt_cube[slot].faces, faces, sizeof faces) &&
++        !memcmp(s_rt_cube[slot].wser, ws, sizeof ws))
++        return s_rt_cube[slot].handle;
++    const int same = s_rt_cube[slot].location == t->location && s_rt_cube[slot].offset == t->offset &&
++                     s_rt_cube[slot].w == t->width;
++    const u32 h = g.be->surface_cube(g.be->user, same ? s_rt_cube[slot].handle : 0, faces);
++    if (!h) return 0;
++    if (!same && s_rt_cube[slot].handle && s_rt_cube[slot].handle != h)
++        g.be->texture_release(g.be->user, s_rt_cube[slot].handle);
++    s_rt_cube[slot].location = t->location; s_rt_cube[slot].offset = t->offset;
++    s_rt_cube[slot].w = t->width; s_rt_cube[slot].handle = h;
++    memcpy(s_rt_cube[slot].faces, faces, sizeof faces);
++    memcpy(s_rt_cube[slot].wser, ws, sizeof ws);
++    { static int n = 0; if (n < 4) { n++;
++        fprintf(stderr, "[rsx engine] cube texture 0x%08X %ux%u built from 6 targets (RT_CUBE)\n",
++                t->offset, t->width, t->height); } }
++    return h;
+ }
+ 
+ /* Volume dimensions participate in identity. Hash all slices/mips before
+@@ -5459,6 +5517,14 @@
+         u32 zi = ENG_INVALID, zc = ENG_INVALID;
+         int sampled = -1, feedback = 0;
+         const int maybe_rt = eng_rt_maybe(t.location, t.offset);
++        if (maybe_rt && t.cubemap) {
++            const u32 cube = eng_rt_cube(&t);
++            if (cube) {
++                textures[u] = cube;
++                s_tex_kind[u] = 'K'; s_tex_src[u] = t.offset;
++                continue;
++            }
++        }
+         for (u32 i = 0; maybe_rt && i < g.n_zdepths; i++)
+             if (g.zdepths[i].handle && g.zdepths[i].location == t.location &&
+                 g.zdepths[i].offset == t.offset) {
+@@ -6206,7 +6272,7 @@
+ 
+     /* COLOR_MASK keeps one byte per channel (A R G B, high to low). */
+     if (rs.color_mask & 0x01010101u) {
+-        for (u32 i = 0; i < n_targets; i++) g.surfaces[targets[i]].cwritten = 1;
++        for (u32 i = 0; i < n_targets; i++) { g.surfaces[targets[i]].cwritten = 1; g.surfaces[targets[i]].wser++; }
+         eng_wb_mark(targets, n_targets);
+         eng_mwb_mark(targets, n_targets);
+     }
+@@ -6251,7 +6317,7 @@
+             g.be->clear_color(g.be->user, g.surfaces[targets[i]].handle, rgba);
+ #if defined(__APPLE__)
+         /* Remembered for the ZS_CWRITTEN rule (cleared = written). */
+-        for (u32 i = 0; i < n_targets; i++) g.surfaces[targets[i]].ccleared = 1;
++        for (u32 i = 0; i < n_targets; i++) { g.surfaces[targets[i]].ccleared = 1; g.surfaces[targets[i]].wser++; }
+ #endif
+         eng_wb_mark(targets, n_targets);
+         eng_mwb_mark(targets, n_targets);

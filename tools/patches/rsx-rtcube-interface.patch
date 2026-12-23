@@ -1,0 +1,15 @@
+--- rsx_draw_engine.h
++++ rsx_draw_engine.h
+@@ -165,6 +165,12 @@
+      * RG16Float texture holding those halves, recorded in the stream like
+      * surface_copy. Optional. */
+     u32  (*surface_reinterp)(void* user, u32 surface, u32 dst);
++    /* NFS: a cube texture built from six colour surfaces (faces +X -X +Y -Y
++     * +Z -Z), recorded in the stream; dst is a cube an earlier call returned,
++     * or 0 for a new one. For a cube map the game renders as six targets and
++     * then binds as one texture, such as Most Wanted 2012's reflection cube
++     * at 0x02180000. Optional. */
++    u32  (*surface_cube)(void* user, u32 dst, const u32* faces);
+ 
+     /* Pipelines, from the decompilers' HLSL plus the state that selects a
+      * variant. This is the one call that hides D3DCompile against glslang

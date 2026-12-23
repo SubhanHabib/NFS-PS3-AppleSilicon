@@ -1,0 +1,77 @@
+--- rsx_metal_backend.m
++++ rsx_metal_backend.m
+@@ -2411,6 +2411,7 @@
+     u32   resolve_dst;          /* ENG_REC_DEPTH_RESOLVE target texture */
+     u32   resolve_color;        /* 1: the A8R8G8B8 colour copy, not R32F */
+     u32   copy_src;             /* ENG_REC_COPY: copy_src -> resolve_dst */
++    u32   copy_at, copy_y;      /* NFS: 2 = copy all of copy_src to slice copy_y of resolve_dst (a cube face) */
+     u8    arena;                /* draw: vb_off/ib_off are in s_eng_arena, not the stage */
+ } EngRecord;
+ 
+@@ -3738,6 +3739,44 @@
+     return dst;
+ }
+ 
++/* NFS: six colour surfaces copied into the faces of one cube texture
++ * (rsx_draw_engine.h surface_cube). */
++static u32 eng_surface_cube(void* user, u32 dst, const u32* faces)
++{
++    (void)user;
++    id<MTLTexture> f0 = eng_obj(faces[0]);
++    if (!f0 || [f0 width] != [f0 height]) return 0;
++    for (u32 k = 1; k < 6; k++) {
++        id<MTLTexture> f = eng_obj(faces[k]);
++        if (!f || [f width] != [f0 width] || [f height] != [f0 height] ||
++            [f pixelFormat] != [f0 pixelFormat]) return 0;
++    }
++    id<MTLTexture> d = eng_obj(dst);
++    if (!d || [d textureType] != MTLTextureTypeCube || [d width] != [f0 width] ||
++        [d pixelFormat] != [f0 pixelFormat]) {
++        MTLTextureDescriptor* td =
++            [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:[f0 pixelFormat]
++                                                                  size:[f0 width]
++                                                             mipmapped:NO];
++        td.usage = MTLTextureUsageShaderRead;
++        td.storageMode = MTLStorageModePrivate;
++        if (dst) eng_obj_release(NULL, dst);
++        dst = eng_pool_new(td);
++        if (!dst) return 0;
++    }
++    for (u32 k = 0; k < 6; k++) {
++        if (!eng_rec_room()) { s_eng_dropped++; return 0; }
++        EngRecord* r = &s_eng_rec[s_eng_rec_count++];
++        memset(r, 0, sizeof *r);
++        r->kind = ENG_REC_COPY;
++        r->copy_src = faces[k];
++        r->resolve_dst = dst;
++        r->copy_at = 2;
++        r->copy_y = k;
++    }
++    return dst;
++}
++
+ /* ---- pipelines ----------------------------------------------------------- */
+ 
+ #include "ShaderCache.h"
+@@ -4571,6 +4610,13 @@
+                 if (pd) fprintf(stderr, "[pass] c=%u p=%u copy %u -> %u (%ux%u fmt %u)\n", s_pd_commit,
+                                 pd_pass++, r->copy_src, r->resolve_dst, (unsigned)[src width],
+                                 (unsigned)[src height], (unsigned)[src pixelFormat]);
++                if (r->copy_at == 2)
++                    [b copyFromTexture:src sourceSlice:0 sourceLevel:0
++                          sourceOrigin:MTLOriginMake(0, 0, 0)
++                            sourceSize:MTLSizeMake([src width], [src height], 1)
++                             toTexture:dst destinationSlice:r->copy_y destinationLevel:0
++                     destinationOrigin:MTLOriginMake(0, 0, 0)];
++                else
+                 [b copyFromTexture:src toTexture:dst];
+                 if (s_gpu_stats == 1) atomic_fetch_add(&s_gs_copy, 1);
+             }
+@@ -5655,6 +5701,7 @@
+     .depth_color_copy     = eng_depth_color_copy,
+     .surface_reinterp     = eng_surface_reinterp,
+     .surface_copy         = eng_surface_copy,
++    .surface_cube         = eng_surface_cube,
+     .pipeline_create      = eng_pipeline_create,
+     .pipeline_release     = eng_pipeline_release,
+     .bind_targets         = eng_bind_targets,
