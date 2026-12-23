@@ -50,6 +50,19 @@ FIXES = [
     (b'void rivals_func_007B7B64(ppu_context* ctx) {\n',
      b'void rivals_func_007B7B64(ppu_context* ctx) {\n        nfs_rv_log_focus(ctx); /* tools/title_fixes.py */\n',
      'rv'),
+    # Rivals race start (car stuck at 0 mph), same switch: the shared named state machine's change request
+    # (00927FBC: r3 machine, r4 new state) and state entry (00928104), so the log shows which launcher state
+    # a race stops in (ServerRaceGameModeImmediateLauncherEntity: WaitingForParticipants, WaitingForAiSpawnState,
+    # WaitingForAiAliveState, Countdown, LateJoin). 009915F8 is that launcher's WaitingForAiAliveState update.
+    (b'void rivals_func_00927FBC(ppu_context* ctx) {\n',
+     b'void rivals_func_00927FBC(ppu_context* ctx) {\n        nfs_rv_log_state(ctx, "req"); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'void rivals_func_00928104(ppu_context* ctx) {\n',
+     b'void rivals_func_00928104(ppu_context* ctx) {\n        nfs_rv_log_state(ctx, "enter"); /* tools/title_fixes.py */\n',
+     'rv'),
+    (b'void rivals_func_009915F8(ppu_context* ctx) {\n',
+     b'void rivals_func_009915F8(ppu_context* ctx) {\n        nfs_rv_log_aialive(ctx); /* tools/title_fixes.py */\n',
+     'rv'),
 ]
 
 DECL = b'#include <stdlib.h>\n'
@@ -90,6 +103,31 @@ static void nfs_rv_log_focus(ppu_context* ctx) {
                 vm_read32(v + 0xFC), vm_read32(v + 0x100), vm_read32(v + 0x104));
     }
     fprintf(stderr, "\\n");
+}
+static const char* nfs_rv_name(uint32_t st, char* buf) {
+    uint32_t a = st ? vm_read32(st + 0x54) : 0, i = 0;
+    if (a < 0x10000 || a >= 0x018AA000) { snprintf(buf, 12, "%08x", a); return buf; }
+    for (; i < 47; i++) { char c = (char)vm_read8(a + i); if (c < 32 || c > 126) break; buf[i] = c; }
+    buf[i] = 0; return buf;
+}
+static void nfs_rv_log_state(ppu_context* ctx, const char* what) {
+    if (!nfs_rv_on()) return;
+    static unsigned n;
+    if (++n > 600 && n % 200) return;
+    char a[48], b[48]; uint32_t sm = (uint32_t)ctx->gpr[3], st = (uint32_t)ctx->gpr[4];
+    fprintf(stderr, "[rvtrace] state %s #%u sm=%08x %s -> %s (%08x) lr=%08x\\n", what, n, sm,
+            nfs_rv_name(vm_read32(sm), a), nfs_rv_name(st, b), st, (uint32_t)ctx->lr);
+}
+static void nfs_rv_log_aialive(ppu_context* ctx) {
+    if (!nfs_rv_on()) return;
+    static unsigned n;
+    if (++n % 120 != 1) return;
+    uint32_t t = (uint32_t)ctx->gpr[3];
+    uint64_t u0 = ((uint64_t)vm_read32(t + 0x1F0) << 32) | vm_read32(t + 0x1F4);
+    uint64_t u1 = ((uint64_t)vm_read32(t + 0x1F8) << 32) | vm_read32(t + 0x1FC);
+    double d0, d1; memcpy(&d0, &u0, 8); memcpy(&d1, &u1, 8);
+    fprintf(stderr, "[rvtrace] aialive #%u this=%08x start=%.2f timeout=%.2f force=%u list=%08x/%08x\\n", n, t, d0, d1,
+            vm_read8(t + 0x205), vm_read32(t + 0x17C), vm_read32(t + 0x180));
 }
 ''',
 }
