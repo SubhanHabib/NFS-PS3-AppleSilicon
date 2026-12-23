@@ -160,6 +160,14 @@ FIXES = [
     (b'void therun_func_00A03968(ppu_context* ctx) {\n',
      b'void therun_func_00A03968(ppu_context* ctx) {\n        nfs_tr_log_fn(ctx, 2, "flush"); /* tools/title_fixes.py */\n',
      'tr'),
+    # The Run: the start-of-frame wait loop (000ACD40, 100 us sleeps until label 0x42 + 2 >= frame).
+    # With NFS_THERUN_TRACE=1 it logs a wait that lasts over 1 s. With NFS_THERUN_UNSTICK=<ms> (1 means
+    # 1500) it writes frame - 2 into the label after that long, so a frame whose label write never
+    # reached the GPU can't hang the game (the story-mode load hang waits on such a label).
+    (b'        vm_write8(ctx->gpr[31] + 0x316, ctx->gpr[30]);\n        lv2_syscall(ctx);\nloc_000ACD50:\n',
+     b'        vm_write8(ctx->gpr[31] + 0x316, ctx->gpr[30]);\n        lv2_syscall(ctx);\n'
+     b'        nfs_tr_wait(ctx); /* tools/title_fixes.py */\nloc_000ACD50:\n',
+     'tr'),
 ]
 
 DECL = b'#include <stdlib.h>\n'
@@ -266,6 +274,7 @@ static void nfs_rv_log_lock(ppu_context* ctx) {
 ''',
     'tr': b'''#include <stdio.h>
 #include <string.h>
+#include <time.h>
 static int nfs_tr_on(void) { static int on = -1; if (on < 0) { const char* e = getenv("NFS_THERUN_TRACE"); on = e && *e && *e != '0'; } return on; }
 /* GCM context: +0 begin, +4 end, +8 current. */
 static void nfs_tr_ctx(char* b, size_t n, uint32_t c) {
@@ -312,6 +321,30 @@ static void nfs_tr_log_begin(ppu_context* ctx) {
             const char* h = nfs_tr_hist[(nfs_tr_hn + i) & 7];
             if (*h) fprintf(stderr, "[trtrace]   hist %s\\n", h);
         }
+}
+static void nfs_tr_wait(ppu_context* ctx) {
+    static int unstick = -1;
+    if (unstick < 0) { const char* e = getenv("NFS_THERUN_UNSTICK"); unstick = e ? atoi(e) : 0; if (unstick == 1) unstick = 1500; }
+    if (unstick <= 0 && !nfs_tr_on()) return;
+    static uint32_t wt, wfr; static uint64_t t0; static unsigned logged, fixes;
+    uint32_t t = (uint32_t)ctx->gpr[31], fr = vm_read32(t + 0x34), lp = vm_read32(t + 0x1BC);
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    if (t != wt || fr != wfr) { wt = t; wfr = fr; t0 = now; logged = 0; return; }
+    if (lp < 0x10000 || lp >= 0xF0000000u) return;
+    uint32_t lab = vm_read32(lp);
+    if (nfs_tr_on() && now - t0 >= 1000 && !logged) {
+        char s[300];
+        logged = 1;
+        nfs_tr_state(s, sizeof s, t);
+        fprintf(stderr, "[trtrace] stuck 1s %s\\n", s);
+    }
+    if (unstick > 0 && now - t0 >= (uint64_t)unstick && lab + 2 < fr) {
+        vm_write32(lp, fr - 2);
+        fprintf(stderr, "[trtrace] UNSTICK #%u frame=%x lab42 %x -> %x after %llu ms\\n", ++fixes, fr, lab, fr - 2,
+                (unsigned long long)(now - t0));
+        t0 = now;
+    }
 }
 static void nfs_tr_log_fn(ppu_context* ctx, int i, const char* what) {
     if (!nfs_tr_on()) return;
