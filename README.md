@@ -22,9 +22,11 @@
 
 One app for several Need for Speed games from the PS3. Each game's code is recompiled ahead of time into native ARM code, so it runs as a normal app. No emulator, no JIT.
 
-- **Works now:** ProStreet, Carbon and Undercover
-- **Starts, with problems:** Shift (see [Status](#status))
-- **Not yet:** Hot Pursuit (2010), Most Wanted (2012) and Rivals
+- **Works now:** Carbon, ProStreet and Undercover
+- **Races, with problems:** Shift, Hot Pursuit (2010) and Most Wanted (2012) (see [Status](#status))
+- **Free roam only:** Rivals
+- **Main menu only:** The Run
+- **Not tried:** Shift 2: Unleashed (no disc yet)
 - **Game files are not included.** You choose your own copy of each game in the app. The app copies what it needs from it
 
 ## Install
@@ -48,7 +50,7 @@ You need your own copy of the game. Only these discs work, because each one is c
 | Carbon | USA | `BLUS30016` | 01.00 |
 | Undercover | Europe | `BLES00449` | 01.00 |
 | Shift | Europe | `BLES00682` | 01.00 |
-| Hot Pursuit | Europe | `BLES00950` | 01.00 |
+| Hot Pursuit | Europe | `BLES00949` or `BLES00950` | 01.00 |
 | Most Wanted (2012) | Europe | `BLES01660` | 01.00 |
 | Rivals | Europe | `BLES01894` | 01.01 |
 | The Run | Europe | `BLES01298` | 01.01 |
@@ -86,20 +88,31 @@ Your own file isn't changed. After this the app doesn't need it, so you can dele
 
 ## Status
 
-| Game | Status |
-| --- | --- |
-| ProStreet | Playable |
-| Carbon | Playable |
-| Undercover | Playable |
-| Shift | Menus work. In a race the picture is dark and you can't steer |
-| Hot Pursuit | Not playable yet |
-| Most Wanted (2012) | Not playable yet |
-| Rivals | Not playable yet |
+Checked on 23 December 2026, on iPad Pro M4. Every PS3 Need for Speed game, oldest first. "Our disc" is the copy the port is made from. Other regions need their own build.
+
+| Year | Game | Our disc | Status |
+| --- | --- | --- | --- |
+| 2006 | Carbon | USA, `BLUS30016` | Playable. A full 2-lap race at 60 fps with no errors (22 Dec 2026) |
+| 2007 | ProStreet | Europe, `BLES00175` | Playable. Races at 60 fps with no faults (22 Dec 2026) |
+| 2008 | Undercover | Europe, `BLES00449` | Playable. Opening chase at 40 to 60 fps (22 Dec 2026) |
+| 2009 | Shift | Europe, `BLES00682` | Races at 58 to 60 fps, and the save loads after a restart (22 Dec 2026). Finishing a race not checked yet |
+| 2010 | Hot Pursuit | Europe, `BLES00949` | Races at 30 fps, the game's own cap, with no crash. The see-through car is fixed (23 Dec 2026). A faint white glow around the car is left |
+| 2011 | Shift 2: Unleashed | No disc yet | Not tried |
+| 2011 | The Run | Europe, `BLES01298` | Main menu at 32 fps (23 Dec 2026). Story mode hangs on its first loading screen, so no race yet |
+| 2012 | Most Wanted | Europe, `BLES01660` | Races at 26 to 28 fps (22 Dec 2026). Smears fixed. Black squares and a ghost outline on the car are left |
+| 2013 | Rivals | Europe, `BLES01894` | Free roam only: about 18 fps, no crash in 15 minutes, the save loads (22 Dec 2026). In races your car won't move |
+
+- **Europe discs:** ProStreet, Undercover, Shift, Hot Pursuit, The Run, Most Wanted (2012), Rivals
+- **USA discs:** Carbon
+- **Not tried yet:** Shift 2: Unleashed
+- **Missing discs:** Shift 2: Unleashed
 
 Known issues:
 
-- Shift: the race picture is dark and steering does nothing
-- Hot Pursuit, Most Wanted (2012) and Rivals don't reach a race yet
+- Rivals: races start, but your car stays at 0 mph
+- The Run: story mode hangs on its first loading screen. Challenge Series stays locked until story stage 1
+- Most Wanted (2012): black squares and a ghost outline on the car
+- Hot Pursuit: a faint white glow around the car
 - The device gets slower when it's hot
 
 ## Performance
