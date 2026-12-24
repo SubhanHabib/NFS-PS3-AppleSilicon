@@ -458,7 +458,7 @@ static int upscalerMode(NSString *value) {
             [self.view addSubview:self.launcher.view];
         }
         self.launcher.view.hidden = NO;
-        self.message = [reason stringByAppendingString:@" Close and reopen NFS PS3 Recomps to return to the library."];
+        self.message = [reason stringByAppendingString:@" Close and reopen NFS PS3 to return to the library."];
         [self refreshLauncher]; [self.pumpTimer invalidate];
         [self.stats removeFromSuperview];
         [self.view bringSubviewToFront:self.launcher.view];

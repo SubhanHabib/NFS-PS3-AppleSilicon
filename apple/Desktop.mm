@@ -16,7 +16,7 @@
 @implementation Desktop
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,800,540) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
-    self.window.title = @"NFS PS3 Recomps";
+    self.window.title = @"NFS PS3";
     __weak Desktop *weakSelf=self;
     RGPStorageSetObserver(^{ Desktop *owner=weakSelf; if (owner && !owner.playing) { [owner reloadEntries]; [owner refreshLauncher]; } });
     [self reloadEntries]; [self refreshLauncher];

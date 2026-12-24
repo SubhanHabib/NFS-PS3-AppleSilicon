@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>NFS PS3 Recomps</string>
+	<string>NFS PS3</string>
 	<key>CFBundleExecutable</key>
 	<string>NFSPS3</string>
 	<key>CFBundleIcons</key>
@@ -31,7 +31,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>NFS PS3 Recomps</string>
+	<string>NFS PS3</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

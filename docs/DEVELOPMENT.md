@@ -1,4 +1,4 @@
-# NFS PS3 Recomps
+# NFS PS3
 
 An experimental native Apple Silicon launcher for personal PS3 discs of Need for Speed. One app can include multiple disc revisions. Each game runs through its own ahead-of-time compiled PPU and SPU functions. The launcher, disc importer, PS3 services, Metal graphics backend, audio and controller integration are shared.
 

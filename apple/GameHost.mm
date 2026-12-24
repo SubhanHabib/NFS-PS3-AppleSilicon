@@ -49,7 +49,7 @@ NSURL *gameLibrary(void) {
     NSString *root = NSProcessInfo.processInfo.environment[@"NFS_LIBRARY_ROOT"];
     if (root.length) return [NSURL fileURLWithPath:root isDirectory:YES];
     NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
-    return [support URLByAppendingPathComponent:@"NFS PS3 Recomps" isDirectory:YES];
+    return [support URLByAppendingPathComponent:@"NFS PS3 Recomps" isDirectory:YES];  // old app name kept: players keep their games and saves
 }
 const Game *installedGame(NSString *titleID) {
     for (unsigned i = 0; i < gameCount; i++) {

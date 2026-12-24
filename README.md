@@ -1,4 +1,4 @@
-<h1 align="center">NFS PS3 Recomps for iPad and iPhone</h1>
+<h1 align="center">NFS PS3 for iPad and iPhone</h1>
 
 <p align="center">
   <strong>Need for Speed PS3 games on your iPad and iPhone, running natively.</strong><br>
@@ -34,7 +34,7 @@ One app for several Need for Speed games from the PS3. Each game's code is recom
 1. Download `NFS-PS3-Recomps.ipa` from the [Releases](https://github.com/username-promised-to-me-3000-years-ago/NFS-PS3-AppleSilicon/releases) page
 2. Install it with [SideStore](https://sidestore.io), [AltStore](https://altstore.io) or [Sideloadly](https://sideloadly.io)
    - With a free Apple ID you must refresh the app every 7 days. The tool does this for you
-3. Open **NFS PS3 Recomps** and [add your game](#add-your-game)
+3. Open **NFS PS3** and [add your game](#add-your-game)
 
 You need iPadOS or iOS 16 or newer.
 
@@ -177,5 +177,7 @@ The iPhone rows were measured on 2 and 3 December 2026 with builds 88 and 90, in
 See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## Legal
+
+Our code is under the MIT licence: see [LICENSE](LICENSE).
 
 This project has no connection to Electronic Arts or Sony. It contains no game data and no console firmware. You need your own copy of each game. Third-party licenses are in `THIRD_PARTY_NOTICES.txt` inside the app.
