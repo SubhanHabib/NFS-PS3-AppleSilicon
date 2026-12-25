@@ -134,7 +134,7 @@
  static void eng_wb_flush(void);
  /* RT_WB_2D_LAZY=1 (every target) or =<hex>,<hex> (these MAIN offsets): such a
   * target is not flushed at a 2D-engine method, only at a label or right
-@@ -478,11 +573,117 @@
+@@ -478,11 +573,125 @@
  }
  static int eng_wb_skipped(const eng_surface* s) { return s_wb_skip && eng_wb_lazy(s->offset); }
  
@@ -219,7 +219,14 @@
 +        hs[j->n] = it->handle; ws[j->n] = it->hw; hh[j->n] = it->hh;
 +        j->n++;
 +    }
-+    j->has_label = has_label; j->la = la; j->v = v;
++    /* A job holds 16 targets. With more dirty ones left, this job carries no
++     * label and the rest follow in further jobs, the last one writing it:
++     * MW 2012's sky cube faces were left behind the label, so the SPU read
++     * them stale and the car went dark (runs mwD15/mwD16). */
++    int more = 0;
++    for (u32 i = 0; i < g.n_surfaces && j->n >= 16u; i++)
++        if (g.surfaces[i].wb_dirty && !eng_wb_skipped(&g.surfaces[i])) { more = 1; break; }
++    j->has_label = more ? 0 : has_label; j->la = la; j->v = v;
 +    pthread_mutex_lock(&s_wbq_mu);
 +    if (!j->n && !s_wbq_head) { pthread_mutex_unlock(&s_wbq_mu); free(j); return 0; }
 +    if (s_wbq_tail) s_wbq_tail->next = j; else s_wbq_head = j;
@@ -228,6 +235,7 @@
 +    pthread_mutex_unlock(&s_wbq_mu);
 +    if (j->n) g.be->readback_async(g.be->user, j->n, hs, ws, hh, eng_wbq_done, j);
 +    /* j may be freed from here on. */
++    if (more) eng_wbq_submit(has_label, la, v);
 +    return 1;
 +}
 +
@@ -253,7 +261,7 @@
          return;
      }
      eng_wb_read();
-@@ -491,9 +692,15 @@
+@@ -491,9 +700,15 @@
  static void eng_wb_read(void)
  {
      if (!g.ready) return;
@@ -269,7 +277,7 @@
      if (g.be->submit_and_wait) g.be->submit_and_wait(g.be->user, 0);
      s_wb_at_label = 1;
      eng_wb_flush();
-@@ -510,78 +717,13 @@
+@@ -510,78 +725,13 @@
          s->wb_dirty = 0;
          if (!s->handle || !eng_wb_wanted(s)) continue;
          if (eng_wb_on() == 2) {
@@ -353,7 +361,7 @@
              continue;
          }
          const u32 bpp = s->fmt == RSX_BE_FMT_R16G16B16A16F ? 8u : s->fmt == RSX_BE_FMT_R32F ? 4u : 16u;
-@@ -1328,8 +1470,11 @@
+@@ -1328,8 +1478,11 @@
      }
  
      if (eng_wb_on() == 2 && !recycled && slot < g.n_surfaces && g.surfaces[slot].wb_dirty) {
@@ -367,7 +375,7 @@
      }
      u32 seed_row = 0;
      const void* seed = eng_surface_seed(location, offset, want_w, want_h,
-@@ -6137,7 +6282,8 @@
+@@ -6137,7 +6290,8 @@
                      g.surfaces[i].w, g.surfaces[i].h, g.surfaces[i].handle);
      }
      g.last_present_surface = target;
@@ -377,7 +385,7 @@
      if (s_mwb_any) eng_mwb_flush("present");
      g.be->present(g.be->user, g.surfaces[target].handle);
      if (ENG_TRACING()) { eng_trace_pass_boundary(1); eng_dump_surfaces(); }
-@@ -6228,6 +6374,7 @@
+@@ -6228,6 +6382,7 @@
      if (!g.be) return;
      if (g.ready && g.be->submit_and_wait)
          g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_SHUTDOWN);
