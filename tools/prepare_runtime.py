@@ -274,7 +274,7 @@ static int gstack_oob(uint32_t a, uint32_t n)
         ("sys_memory.c", "runtime/syscalls/sys_memory.c", "memory-containers.patch", "memory-alloc-log.patch",
          "memory-container-legacy-numbers.patch"),
         ("lv2_register.c", "runtime/syscalls/lv2_register.c", "spu-group-members.patch", "spu-thread-qos.patch",
-         "spu-thread-image-match.patch"),
+         "spu-thread-image-match.patch", "spu-event-ports.patch"),
         ("sys_ppu_thread.c", "runtime/syscalls/sys_ppu_thread.c", "ppu-thread-qos.patch", "ppu-stack-guard.patch",
          "freeze-dump-file.patch", "ppu-yield-backoff.patch"),
         ("rsx_draw_engine.h", "libs/video/rsx_draw_engine.h", "rsx-volume-interface.patch", "rsx-fp16-reinterp-interface.patch", "rsx-wb-async-interface.patch", "rsx-rtcube-interface.patch"),

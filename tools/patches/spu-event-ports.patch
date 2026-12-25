@@ -1,0 +1,24 @@
+--- source
++++ source
+@@ -334,7 +334,10 @@
+      * queue. Keeping a single connected_queue let the second bind clobber
+      * the first, so every reply went to the printf server and the PPU
+      * waiting on the command queue never woke. */
+-    struct { uint32_t spup; uint32_t queue; } evt_bind[8];
++    /* NFS (tools/patches/spu-event-ports.patch): an SPU thread can bind all 64 SPU ports
++     * (sys_spu_thread_connect_event allows 0-63). The Run and Rivals bind 11 per thread
++     * (0x01, 0x07, 0x30-0x38); with 8 slots ports 0x36-0x38 were dropped without an error. */
++    struct { uint32_t spup; uint32_t queue; } evt_bind[64];
+     int                 evt_bind_n;
+     /* sys_spu_thread_bind_queue(thread, queue, spuq_num): the queues this
+      * thread may sys_spu_thread_receive_event on, keyed by the spuq number the
+@@ -2010,7 +2013,8 @@
+         int slot = -1;
+         for (int i = 0; i < t->evt_bind_n; i++)
+             if (t->evt_bind[i].spup == spup) { slot = i; break; }
+-        if (slot < 0 && t->evt_bind_n < 8) slot = t->evt_bind_n++;
++        if (slot < 0 && t->evt_bind_n < 64) slot = t->evt_bind_n++;
++        if (slot < 0) fprintf(stderr, "[spu-evt] no free port slot: spu port 0x%X queue 0x%X dropped\n", spup, eq);
+         if (slot >= 0) { t->evt_bind[slot].spup = spup; t->evt_bind[slot].queue = eq; }
+     }
+     fprintf(stderr, "[SPU] thread_connect_event tid=0x%X queue=0x%X et=0x%X spup=0x%X%s\n",
