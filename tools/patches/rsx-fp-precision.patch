@@ -1,0 +1,139 @@
+--- rsx_fp_decompiler.c
++++ rsx_fp_decompiler.c
+@@ -482,8 +482,36 @@
+ }
+ 
+ /* Build the swizzled/negated/abs'd HLSL for one source into `buf`. */
++/* NV40 precision modifiers (RPCS3 RSXFragmentProgram.h register_precision,
++ * FragmentProgramDecompiler.cpp ClampValue/GetSRC/SetDst): 2 = FIXED12
++ * clamps to [-2,2], 3 = FIXED9 to [-1,1], 4 = SATURATE to [0,1]; NaN, -0 and
++ * denormals flush to +0 first. 1 = HALF is left at full precision here.
++ * Dropped until build 96: Hot Pursuit's final depth-of-field pass reads its
++ * blur radius (250.25 * depth - 250.103) with a SATURATE source modifier, so
++ * every pixel nearer than the focus plane gets radius 0. Unclamped, the car
++ * (depth 0.92) got a -19 radius, its taps landed on the road behind it, and
++ * it drew as a see-through ghost with a white halo. FP_PREC=0 restores the
++ * old unclamped output. */
++static int fp_prec_enabled(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("FP_PREC"); on = (e && *e == '0') ? 0 : 1; }
++    return on;
++}
++
++static const char* fp_prec_range(u32 prec)
++{
++    switch (prec) {
++    case 2: return "-2.0, 2.0";
++    case 3: return "-1.0, 1.0";
++    case 4: return "0.0, 1.0";
++    default: return 0;
++    }
++}
++
+ static void emit_src(const Src* s, u32 input_src, const float* k, int has_k,
+-                     int buffered, u32 constant_slot, char* buf, u32 bufsz)
++                     int buffered, u32 constant_slot, char* buf, u32 bufsz,
++                     u32 prec)
+ {
+     char base[96];
+     if (s->type == FP_REG_TYPE_TEMP) {
+@@ -504,6 +532,27 @@
+     char swz[160];
+     snprintf(swz, sizeof(swz), "(%s).%s", base, s->swz);
+ 
++    /* RPCS3 GetSRC: fp16 temps ignore HALF, COL0/COL1/FOGC and the
++     * special inputs (FACING, ...) read at full precision. */
++    if (!fp_prec_enabled()) prec = 0;
++    if (s->type == FP_REG_TYPE_INPUT &&
++        !(input_src == 0x0 || (input_src >= 0x4 && input_src <= 0xD)))
++        prec = 0;
++    const char* range = fp_prec_range(prec);
++    if (range) {
++        /* SATURATE clamps before abs; the others after abs. Negate last. */
++        char tmp[240];
++        if (prec == 4)
++            snprintf(tmp, sizeof(tmp), "%srsx_pclamp(%s, %s)%s",
++                     s->abs ? "abs(" : "", swz, range, s->abs ? ")" : "");
++        else
++            snprintf(tmp, sizeof(tmp), "rsx_pclamp(%s%s%s, %s)",
++                     s->abs ? "abs(" : "", swz, s->abs ? ")" : "", range);
++        if (s->negate) snprintf(buf, bufsz, "-(%s)", tmp);
++        else           snprintf(buf, bufsz, "%s", tmp);
++        return;
++    }
++
+     const char* pre = "";
+     const char* post = "";
+     if (s->abs)    { pre = "abs("; post = ")"; }
+@@ -695,13 +744,13 @@
+         char a[200], b[200], c[200];
+         emit_src(
+             &s0, input_src, k, has_k, buffered, constant_slot,
+-            a, sizeof(a));
++            a, sizeof(a), (w2 >> 19) & 0x7u);
+         emit_src(
+             &s1, input_src, k, has_k, buffered, constant_slot,
+-            b, sizeof(b));
++            b, sizeof(b), (w2 >> 22) & 0x7u);
+         emit_src(
+             &s2, input_src, k, has_k, buffered, constant_slot,
+-            c, sizeof(c));
++            c, sizeof(c), (w2 >> 25) & 0x7u);
+         if (has_k)
+             constant_slot++;
+ 
+@@ -919,6 +968,22 @@
+             dest_mask(w0, m);
+ 
+             const char* sat = (w0 & FP_OUT_SAT) ? " _v = saturate(_v);" : "";
++            /* OPDEST.prec (bits 22-23): result clamp when not saturating,
++             * skipped for the opcodes RPCS3 SetDst exempts (their results
++             * are already in range) and for half-to-half temp moves. */
++            char prec_txt[48] = "";
++            {
++                u32 dprec = (w0 >> 22) & 0x3u;
++                int exempt = (opcode == OP_NRM || opcode == OP_MAX || opcode == OP_MIN ||
++                              opcode == OP_COS || opcode == OP_SIN || opcode == OP_RFL ||
++                              opcode == OP_FRC || opcode == OP_LIT || opcode == OP_LIF ||
++                              opcode == OP_LG2) ||
++                             (opcode == OP_MOV && dst_half && s0.half &&
++                              s0.type == FP_REG_TYPE_TEMP);
++                const char* range = fp_prec_range(dprec);
++                if (fp_prec_enabled() && !(w0 & FP_OUT_SAT) && !exempt && range)
++                    snprintf(prec_txt, sizeof(prec_txt), " _v = rsx_pclamp(_v, %s);", range);
++            }
+             /* NV40 per-instruction result-scale modifier (SRC1 word bits
+              * 28-30): 1/2/3 = *2/*4/*8, 5/6/7 = /2//4//8; applied to the
+              * result BEFORE saturate (RPCS3 FragmentProgramDecompiler.cpp
+@@ -940,15 +1005,15 @@
+                  * non-predicated programs in this capture emit unchanged. */
+                 char line[800];
+                 snprintf(line, sizeof(line),
+-                         "    { float4 _v = (float4)(%s)%s;%s %s[%u].%s = _v.%s; }\n",
+-                         rhs, scale_txt[res_scale], sat, reg, dst_idx, m, m);
++                         "    { float4 _v = (float4)(%s)%s;%s%s %s[%u].%s = _v.%s; }\n",
++                         rhs, scale_txt[res_scale], sat, prec_txt, reg, dst_idx, m, m);
+                 out_puts(&o, line);
+             } else {
+                 /* Predicated and/or CC-writing instruction. */
+                 char buf[1200];
+                 snprintf(buf, sizeof(buf),
+-                         "    { float4 _v = (float4)(%s)%s;%s\n",
+-                         rhs, scale_txt[res_scale], sat);
++                         "    { float4 _v = (float4)(%s)%s;%s%s\n",
++                         rhs, scale_txt[res_scale], sat, prec_txt);
+                 out_puts(&o, buf);
+                 if (has_dest) {
+                     if (is_uncond) {
+@@ -1106,7 +1171,9 @@
+         "float rsx_pk2us(float4 v) { uint2 b = (uint2)round(saturate(v.xy) * 65535.0);\n"
+         "    return asfloat(b.x | (b.y << 16)); }\n"
+         "float4 rsx_up2us(float f) { uint u = asuint(f);\n"
+-        "    float2 r = float2(u & 0xFFFFu, u >> 16) / 65535.0; return r.xyxy; }\n");
++        "    float2 r = float2(u & 0xFFFFu, u >> 16) / 65535.0; return r.xyxy; }\n"
++        "float4 rsx_pclamp(float4 x, float lo, float hi) { uint4 m = asuint(x) & 0x7fffffffu;\n"
++        "    float4 v = ((m - 0x00800000u) > 0x7f000000u) ? (float4)0.0 : x; return clamp(v, lo, hi); }\n");
+     /* Texture bank. With no cube units (the default) emit the exact legacy
+      * array declaration so 2D-only programs are byte-identical. When any unit
+      * is a cubemap, declare each unit individually at its t-register so the
