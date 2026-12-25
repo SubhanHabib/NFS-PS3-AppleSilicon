@@ -134,7 +134,7 @@
  static void eng_wb_flush(void);
  /* RT_WB_2D_LAZY=1 (every target) or =<hex>,<hex> (these MAIN offsets): such a
   * target is not flushed at a 2D-engine method, only at a label or right
-@@ -478,11 +573,125 @@
+@@ -478,11 +573,128 @@
  }
  static int eng_wb_skipped(const eng_surface* s) { return s_wb_skip && eng_wb_lazy(s->offset); }
  
@@ -255,7 +255,10 @@
      if (g_rsx_wb_read && (g_wb_why >> 28) == 2u) {   /* RT_WB_2D_LAZY */
 -        s_wb_skip = 1; eng_wb_read(); s_wb_skip = 0;
 +        s_wb_skip = 1;
-+        if (eng_wb_async_on()) { if (g.ready) eng_wbq_submit(0, 0, 0); }
++        /* Async too, the copies land before the FIFO goes on: MW 2012's SPU picks each 32x32
++         * tile's lighting shader from the depth+stencil copy at 01080000 after such a method,
++         * and read it early (car patchwork, runs mwE10-E15; waiting at labels alone was not enough). */
++        if (eng_wb_async_on()) { if (g.ready) { eng_wbq_submit(0, 0, 0); eng_wbq_wait_all(); } }
 +        else eng_wb_read();
 +        s_wb_skip = 0;
          return;
