@@ -1,0 +1,65 @@
+--- rsx_draw_engine.c
++++ rsx_draw_engine.c
+@@ -2223,6 +2223,34 @@
+     memcpy(body, ins, il);
+     return 1;
+ }
++
++/* NFS: RSX points have a size, POINT_SIZE (0x1EE0, guest pixels), which the
++ * draw passes in vp_posscale.w. A Metal vertex function that writes no
++ * [[point_size]] leaves the size undefined for a point draw: Most Wanted
++ * 2012's night sky stars (prim 1, additive, after the sky dome) sometimes
++ * came out as one huge square of sky gradient, which the bloom then spread
++ * (runs mwD19/mwD21). glslang and spirv-cross turn the member below into
++ * [[point_size]]; other primitives ignore it. 1 = done, -1 = no room. */
++static int eng_vs_psize_rewrite(char* hlsl, size_t cap)
++{
++    /* Last in the struct, so the varyings keep their locations: a plain
++     * PSIZE is only a user varying to glslang, the attribute makes it the
++     * builtin. */
++    static const char decl[] = "\n    [[vk::builtin(\"PointSize\")]] float rsx_psize:PSIZE;";
++    static const char set[] = "    Out.rsx_psize = max(vp_posscale.w, 1.0);\n";
++    char* d = strstr(hlsl, "struct VSOutput {");
++    if (d) d = strstr(d, "\n};");
++    char* r = NULL;
++    for (char* q = strstr(hlsl, "    return Out;"); q; q = strstr(q + 1, "    return Out;")) r = q;
++    if (!d || !r || r < d || strstr(hlsl, ":PSIZE")) return -1;
++    const size_t dl = sizeof decl - 1, sl = sizeof set - 1, used = strlen(hlsl);
++    if (used + dl + sl + 1 > cap) return -1;
++    memmove(r + sl, r, used + 1 - (size_t)(r - hlsl));
++    memcpy(r, set, sl);
++    memmove(d + dl, d, used + sl + 1 - (size_t)(d - hlsl));
++    memcpy(d, decl, dl);
++    return 1;
++}
+ #endif
+ 
+ static int eng_dbt_on(void)
+@@ -3772,7 +3800,13 @@
+                         r < 0 ? "NOT inserted" : "inserted");
+             }
+         }
++    }
++#if defined(__APPLE__)
++    if (vi > 0 && eng_vs_psize_rewrite(s_vs_hlsl, sizeof s_vs_hlsl) < 0) {
++        static u32 plogs = 0;
++        if (plogs < 4) { plogs++; fprintf(stderr, "[rsx engine] point size NOT added to the vertex program\n"); }
+     }
++#endif
+     if (vi > 0 && fi > 0)
+         handle = g.be->pipeline_create(g.be->user, s_vs_hlsl, s_ps_hlsl, rs,
+                                        layout, layout->stride, rt_fmt, rt_count);
+@@ -6357,6 +6391,13 @@
+         xf[5] = -((vp.translate[1] - H * 0.5f) / (H * 0.5f));
+         xf[6] = vp.translate[2];
+     }
++#if defined(__APPLE__)
++    /* POINT_SIZE for the point_size builtin (eng_vs_psize_rewrite), in the
++     * target's own pixels when RENDER_SCALE grew it. */
++    xf[3] = eng_reg_f32(0x1EE0u);
++    if (!(xf[3] > 0.0f && xf[3] < 1024.0f)) xf[3] = 1.0f;
++    if (rscaled) xf[3] *= (float)g.surfaces[target].aw / (float)g.surfaces[target].w;
++#endif
+ 
+     /* The buffered fragment constants, then fp_alpha: the layout
+      * rsx_fp_decompile_buffered_ex compiled the shader against. */
