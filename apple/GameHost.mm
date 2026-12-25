@@ -259,6 +259,20 @@ static void *runGame(void *raw) {
             setenv("PPU_POKE", "13092e4:74727565,13092e8:0", 0);
             setenv("PS3_ARGV", "-Physics.EnableASyncWheelRaycasts;false;-Physics.HeightfieldRSXStreaming;false", 0);
         }
+        // Hot Pursuit's car paint came out white: an SPU job builds its reflection cube from three
+        // 256x256 FP16 main-memory targets (0x900000, 0xB80000, 0xE00000, in one tile) that stayed
+        // GPU-only, so guest memory still held its fill pattern. Copy just those three back, at
+        // labels, without stalling the GPU, every 2nd frame: clean paint at 30 fps on the iPad
+        // (25 Dec, runs hpX/hpY/hpZ; tools/patches/rsx-wb-every.patch).
+        if (strcmp(game->id, "BLES00950") == 0) {
+            setenv("RT_WRITEBACK", "2", 0);
+            setenv("RT_WB_MAX", "65536", 0);
+            setenv("RT_WB_TILED", "1", 0);
+            setenv("RT_WB_ASYNC", "1", 0);
+            setenv("RT_WB_2D_LAZY", "900000,B80000,E00000", 0);
+            setenv("RT_WB_ONLY", "900000:256x256,B80000:256x256,E00000:256x256", 0);
+            setenv("RT_WB_EVERY", "2", 0);
+        }
         // Most Wanted (2012) draws its lighting and post passes into main-memory targets and then
         // reads them back with SPU jobs, NV3089 blits and M2MF copies, so the world was almost black
         // (7 Dec). Store every main-memory target at labels, semaphores and 2D methods, tiled ones

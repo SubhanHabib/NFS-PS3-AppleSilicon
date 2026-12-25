@@ -1,0 +1,64 @@
+--- rsx_draw_engine.c
++++ rsx_draw_engine.c
+@@ -439,12 +439,53 @@
+         }
+     }
+     for (u32 i = 0; i < n; i++) if (offs[i] == offset) return 1;
++    return 0;
++}
++
++/* NFS RT_WB_ONLY=<hex offset>:<w>x<h>[,...] (with RT_WRITEBACK=2): copy back
++ * only the main-memory targets listed (":<w>x<h>" may be left out to match
++ * any size). Hot Pursuit's SPU builds its car-paint reflection cube from three
++ * 256x256 targets at 0x900000, 0xB80000 and 0xE00000. They stayed GPU-only,
++ * so guest memory kept its fill pattern and the paint came out white. Storing
++ * every main target cost 30 -> 22-24 fps on the iPad and darkened the scene;
++ * these three alone, with RT_WB_EVERY=2, keep 30 (25 Dec, runs hpX, hpY, hpZ). */
++static int s_wbo_n = -1;
++static u32 s_wbo_off[16], s_wbo_w[16], s_wbo_h[16];
++static int eng_wb_only(const eng_surface* s)
++{
++    if (s_wbo_n < 0) {
++        s_wbo_n = 0;
++        const char* e = getenv("RT_WB_ONLY");
++        while (e && *e && s_wbo_n < 16) {
++            char* q; u32 o = (u32)strtoul(e, &q, 16), w = 0, h = 0;
++            if (*q == ':') { w = (u32)strtoul(q + 1, &q, 10); if (*q == 'x') h = (u32)strtoul(q + 1, &q, 10); }
++            s_wbo_off[s_wbo_n] = o; s_wbo_w[s_wbo_n] = w; s_wbo_h[s_wbo_n] = h; s_wbo_n++;
++            if (*q != ',') break;
++            e = q + 1;
++        }
++    }
++    if (!s_wbo_n) return 1;
++    for (int i = 0; i < s_wbo_n; i++)
++        if (s->offset == s_wbo_off[i] && (!s_wbo_w[i] || (s->w == s_wbo_w[i] && s->h == s_wbo_h[i]))) return 1;
+     return 0;
++}
++
++/* NFS RT_WB_EVERY=<n> (with RT_WRITEBACK=2): mark drawn targets for copy-back
++ * only on every nth frame. Hot Pursuit redraws its reflection targets each
++ * frame; copying them every 2nd frame keeps the paint clean at 30 fps. A
++ * target drawn only on skipped frames is never stored, so set it only for
++ * games that redraw their read-back targets every frame. */
++static u32 eng_wb_every(void)
++{
++    static u32 v;
++    if (!v) { const char* e = getenv("RT_WB_EVERY"); v = e && *e ? (u32)strtoul(e, NULL, 0) : 1u; if (!v) v = 1u; }
++    return v;
+ }
+ 
+ static int eng_wb_wanted(const eng_surface* s)
+ {
+     if (eng_wb_on() == 2) {
++        if (!eng_wb_only(s)) return 0;
+         /* A LOCAL target is stored too when RT_WB_FULL names it: MW 2012's
+          * SPU reads its six 128x128 sky cube faces (local 0x02180000..) to
+          * build the ambient light its lighting tiles use. */
+@@ -462,6 +503,7 @@
+ static void eng_wb_mark(const u32* targets, u32 n_targets)
+ {
+     if (!eng_wb_on()) return;
++    if (eng_wb_every() > 1u && g.frames % eng_wb_every() != 0u) return;
+     for (u32 i = 0; i < n_targets; i++)
+         if (eng_wb_wanted(&g.surfaces[targets[i]])) g.surfaces[targets[i]].wb_dirty = 1;
+ }
