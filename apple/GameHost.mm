@@ -277,7 +277,10 @@ static void *runGame(void *raw) {
             // Its final picture at 0x01080000 (1280x704) is read back too. With only its top-left
             // 640x352 stored there, the blur pass smeared three quarters of the screen: ghost
             // copies of the car and signs (22 Dec, runs mwT14-mwT19; tools/patches/rsx-wb-full.patch).
-            setenv("RT_WB_FULL", "01080000", 0);
+            // Its six 128x128 sky cube faces (local memory 0x02180000-0x021D0000) are read back
+            // as well: game code builds the ambient light from them. Without them the car and
+            // world came out near black, with dark 32x32 lighting tiles (25 Dec, runs mwD10/D11).
+            setenv("RT_WB_FULL", "01080000,02180000,02190000,021A0000,021B0000,021C0000,021D0000", 0);
         }
         // Shift: some ring CALLs point into a draw list that a later list has overwritten.
         // Wait briefly at such a CALL, then skip it, and never walk a stale return address

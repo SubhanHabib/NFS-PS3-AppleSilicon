@@ -1,6 +1,6 @@
 --- rsx_draw_engine.c
 +++ rsx_draw_engine.c
-@@ -417,11 +417,36 @@
+@@ -417,11 +417,39 @@
      return t;
  }
  
@@ -31,7 +31,11 @@
  static int eng_wb_wanted(const eng_surface* s)
  {
      if (eng_wb_on() == 2) {
-         if (s->location != RSX_LOCATION_MAIN) return 0;
+-        if (s->location != RSX_LOCATION_MAIN) return 0;
++        /* A LOCAL target is stored too when RT_WB_FULL names it: MW 2012's
++         * SPU reads its six 128x128 sky cube faces (local 0x02180000..) to
++         * build the ambient light its lighting tiles use. */
++        if (s->location != RSX_LOCATION_MAIN && !eng_wb_full(s->offset)) return 0;
 -        if (!s->w || !s->h || s->w * s->h > eng_wb_max()) return 0;
 +        if (!s->w || !s->h) return 0;
 +        if (s->w * s->h > eng_wb_max() && !eng_wb_full(s->offset)) return 0;
