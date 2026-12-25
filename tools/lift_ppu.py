@@ -294,6 +294,38 @@ def lower_override(mnemonic, operands):
     return vmx_lanes.lower(mnemonic, operands) if text is None else text
 
 
+_FIRST_DEF_SCAN = """        for _i, _l in enumerate(func.body_lines):
+            _dm = re.match(r'\\s*ctx->gpr\\[(\\d+)\\] = ', _l)
+            if _dm:
+                _r = int(_dm.group(1))
+                if _r not in _first_def:
+                    _first_def[_r] = _i
+"""
+
+
+def count_every_definition(source):
+    """Make the SDK's callee-save pairing see every redefinition of a register.
+
+    The SDK pairs a single `std rN,X(r1)` with `ld rN,X(r1)` as a callee-save
+    save/restore only if the store comes before rN is first redefined. Its
+    first-definition scan only sees lines that START with `ctx->gpr[N] = `, so
+    a redefinition inside a `{ ... ctx->gpr[N] = _r; ... }` block (addic,
+    subfic) is missed. A spill of a live value then passes as the save, and
+    the reload becomes rN's value at function entry. Rivals func_00A08150
+    (`addic r29,r1,0x488`) spills its sorted-list end pointer r29 to 0x6A8
+    around a call; the reload came back as the caller's r29, so the insertion
+    sort ran through a garbage pointer (a binary search over 0xE8086382..,
+    16-bit writes to NULL+0x6E and NULL+0x204) once the car drove.
+    """
+    if source.count(_FIRST_DEF_SCAN) != 1:
+        raise ValueError("The SDK PPU callee-save pairing changed. Verify its first-definition scan.")
+    return source.replace(_FIRST_DEF_SCAN, """        for _i, _l in enumerate(func.body_lines):
+            for _r in (int(_x) for _x in re.findall(r'ctx->gpr\\[(\\d+)\\] = (?!=)', _l)):
+                if _r not in _first_def:
+                    _first_def[_r] = _i
+""")
+
+
 def lift(work, sdk, elf, jobs):
     imports = work / "imports.json"
     image = elf.read_bytes()
@@ -348,6 +380,7 @@ def _translate_op_nfs(self, insn, func):
 
 PPULifter._translate_op = _translate_op_nfs
 """ + passes)
+    source = count_every_definition(source)
     source = source.replace(anchor, """        from lift_ppu import lr_inline_switch
         anchored = lr_inline_switch(all_insns[max(0, i-64):i+1], read_u32, toc, text_lo, text_hi)
         if anchored:
