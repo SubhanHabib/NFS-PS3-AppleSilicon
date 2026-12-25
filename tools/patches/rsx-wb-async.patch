@@ -25,7 +25,7 @@
          /* RT_WB_2D_LAZY=1: a 2D-engine method no longer flushes by itself
           * (most are NV308A constant patches that read nothing); the flush runs
           * right before an NV3089 blit or an M2MF copy, which do read memory. */
-@@ -455,9 +459,100 @@
+@@ -455,9 +459,108 @@
              u32 v; memcpy(&v, in + i, 4);
              v = __builtin_bswap32(v);
              memcpy(o + i, &v, 4);
@@ -67,6 +67,14 @@
 +    const u32 bpp2 = it->bpp, gp = it->gp, tp = it->tp, tb = it->tb, tsz = it->tsz;
 +    const int tiled = it->tiled, fmt = (int)it->fmt;
 +    u8* dst = it->dst;
++    /* The host copy must hold hw x hh pixels at this format's size. A slot
++     * remade at a format with fewer bytes a pixel made the reads run off the
++     * end of the copy and crash (MW 2012 Mac runs, 24-25 Dec). */
++    if ((bpp2 != 4u && bpp2 != 8u && bpp2 != 16u) || rp < it->hw * bpp2) {
++        static unsigned glogs;
++        if (glogs < 8) { glogs++; fprintf(stderr, "[rsx engine] write-back off=%08X skipped: host rows %u < %u x %u\n", it->off, rp, it->hw, bpp2); }
++        return;
++    }
 +    if (tiled) {
 +        static unsigned tlogs;
 +        if (tlogs < 8) {
