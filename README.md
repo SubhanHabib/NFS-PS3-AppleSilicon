@@ -151,8 +151,8 @@ Our discs:
 - **Undercover** (`BLES-00449`): playable. Opening chase at 40 to 60 fps (22 Dec 2026)
 - **Shift** (`BLES-00682`): races at 58 to 60 fps, and the save loads after a restart (22 Dec 2026). Finishing a race not checked yet
 - **Hot Pursuit** (`BLES-00949`): races at 28 to 30 fps (30 is the game's own cap), with no crash. The see-through car is fixed (23 Dec 2026). The white car paint is fixed (25 Dec 2026), but not yet checked while driving, on other routes or at night
-- **The Run** (`BLES-01298`): main menu at 32 fps (23 Dec 2026). A main menu freeze is fixed (26 Dec 2026), not in the app yet. Story mode still stops on its first loading screen, so no race yet
-- **Most Wanted (2012)** (`BLES-01660`): 20 minutes of racing at 26 to 30 fps with no crash (25 Dec 2026). The see-through car and white squares in the sky are fixed. Black blocks behind the car are fixed on the Mac (26 Dec 2026), not in the app yet
+- **The Run** (`BLES-01298`): main menu at 32 fps (23 Dec 2026). A main menu freeze is fixed in build 98 (26 Dec 2026). Story mode still stops on its first loading screen, so no race yet
+- **Most Wanted (2012)** (`BLES-01660`): 20 minutes of racing at 26 to 30 fps with no crash (25 Dec 2026). The see-through car and white squares in the sky are fixed. Black blocks behind the car are fixed in build 98 (26 Dec 2026)
 - **Rivals** (`BLES-01894`): races now drive and checkpoints count (25 Dec 2026), but only at 4 to 18 fps, with grey patches on the road. The save loads (22 Dec 2026)
 - **Missing discs:** Shift 2: Unleashed, in any region
 
@@ -160,7 +160,6 @@ Known issues:
 
 - Rivals: races run at only 4 to 18 fps, with grey patches on the road
 - The Run: story mode stops on its first loading screen. Challenge Series stays locked until story stage 1
-- Most Wanted (2012): black blocks behind the car, until the Mac fix reaches the app
 - Shift: finishing a race is not checked yet
 - The device gets slower when it's hot
 
