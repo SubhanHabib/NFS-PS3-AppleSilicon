@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="#pictures">Pictures</a> ·
   <a href="#install">Install</a> ·
   <a href="#add-your-game">Add your game</a> ·
   <a href="#playing">Playing</a> ·
@@ -23,11 +24,25 @@
 One app for several Need for Speed games from the PS3. Each game's code is recompiled ahead of time into native ARM code, so it runs as a normal app. No emulator, no JIT.
 
 - **Works now:** Carbon, ProStreet and Undercover
-- **Races, with problems:** Shift, Hot Pursuit (2010) and Most Wanted (2012) (see [Status](#status))
-- **Free roam only:** Rivals
+- **Races, with problems:** Shift, Hot Pursuit (2010), Most Wanted (2012) and Rivals (see [Status](#status))
 - **Main menu only:** The Run
 - **Not tried:** Shift 2: Unleashed (no disc yet)
+- **Planned:** Apple TV 4K (2022 model and newer). Not built yet
 - **Game files are not included.** You choose your own copy of each game in the app. The app copies what it needs from it
+
+## Pictures
+
+| | iPhone | iPad |
+| --- | --- | --- |
+| Game list | <img src="docs/pictures/ps3-menu-iphone-sideways.jpg" alt="PS3 game list on iPhone" width="400"> | <img src="docs/pictures/ps3-menu-ipad-sideways.jpg" alt="PS3 game list on iPad" width="400"> |
+| Menu during a game | <img src="docs/pictures/ps3-pause-iphone-sideways.jpg" alt="PS3 menu during a game on iPhone" width="400"> | <img src="docs/pictures/ps3-pause-ipad-sideways.jpg" alt="PS3 menu during a game on iPad" width="400"> |
+| In a game, Racing touch controls | <img src="docs/pictures/racing-iphone-sideways.jpg" alt="Racing touch controls over a race track on iPhone" width="400"> | <img src="docs/pictures/racing-ipad-sideways.jpg" alt="Racing touch controls over a race track on iPad" width="400"> |
+
+On an iPhone held upright the game sits at the top and the full controller below it:
+
+<img src="docs/pictures/playstation-iphone-upright.jpg" alt="PlayStation touch controls on iPhone, upright" width="200">
+
+The menus and touch controls are drawn on a Mac by the app's own code. The device frames are drawings. A photo stands in for the game and the game names are made up, so no game art is shown. Photo: "Curving asphalt race track" by Thomas De Giorgio on [Unsplash](https://unsplash.com/photos/5nEhKSKhnR0).
 
 ## Install
 
@@ -88,7 +103,7 @@ Your own file isn't changed. After this the app doesn't need it, so you can dele
 
 ## Status
 
-Checked on 23 December 2026, on iPad Pro M4. Every PS3 Need for Speed game, oldest first, with each region it came out in. Disc codes are as printed on the case, from Redump's disc list (libretro database copy, November 2026). "(ours)" marks the disc the port is built from. Each disc code needs its own build, so every other code is not tested yet.
+Checked on 26 December 2026, on iPad Pro M4. Every PS3 Need for Speed game, oldest first, with each region it came out in. Disc codes are as printed on the case, from Redump's disc list (libretro database copy, November 2026). "(ours)" marks the disc the port is built from. Each disc code needs its own build, so every other code is not tested yet.
 
 | Year | Game | Region | Disc code | Status |
 | --- | --- | --- | --- | --- |
@@ -125,7 +140,7 @@ Checked on 23 December 2026, on iPad Pro M4. Every PS3 Need for Speed game, olde
 |  |  | Europe | `BLES-01659` | Not tested (no disc) |
 |  |  | Japan | `BLJM-60519`, `BLJM-61099` | Not tested (no disc) |
 |  |  | Asia | `BLAS-50482` | Not tested (no disc) |
-| 2013 | Rivals | Europe and Australia | `BLES-01894` (ours) | Free roam only |
+| 2013 | Rivals | Europe and Australia | `BLES-01894` (ours) | Races, slow |
 |  |  | USA | `BLUS-31201` | Not tested (no disc) |
 |  |  | Japan | `BLJM-61070` | Not tested (no disc) |
 
@@ -135,18 +150,18 @@ Our discs:
 - **ProStreet** (`BLES-00175`): playable. Races at 60 fps with no faults (22 Dec 2026)
 - **Undercover** (`BLES-00449`): playable. Opening chase at 40 to 60 fps (22 Dec 2026)
 - **Shift** (`BLES-00682`): races at 58 to 60 fps, and the save loads after a restart (22 Dec 2026). Finishing a race not checked yet
-- **Hot Pursuit** (`BLES-00949`): races at 30 fps, the game's own cap, with no crash. The see-through car is fixed (23 Dec 2026). A faint white glow around the car is left
-- **The Run** (`BLES-01298`): main menu at 32 fps (23 Dec 2026). Story mode hangs on its first loading screen, so no race yet
-- **Most Wanted (2012)** (`BLES-01660`): races at 26 to 28 fps (22 Dec 2026). Smears fixed. Black squares and a ghost outline on the car are left
-- **Rivals** (`BLES-01894`): free roam only. About 18 fps, no crash in 15 minutes, the save loads (22 Dec 2026). In races your car won't move
+- **Hot Pursuit** (`BLES-00949`): races at 28 to 30 fps (30 is the game's own cap), with no crash. The see-through car is fixed (23 Dec 2026). The white car paint is fixed (25 Dec 2026), but not yet checked while driving, on other routes or at night
+- **The Run** (`BLES-01298`): main menu at 32 fps (23 Dec 2026). A main menu freeze is fixed (26 Dec 2026), not in the app yet. Story mode still stops on its first loading screen, so no race yet
+- **Most Wanted (2012)** (`BLES-01660`): 20 minutes of racing at 26 to 30 fps with no crash (25 Dec 2026). The see-through car and white squares in the sky are fixed. Black blocks behind the car are fixed on the Mac (26 Dec 2026), not in the app yet
+- **Rivals** (`BLES-01894`): races now drive and checkpoints count (25 Dec 2026), but only at 4 to 18 fps, with grey patches on the road. The save loads (22 Dec 2026)
 - **Missing discs:** Shift 2: Unleashed, in any region
 
 Known issues:
 
-- Rivals: races start, but your car stays at 0 mph
-- The Run: story mode hangs on its first loading screen. Challenge Series stays locked until story stage 1
-- Most Wanted (2012): black squares and a ghost outline on the car
-- Hot Pursuit: a faint white glow around the car
+- Rivals: races run at only 4 to 18 fps, with grey patches on the road
+- The Run: story mode stops on its first loading screen. Challenge Series stays locked until story stage 1
+- Most Wanted (2012): black blocks behind the car, until the Mac fix reaches the app
+- Shift: finishing a race is not checked yet
 - The device gets slower when it's hot
 
 ## Performance
