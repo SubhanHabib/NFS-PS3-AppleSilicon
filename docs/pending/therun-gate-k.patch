@@ -1,0 +1,39 @@
+--- a/tools/title_fixes.py	2026-12-26 02:36:43
++++ b/tools/title_fixes.py	2026-12-26 02:37:05
+@@ -168,6 +168,28 @@
+      b'        vm_write8(ctx->gpr[31] + 0x316, ctx->gpr[30]);\n        lv2_syscall(ctx);\n'
+      b'        nfs_tr_wait(ctx); /* tools/title_fixes.py */\nloc_000ACD50:\n',
+      'tr'),
++    # The Run main-menu / story freeze: the start-of-frame wait (000ACCE0) lets the CPU run 2 frames ahead
++    # of the GPU's label 0x42. Our GPU retires frames later than real hardware, so the game sat in the
++    # 100 us sleep loop forever at the main menu. Waiting for 1 frame ahead (NFS_THERUN_GATE_K, default 1;
++    # 2 = the game's own value) got the menu through with no unstick rescue on iPad and Mac.
++    (b'        ctx->gpr[3] = vm_read32(ctx->gpr[3] + 0x0);\n'
++     b'        { uint64_t _a = ctx->gpr[3]; uint64_t _r = _a + (uint64_t)(int64_t)(2); ctx->gpr[3] = _r; ctx->xer = (ctx->xer & ~(1u << 29)) | ((_r < _a) ? (1u << 29) : 0u); }\n'
++     b'        { uint64_t a = (uint32_t)ctx->gpr[3]; uint64_t b = (uint32_t)ctx->gpr[4]; uint32_t cr_val = (a < b) ? 8 : (a > b) ? 4 : 2; ctx->cr = (ctx->cr & ~(0xFu << 28)) | (cr_val << 28); }\n'
++     b'        if ((!((ctx->cr >> 28) & 8))) goto loc_000ACD7C;\n',
++     b'        ctx->gpr[3] = vm_read32(ctx->gpr[3] + 0x0);\n'
++     b'        { uint64_t _a = ctx->gpr[3]; uint64_t _r = _a + (uint64_t)(int64_t)(nfs_tr_gate_k()); ctx->gpr[3] = _r; ctx->xer = (ctx->xer & ~(1u << 29)) | ((_r < _a) ? (1u << 29) : 0u); } /* tools/title_fixes.py */\n'
++     b'        { uint64_t a = (uint32_t)ctx->gpr[3]; uint64_t b = (uint32_t)ctx->gpr[4]; uint32_t cr_val = (a < b) ? 8 : (a > b) ? 4 : 2; ctx->cr = (ctx->cr & ~(0xFu << 28)) | (cr_val << 28); }\n'
++     b'        if ((!((ctx->cr >> 28) & 8))) goto loc_000ACD7C;\n',
++     'tr'),
++    (b'        ctx->gpr[3] = vm_read32(ctx->gpr[3] + 0x0);\n'
++     b'        { uint64_t _a = ctx->gpr[3]; uint64_t _r = _a + (uint64_t)(int64_t)(2); ctx->gpr[3] = _r; ctx->xer = (ctx->xer & ~(1u << 29)) | ((_r < _a) ? (1u << 29) : 0u); }\n'
++     b'        { uint64_t a = (uint32_t)ctx->gpr[3]; uint64_t b = (uint32_t)ctx->gpr[4]; uint32_t cr_val = (a < b) ? 8 : (a > b) ? 4 : 2; ctx->cr = (ctx->cr & ~(0xFu << 28)) | (cr_val << 28); }\n'
++     b'        if (((ctx->cr >> 28) & 8)) goto loc_000ACD40;\n',
++     b'        ctx->gpr[3] = vm_read32(ctx->gpr[3] + 0x0);\n'
++     b'        { uint64_t _a = ctx->gpr[3]; uint64_t _r = _a + (uint64_t)(int64_t)(nfs_tr_gate_k()); ctx->gpr[3] = _r; ctx->xer = (ctx->xer & ~(1u << 29)) | ((_r < _a) ? (1u << 29) : 0u); } /* tools/title_fixes.py */\n'
++     b'        { uint64_t a = (uint32_t)ctx->gpr[3]; uint64_t b = (uint32_t)ctx->gpr[4]; uint32_t cr_val = (a < b) ? 8 : (a > b) ? 4 : 2; ctx->cr = (ctx->cr & ~(0xFu << 28)) | (cr_val << 28); }\n'
++     b'        if (((ctx->cr >> 28) & 8)) goto loc_000ACD40;\n',
++     'tr'),
+ ]
+ 
+ DECL = b'#include <stdlib.h>\n'
+@@ -275,6 +297,7 @@
+     'tr': b'''#include <stdio.h>
+ #include <string.h>
+ #include <time.h>
++static int nfs_tr_gate_k(void) { static int k = -1; if (k < 0) { const char* e = getenv("NFS_THERUN_GATE_K"); k = (e && *e) ? atoi(e) : 1; } return k; }
+ static int nfs_tr_on(void) { static int on = -1; if (on < 0) { const char* e = getenv("NFS_THERUN_TRACE"); on = e && *e && *e != '0'; } return on; }
+ /* GCM context: +0 begin, +4 end, +8 current. */
+ static void nfs_tr_ctx(char* b, size_t n, uint32_t c) {
