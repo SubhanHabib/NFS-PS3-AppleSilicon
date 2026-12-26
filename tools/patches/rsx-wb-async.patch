@@ -8,12 +8,14 @@
  
  #define XXH_INLINE_ALL
  #define XXH_STATIC_LINKING_ONLY
-@@ -330,6 +331,8 @@
+@@ -330,6 +331,10 @@
  static void eng_wb_label(void);
  static void eng_wb_read(void);
  extern void (*g_rsx_vtx_sync)(void);
 +static int eng_wb_label_defer(u32 la, u32 v);
 +extern int (*g_rsx_label_defer)(u32 la, u32 v);
++static int eng_wb_itx_defer(u32 ea, u32 v);
++extern int (*g_rsx_itx_defer)(u32 ea, u32 v);
  void (*g_rsx_wb_read)(void);
  static void (*s_wb_prev_sync)(void);
  static int eng_wb_on(void)
@@ -21,7 +23,7 @@
           * renders its 6 environment cube faces into 0x00900000 (768x512)
           * and an SPU job swizzles them into the cube its lighting samples. */
          if (v == 2) { s_wb_prev_sync = g_rsx_vtx_sync; g_rsx_vtx_sync = eng_wb_label; }
-+        if (v == 2) g_rsx_label_defer = eng_wb_label_defer;
++        if (v == 2) { g_rsx_label_defer = eng_wb_label_defer; g_rsx_itx_defer = eng_wb_itx_defer; }
          /* RT_WB_2D_LAZY=1: a 2D-engine method no longer flushes by itself
           * (most are NV308A constant patches that read nothing); the flush runs
           * right before an NV3089 blit or an M2MF copy, which do read memory. */
@@ -134,7 +136,7 @@
  static void eng_wb_flush(void);
  /* RT_WB_2D_LAZY=1 (every target) or =<hex>,<hex> (these MAIN offsets): such a
   * target is not flushed at a 2D-engine method, only at a label or right
-@@ -478,11 +573,128 @@
+@@ -478,11 +573,180 @@
  }
  static int eng_wb_skipped(const eng_surface* s) { return s_wb_skip && eng_wb_lazy(s->offset); }
  
@@ -151,11 +153,29 @@
 +typedef struct eng_wb_job {
 +    struct eng_wb_job* next;
 +    u32 n; eng_wb_item it[16];
-+    int has_label, done; u32 la, v;
++    int has_label, done, crit; u32 la, v;
 +} eng_wb_job;
 +static pthread_mutex_t s_wbq_mu = PTHREAD_MUTEX_INITIALIZER;
 +static pthread_cond_t s_wbq_cv = PTHREAD_COND_INITIALIZER;
 +static eng_wb_job *s_wbq_head, *s_wbq_tail;
++static u32 s_wbq_crit;   /* queued jobs holding a RT_WB_2D_WAIT target */
++
++/* RT_WB_2D_WAIT: which targets a 2D-engine method waits for in async mode.
++ * Unset or 0 = none, 1 = all of them, or <hex>,<hex> = these offsets
++ * (MW 2012: 01080000, the depth+stencil copy its SPU reads). */
++static int eng_wb_2d_crit(u32 off)
++{
++    static int init, all; static u32 n, offs[16];
++    if (!init) {
++        init = 1;
++        const char* e = getenv("RT_WB_2D_WAIT");
++        if (e && !strcmp(e, "1")) all = 1;
++        else while (e && strcmp(e, "0") && *e && n < 16u) { char* q; offs[n++] = (u32)strtoul(e, &q, 16); e = *q == ',' ? q + 1 : ""; }
++    }
++    if (all) return 1;
++    for (u32 i = 0; i < n; i++) if (offs[i] == off) return 1;
++    return 0;
++}
 +
 +static int eng_wb_async_on(void)
 +{
@@ -176,6 +196,7 @@
 +        eng_wb_job* j = s_wbq_head;
 +        if (j->has_label && vm_base && (!ppu_vm_size || (u64)j->la + 4u <= ppu_vm_size))
 +            __atomic_store_n((u32*)(vm_base + j->la), __builtin_bswap32(j->v), __ATOMIC_RELEASE);
++        if (j->crit) s_wbq_crit--;
 +        s_wbq_head = j->next;
 +        if (!s_wbq_head) s_wbq_tail = NULL;
 +        free(j);
@@ -201,6 +222,18 @@
 +    pthread_mutex_unlock(&s_wbq_mu);
 +}
 +
++/* Wait until no queued job holds a RT_WB_2D_WAIT target (jobs finish in order). */
++static void eng_wbq_wait_crit(void)
++{
++    static int st = -1; static u32 n2d, nw;
++    if (st < 0) st = getenv("RT_WB_2D_STATS") != NULL;
++    pthread_mutex_lock(&s_wbq_mu);
++    if (st) { n2d++; if (s_wbq_crit) nw++;
++        if (!(n2d % 5000u)) fprintf(stderr, "[rsx engine] 2D syncs %u, waited %u\n", n2d, nw); }
++    while (s_wbq_crit) pthread_cond_wait(&s_wbq_cv, &s_wbq_mu);
++    pthread_mutex_unlock(&s_wbq_mu);
++}
++
 +/* Queue the dirty (not lazily skipped) targets, and the label if has_label.
 + * Returns 0 when there was nothing to queue and no job ahead of it, so the
 + * caller can write the label itself. */
@@ -217,6 +250,7 @@
 +        eng_wb_item* it = &j->it[j->n];
 +        if (!eng_wb_item_make(s, i, it)) continue;
 +        hs[j->n] = it->handle; ws[j->n] = it->hw; hh[j->n] = it->hh;
++        if (eng_wb_2d_crit(s->offset)) j->crit = 1;
 +        j->n++;
 +    }
 +    /* A job holds 16 targets. With more dirty ones left, this job carries no
@@ -231,6 +265,7 @@
 +    if (!j->n && !s_wbq_head) { pthread_mutex_unlock(&s_wbq_mu); free(j); return 0; }
 +    if (s_wbq_tail) s_wbq_tail->next = j; else s_wbq_head = j;
 +    s_wbq_tail = j;
++    if (j->crit) s_wbq_crit++;
 +    if (!j->n) { j->done = 1; eng_wbq_retire_locked(); }
 +    pthread_mutex_unlock(&s_wbq_mu);
 +    if (j->n) g.be->readback_async(g.be->user, j->n, hs, ws, hh, eng_wbq_done, j);
@@ -248,6 +283,25 @@
 +    return eng_wbq_submit(1, la, v);
 +}
 +
++/* RT_WB_ITX_DEFER=1 (async): an NV308A inline write lands in order behind the
++ * queued copies instead of the 2D method waiting for them, as on the RSX.
++ * MW 2012's SPU reads the depth+stencil copy once such a write lands. */
++static int eng_wb_itx_on(void)
++{
++    static int v = -1;
++    if (v < 0) { const char* e = getenv("RT_WB_ITX_DEFER"); v = e && *e == '1'; }
++    return v;
++}
++int (*g_rsx_itx_defer)(u32 ea, u32 v);
++static int eng_wb_itx_defer(u32 ea, u32 v)
++{
++    if (!g.ready || !eng_wb_async_on() || !eng_wb_itx_on()) return 0;
++    s_wb_skip = 1;
++    int r = eng_wbq_submit(1, ea, v);
++    s_wb_skip = 0;
++    return r;
++}
++
  static void eng_wb_label(void)
  {
      if (s_wb_prev_sync) s_wb_prev_sync();
@@ -255,10 +309,10 @@
      if (g_rsx_wb_read && (g_wb_why >> 28) == 2u) {   /* RT_WB_2D_LAZY */
 -        s_wb_skip = 1; eng_wb_read(); s_wb_skip = 0;
 +        s_wb_skip = 1;
-+        /* Async too, the copies land before the FIFO goes on: MW 2012's SPU picks each 32x32
++        /* RT_WB_2D_WAIT targets land before the FIFO goes on: MW 2012's SPU picks each 32x32
 +         * tile's lighting shader from the depth+stencil copy at 01080000 after such a method,
-+         * and read it early (car patchwork, runs mwE10-E15; waiting at labels alone was not enough). */
-+        if (eng_wb_async_on()) { if (g.ready) { eng_wbq_submit(0, 0, 0); eng_wbq_wait_all(); } }
++         * and read it early (car patchwork, runs mwE10-E15, mwG1; labels alone were not enough). */
++        if (eng_wb_async_on()) { if (g.ready) { eng_wbq_submit(0, 0, 0); if (!eng_wb_itx_on()) eng_wbq_wait_crit(); } }
 +        else eng_wb_read();
 +        s_wb_skip = 0;
          return;

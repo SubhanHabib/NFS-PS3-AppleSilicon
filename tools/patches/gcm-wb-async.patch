@@ -1,5 +1,17 @@
 --- cellGcmSys.c
 +++ cellGcmSys.c
+@@ -1633,7 +1633,10 @@
+                   if (wea >= lo && wea < hi)
+                       printf("[ITX] get=0x%08X ea=0x%08X old=0x%08X new=0x%08X off=0x%X pt=%u,%u\n",
+                              s_fifo_getoff, wea, vm_read32(wea), data, s_gcm2d.dst_offset, px, py); } }
+-            vm_write32(base + py * dst_pitch + px * 4, data);
++            /* RT_WB_ITX_DEFER: lands behind the target copies still in flight. */
++            { extern int (*g_rsx_itx_defer)(u32 ea, u32 v);
++              u32 wea = base + py * dst_pitch + px * 4;
++              if (!g_rsx_itx_defer || !g_rsx_itx_defer(wea, data)) vm_write32(wea, data); }
+ #if defined(__APPLE__)
+             rsx_draw_engine_data_epoch();   /* draw engine TEXCS: the RSX wrote guest memory */
+ #endif
 @@ -3215,7 +3215,14 @@
                      if (m == 0x68u) rsx_draw_engine_data_epoch();   /* draw engine TEXCS: same */
  #endif

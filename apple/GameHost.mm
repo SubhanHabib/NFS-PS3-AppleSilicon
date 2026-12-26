@@ -288,6 +288,11 @@ static void *runGame(void *raw) {
             // Copy render targets back without stopping the GPU at each label: 20-24 -> 26-28 fps
             // on the iPad (tools/patches/rsx-wb-async.patch).
             setenv("RT_WB_ASYNC", "1", 0);
+            // Its SPU picks each 32x32 tile's lighting shader from the depth+stencil copy at
+            // 0x01080000 right after a 2D-engine method, so a 2D method waits for that copy to
+            // land. Without it the car had brighter and darker 32x32 squares (25 Dec, runs
+            // mwE10-E15, mwG1; waiting for every copy there cost 3 fps on the Mac, this costs none).
+            setenv("RT_WB_2D_WAIT", "01080000", 0);
             // Its final picture at 0x01080000 (1280x704) is read back too. With only its top-left
             // 640x352 stored there, the blur pass smeared three quarters of the screen: ghost
             // copies of the car and signs (22 Dec, runs mwT14-mwT19; tools/patches/rsx-wb-full.patch).
