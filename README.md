@@ -165,26 +165,22 @@ Known issues:
 
 ## Performance
 
-| Game | Device | Game resolution | Upscaling | Frame rate | Average fps |
-| --- | --- | --- | --- | --- | --- |
-| ProStreet | iPad Pro M4 | 720p | Spatial | Unlocked | 59.1 |
-| Carbon | iPad Pro M4 | 720p | Spatial | Unlocked | 61.7 |
-| Undercover | iPad Pro M4 | 720p | Spatial | Unlocked | 40.9 |
-| Undercover | iPad Pro M4 | 540p | Spatial | Unlocked | 46.0 |
-| Shift | iPad Pro M4 | 720p | Spatial | Unlocked | 55 |
-| ProStreet | iPhone 16 Pro | 360p | Spatial | Unlocked | 38.3 |
-| ProStreet | iPhone 16 Pro | 540p | Spatial | Unlocked | 45.2 |
-| ProStreet | iPhone 16 Pro | 720p | Spatial | Unlocked | 42.0 |
-| Carbon | iPhone 16 Pro | 360p | Spatial | Unlocked | 57.8 |
-| Carbon | iPhone 16 Pro | 540p | Spatial | Unlocked | 60.0 |
-| Carbon | iPhone 16 Pro | 720p | Spatial | Unlocked | 59.6 |
-| Undercover | iPhone 16 Pro | 360p | Spatial | Unlocked | 26.2 |
-| Undercover | iPhone 16 Pro | 540p | Spatial | Unlocked | 28.8 |
-| Undercover | iPhone 16 Pro | 720p | Spatial | Unlocked | 22.6 |
+Frames a second in a race, with MetalFX Spatial and the frame rate unlocked.
 
-Measured on 2 December 2026 with build v86, in a race (ProStreet: a quarter-mile drag), over 40 to 110 seconds each. The device was cool.
+| Game | iPad Pro M4 | iPhone 16 Pro | Notes |
+| --- | --- | --- | --- |
+| Carbon | 60 at 720p | 60 at 540p and 720p | Full speed on both |
+| ProStreet | 59 at 720p | 38 to 45 | iPhone is held back by its CPU, so a smaller game resolution doesn't help |
+| Undercover | 41 at 720p, 46 at 540p | 23 to 35 | iPhone is held back by its CPU and heat |
+| Shift | 55 to 60 at 720p | 30 to 38 at 360p | |
+| Hot Pursuit | 28 to 30 | Not tested | 30 is the game's own cap |
+| Most Wanted (2012) | 26 to 30 | Not tested | |
+| Rivals | 4 to 18 | Not tested | Slow, with grey patches on the road |
+| The Run | 32 in the main menu | Not tested | No race yet |
 
-The iPhone rows were measured on 2 and 3 December 2026 with builds 88 and 90, in a race. ProStreet and Undercover are held back by the phone's CPU and heat, not by the game resolution: the phone was hot in the Undercover runs, and a cooler Undercover run at 720p reached 35.5. Shift has not been measured on the iPhone yet.
+- On the iPhone, ProStreet and Undercover are limited by the CPU, not the graphics. Lowering the game resolution doesn't speed them up, and the numbers move up and down with heat. That's why they are given as a range
+- iPad: Carbon, ProStreet and Undercover on 2 December 2026 (build 86), the others 22 to 25 December 2026
+- iPhone: 2 and 3 December 2026 (builds 88 and 90), Shift on 22 December 2026
 
 ## Build it yourself
 
